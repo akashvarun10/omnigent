@@ -467,6 +467,7 @@ import {
   isKanbanLaneExpandedByDefault,
   SIDEBAR_KANBAN_DOT_CLASS,
 } from "./sidebarKanbanGroups";
+import { explicitSessionHarnessLabel } from "@/projectHome/projectKanban";
 import { CREATED_BY_SESSION_LABEL_KEY, useSessionCreator } from "./CreatedBySession";
 import { SidebarServerPicker } from "./SidebarServerPicker";
 import { isRowFullyVisible } from "./sidebarRowVisibility";
@@ -8093,7 +8094,7 @@ function ConversationRowImpl({
     (conversation.project_id === enclosingFolder?.id
       ? enclosingFolder?.rolesBySessionId.get(conversation.id)
       : null);
-  const showRowIcon = titleOnly || showHarness || !!factoryRole;
+  const showRowIcon = !titleOnly && (showHarness || !!factoryRole);
   const iconInGutter =
     !titleOnly &&
     !!factoryRole &&
@@ -8113,10 +8114,15 @@ function ConversationRowImpl({
     ) : null;
   const metaRepo = !titleOnly && show.includes("repo") ? sessionRepoName(conversation) : null;
   const metaBranch = useSessionBranch(conversation, !titleOnly && show.includes("branch"));
+  const kanbanHarnessLabel = titleOnly ? explicitSessionHarnessLabel(conversation) : null;
   // Overlays (checkbox, badges, controls; each also `-translate-y-1/2`) center on
   // the row, or on the title line — padding + half its 20px box — above a meta line.
   const overlayTop =
-    metaProject !== null || metaEnvironment !== null || metaRepo !== null || metaBranch !== null
+    titleOnly ||
+    metaProject !== null ||
+    metaEnvironment !== null ||
+    metaRepo !== null ||
+    metaBranch !== null
       ? "top-4 md:top-3.5"
       : "top-1/2";
 
@@ -8317,13 +8323,6 @@ function ConversationRowImpl({
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
           {isIdleStopped && <span className="sr-only">Agent stopped after being idle</span>}
         </span>
-        {titleOnly && (
-          <SessionExecutionLocationBadge
-            conversation={conversation}
-            hostsById={hostsById}
-            className="ml-1.5 shrink-0"
-          />
-        )}
         {familyMenuCount !== undefined && (
           <span
             data-testid="session-row-family-count"
@@ -8334,13 +8333,38 @@ function ConversationRowImpl({
           </span>
         )}
       </div>
-      {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
-      <SessionMetaLine
-        project={metaProject}
-        environment={metaEnvironment}
-        repo={metaRepo}
-        branch={metaBranch}
-      />
+      {/* Row 2: Kanban harness + machine/cloud subline, or the "Show" metadata. */}
+      {titleOnly ? (
+        <div
+          data-testid="session-row-kanban-subline"
+          className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-muted-foreground"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1">
+            <SessionHarnessIcon
+              conversation={conversation}
+              testId="session-row-harness"
+              withFallback
+              color
+            />
+            {kanbanHarnessLabel && <span className="truncate">{kanbanHarnessLabel}</span>}
+          </span>
+          <span aria-hidden="true" className="text-muted-foreground/50">
+            ·
+          </span>
+          <SessionExecutionLocationBadge
+            conversation={conversation}
+            hostsById={hostsById}
+            showLabel
+          />
+        </div>
+      ) : (
+        <SessionMetaLine
+          project={metaProject}
+          environment={metaEnvironment}
+          repo={metaRepo}
+          branch={metaBranch}
+        />
+      )}
     </>
   );
 
