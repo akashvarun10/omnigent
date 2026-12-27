@@ -87,6 +87,8 @@ import {
 } from "@/shell/sidebarNav";
 import { SessionActionsProvider, useSessionActions } from "@/shell/useSessionActions";
 import { showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
+import { useChildSessions } from "@/hooks/useChildSessions";
+import { childSessionAsConversation } from "@/shell/sidebarKanbanGroups";
 import {
   SessionExecutionLocationBadge,
   SessionHarnessIcon,
@@ -568,7 +570,18 @@ function DraggableKanbanCard({
   const hostsById = useContext(HostsByIdContext);
   // Touch screens have no hover to reveal the actions menu.
   const menuAlwaysShown = useIsMobileViewport();
-  const nestedMembers = card.members.slice(1);
+  const { children: childSessions } = useChildSessions(
+    card.familyHeadLabel === undefined ? card.conversation.id : null,
+  );
+  const nestedMembers = useMemo(() => {
+    const familyMembers = card.members.slice(1);
+    if (childSessions.length === 0) return familyMembers;
+    const seen = new Set(card.members.map((m) => m.id));
+    const extras = childSessions
+      .filter((child) => !seen.has(child.id))
+      .map((child) => childSessionAsConversation(child, card.conversation));
+    return [...familyMembers, ...extras];
+  }, [card.members, card.conversation, childSessions]);
   return (
     <div className="flex flex-col">
       <div className={cn("group/card relative", isDragging && "opacity-40")}>
