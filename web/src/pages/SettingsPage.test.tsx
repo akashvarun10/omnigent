@@ -2986,4 +2986,16 @@ describe("SettingsPage", () => {
 
     expect(screen.queryByTestId("archived-toggle-selection")).toBeNull();
   });
+
+  it("renders the Usage & limits dashboard on /settings/usage", async () => {
+    mocks.authenticatedFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ generated_at: 1_780_000_000, harnesses: [] }),
+    });
+    renderPage("/settings/usage");
+
+    expect(screen.getByRole("heading", { name: "Usage & limits" })).toBeInTheDocument();
+    expect(await screen.findByTestId("harness-usage-dashboard")).toBeInTheDocument();
+    expect(await screen.findByTestId("harness-usage-empty")).toBeInTheDocument();
+  });
 });

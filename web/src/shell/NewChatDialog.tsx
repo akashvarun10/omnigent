@@ -57,7 +57,15 @@ import {
   ComposerMenuTooltip,
 } from "@/components/composer/ComposerControls";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
 import { WorkflowDialog } from "@/components/composer/WorkflowDialog";
+import {
+  buildOnDemandExecutionLabels,
+  getOnDemandExecutionEligibility,
+  readOnDemandExecutionMode,
+  writeOnDemandExecutionMode,
+  type OnDemandExecutionMode,
+} from "@/lib/onDemandExecution";
 import { type SavedWorkflow, useSavedWorkflows } from "@/hooks/useSavedWorkflows";
 import {
   filterWorkflowSkills,
@@ -3418,6 +3426,13 @@ function NewChatLandingContent({
       restoredDraft?.pickedHarness ??
       readLastHarness(restoredDraft?.pickedAgentId ?? readLastAgentId()),
   );
+  const [onDemandExecutionMode, setOnDemandExecutionMode] = useState<OnDemandExecutionMode>(() =>
+    readOnDemandExecutionMode(),
+  );
+  const handleOnDemandExecutionModeChange = useCallback((mode: OnDemandExecutionMode) => {
+    setOnDemandExecutionMode(mode);
+    writeOnDemandExecutionMode(mode);
+  }, []);
   // Per-session model + reasoning effort for the claude-native model picker.
   // "" = unselected: nothing is checked and `model_override` / `reasoning_effort`
   // are omitted from the create, so Claude Code uses its own configured model.
@@ -4464,6 +4479,14 @@ function NewChatLandingContent({
   // picks native Claude Code or Codex per task. It rides a placeholder wrapper
   // agent for the create call, so the pick lives in pickedHarness alone.
   const smartRoutingHarnessSelected = pickedHarness === AUTO_NATIVE_HARNESS_ID;
+  const onDemandExecutionEligibility = useMemo(
+    () =>
+      getOnDemandExecutionEligibility({
+        harness: smartRoutingHarnessSelected ? null : effectiveHarness,
+        agentName: smartRoutingHarnessSelected ? null : selectedAgent?.name,
+      }),
+    [smartRoutingHarnessSelected, effectiveHarness, selectedAgent?.name],
+  );
   const selectedAgentHasAdvancedSettings = agentHasAdvancedSettings(
     selectedAgent,
     brainHarnessLabelsAll,
@@ -7354,7 +7377,14 @@ function NewChatLandingContent({
         workspaceFromConfigRef.current &&
         storedProjectConfig?.workspace != null &&
         workspaceTrimmed === storedProjectConfig.workspace;
-      const createLabels: Record<string, string> = { ...baseLabels, ...composerContextLabels };
+      const onDemandLabels = smartRoutingHarnessSelected
+        ? {}
+        : buildOnDemandExecutionLabels(onDemandExecutionMode, onDemandExecutionEligibility);
+      const createLabels: Record<string, string> = {
+        ...baseLabels,
+        ...composerContextLabels,
+        ...onDemandLabels,
+      };
 
       if (siblingSource) createLabels[CLIENT_CREATE_TOKEN_LABEL] = nestedProvisional.token;
       const skill = isNativeTerminalAgent
@@ -9259,6 +9289,13 @@ function NewChatLandingContent({
                         )}
                       </SessionControlPortal>
                     )}
+                    <OnDemandExecutionPicker
+                      value={onDemandExecutionMode}
+                      onChange={handleOnDemandExecutionModeChange}
+                      eligibility={onDemandExecutionEligibility}
+                      disabled={creating || homeProjectSaved}
+                      testIdPrefix="new-chat-landing"
+                    />
                     <MobileHeaderControlPortal sessionId={null} popoverSlot="harness">
                       <div className="flex min-w-0 items-center rounded-lg">
                         {/* One trigger combines the harness glyph with model / effort;

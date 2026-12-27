@@ -22,6 +22,7 @@ import { SHARING_SETTINGS } from "./sharing";
 import { SHORTCUTS_SETTINGS } from "./shortcuts";
 import type { SettingsEntry } from "./types";
 import { UPDATES_SETTINGS } from "./updates";
+import { USAGE_SETTINGS } from "./usage";
 
 export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly SettingsEntry[]>> = {
   notifications: NOTIFICATION_SETTINGS,
@@ -35,6 +36,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   // Its other rows are generated from the shortcut registry; see shortcutEntries.ts.
   shortcuts: SHORTCUTS_SETTINGS,
   import: IMPORT_SETTINGS,
+  usage: USAGE_SETTINGS,
   "managed-memory": [MANAGED_MEMORY_ENTRY],
   account: ACCOUNT_SETTINGS,
   admin: ADMIN_SETTINGS,

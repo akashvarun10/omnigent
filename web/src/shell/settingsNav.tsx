@@ -15,6 +15,7 @@ import {
   BotIcon,
   BrainIcon,
   DownloadIcon,
+  GaugeIcon,
   GitBranchIcon,
   KeyboardIcon,
   PaletteIcon,
@@ -53,6 +54,7 @@ export type SettingsSectionId =
   | "mcp"
   | "shortcuts"
   | "import"
+  | "usage"
   | "managed-memory"
   | "account"
   | "admin"
@@ -74,6 +76,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "mcp",
   "shortcuts",
   "import",
+  "usage",
   "managed-memory",
   "account",
   "admin",
@@ -137,6 +140,7 @@ export function settingsNavGroups(
     { id: "git", label: "Git", icon: GitBranchIcon },
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
+    { id: "usage", label: "Usage & limits", icon: GaugeIcon },
     ...(memoryEnabled
       ? [{ id: "managed-memory" as const, label: "Manage memory", icon: BrainIcon }]
       : []),

@@ -4127,6 +4127,58 @@ describe("NewChatLandingScreen create flow", () => {
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string).agent_id).toBe("ag_hello");
   });
+
+  it("lets Codex and Antigravity sessions opt into Cloud Sandbox on demand and sends execution labels", async () => {
+    setAgents([
+      agent({ id: "ag_claude", name: "claude-native-ui", display_name: "Claude Code" }),
+      agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" }),
+      agent({ id: "ag_agy", name: "antigravity-native-ui", display_name: "Antigravity" }),
+    ]);
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_codex_cloud" }),
+    } as unknown as Response);
+
+    renderLanding();
+    await waitForWorkspaceSeed();
+
+    // Default Claude Code stays local-only with a muted indicator.
+    expect(screen.queryByTestId("new-chat-landing-execution-trigger")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-execution-local-indicator")).toHaveTextContent(
+      "Local",
+    );
+
+    // Switching to Antigravity enables the on-demand execution picker with AGY Cloud.
+    selectAgent("ag_agy");
+    const agyTrigger = screen.getByTestId("new-chat-landing-execution-trigger");
+    expect(agyTrigger).toHaveTextContent("Auto (CPU)");
+    fireEvent.click(agyTrigger);
+    expect(screen.getByTestId("new-chat-landing-execution-option-cloud")).toHaveTextContent(
+      "AGY Cloud",
+    );
+    fireEvent.click(agyTrigger);
+
+    // Switching to Codex enables Codex Cloud and sends execution labels on create.
+    selectAgent("ag_codex");
+    const codexTrigger = screen.getByTestId("new-chat-landing-execution-trigger");
+    fireEvent.click(codexTrigger);
+    expect(screen.getByTestId("new-chat-landing-execution-option-cloud")).toHaveTextContent(
+      "Codex Cloud",
+    );
+    fireEvent.click(screen.getByTestId("new-chat-landing-execution-option-cloud"));
+    expect(screen.getByTestId("new-chat-landing-execution-trigger")).toHaveTextContent(
+      "Codex Cloud",
+    );
+
+    typeMessage("run in codex cloud");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body.labels["omnigent.execution"]).toBe("remote");
+    expect(body.labels["omnigent.offload_reason"]).toBe("user_cloud");
+  });
 });
 
 describe("sanitizeInitialPrompt", () => {
