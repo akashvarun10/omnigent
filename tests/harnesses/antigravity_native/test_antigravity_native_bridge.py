@@ -5724,3 +5724,146 @@ def test_framed_composer_with_a_real_draft_keeps_its_text() -> None:
     region = _mod._agy_input_region(f"{sep}\n> hello there\n{sep}\n? for shortcuts")
 
     assert _mod._agy_draft_candidate_lines(region) == ["hello there"]
+
+
+@pytest.mark.parametrize(
+    "composer",
+    [
+        # Truncated with Unicode ellipsis by Ink/narrow panes.
+        "> Auto mode: edits & safe commands…",
+        "> Auto mode: edits & safe commands auto-approved…",
+        "> Plan mode: research & plan only…",
+        # Word-wrapped across multiple lines inside the composer.
+        "> Auto mode: edits & safe commands\n  auto-approved (shift+tab to cycle)",
+        "> Auto mode: edits & safe\n  commands auto-approved\n  (shift+tab to cycle)",
+        # Mid-word / hyphen-wrapped across lines.
+        "> Auto mode: edits & safe commands auto-\n  approved (shift+tab to cycle)",
+        # Wrapped and truncated at the end.
+        "> Auto mode: edits & safe commands\n  auto-approved (shift+tab...",
+        "> Auto mode: edits & safe commands\n  auto-approved (shift+tab…",
+        # Rendered on a non-prompt row below an empty prompt glyph.
+        ">\n  Auto mode: edits & safe commands...",
+        ">\n  Auto mode: edits & safe commands…",
+        ">\n  Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        ">\n  Auto mode: edits & safe commands\n  auto-approved (shift+tab to cycle)",
+    ],
+    ids=[
+        "unicode-ellipsis-auto",
+        "unicode-ellipsis-auto-approved",
+        "unicode-ellipsis-plan",
+        "wrapped-2-lines",
+        "wrapped-3-lines",
+        "wrapped-mid-word",
+        "wrapped-ascii-ellipsis",
+        "wrapped-unicode-ellipsis",
+        "non-prompt-ascii-ellipsis",
+        "non-prompt-unicode-ellipsis",
+        "non-prompt-full",
+        "non-prompt-wrapped",
+    ],
+)
+def test_auto_mode_placeholder_variants_are_empty_drafts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+    composer: str,
+) -> None:
+    """Narrow/wrapped/Unicode-truncated/non-prompt mode hints never block as earlier drafts."""
+    sep = "─" * 40
+    framed_pane = f"{sep}\n{composer}\n{sep}\n? for shortcuts"
+    assert _mod._agy_draft_candidate_lines(_mod._agy_input_region(framed_pane)) == []
+    assert _mod._pane_with_empty_input_box(tmp_path, _AGY_SOCKET, "main", framed_pane) == (
+        framed_pane
+    )
+
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    content = "Reply with exactly WORKING"
+    tui = {"pane": framed_pane}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = f"{sep}\n> {content}\n{sep}\n? for shortcuts"
+        if cmd[-1] == "Enter":
+            tui["pane"] = f"{sep}\n{composer}\n{sep}\nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        # Single bottom separator rule when the top rule scrolled away or was omitted.
+        f">\n{'─' * 40}\n  Auto mode: edits & safe commands...\n? for shortcuts",
+        f">\n{'─' * 40}\n  Hindsight\n? for shortcuts",
+        # Unframed composer with footer/status chrome inside the tail.
+        ">\n  Auto mode: edits & safe commands...\n? for shortcuts",
+    ],
+    ids=["single-bottom-rule-mode-hint", "single-bottom-rule-status", "unframed-mode-hint"],
+)
+def test_single_rule_and_footer_chrome_are_not_misread_as_drafts(
+    tmp_path: Path, pane: str
+) -> None:
+    """Footer/status lines under a single separator rule never leak into draft candidates."""
+    region = _mod._agy_input_box_rows(pane)
+    assert region is not None
+    assert _mod._agy_draft_candidate_lines(region) == []
+    assert _mod._pane_with_empty_input_box(tmp_path, _AGY_SOCKET, "main", pane) == pane
+
+
+def test_draft_candidate_lines_ignores_border_and_status_chrome() -> None:
+    """Separator rules, Interrupted, and wrapped send-immediately hints are not draft lines."""
+    region = (
+        f">{'─' * 10}\n"  # prompt line starting with >─ stays literal if typed
+        f"{'─' * 40}\n"
+        "Interrupted.\n"
+        "  onto a second row (alt+m to send immediately)\n"
+        "  Auto mode: edits & safe commands...\n"
+    )
+    assert _mod._agy_draft_candidate_lines(region) == ["─" * 10]
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        # Wrapped lookalike without the ``(shift+tab to cycle)`` suffix is still a draft.
+        "> Auto mode: edits & safe commands\n  auto-approved\n? for shortcuts",
+        # Unicode-ellipsis lookalikes that do not match agy's exact hint prefixes still block.
+        "> Plan mode: research the bug…\n? for shortcuts",
+        "> Auto mode…\n? for shortcuts",
+        # A real draft above a non-prompt mode hint still blocks delivery.
+        "> fix the failing test\n  Auto mode: edits & safe commands...\n? for shortcuts",
+        (
+            "> fix the failing test\n"
+            "  Auto mode: edits & safe commands\n"
+            "  auto-approved (shift+tab to cycle)\n"
+            "? for shortcuts"
+        ),
+    ],
+    ids=[
+        "wrapped-lookalike",
+        "unicode-ellipsis-plan-lookalike",
+        "unicode-ellipsis-short-lookalike",
+        "real-draft-above-mode-hint",
+        "real-draft-above-wrapped-mode-hint",
+    ],
+)
+def test_real_and_lookalike_drafts_still_block_after_auto_mode_fix(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, leftover: str
+) -> None:
+    """Wrapped lookalikes and real drafts with mode hints nearby still block delivery."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = leftover
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []

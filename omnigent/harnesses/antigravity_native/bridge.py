@@ -3030,10 +3030,24 @@ def _draft_in_input_region(
 
 def _is_agy_mode_placeholder(text: str) -> bool:
     """Whether *text* is one of agy's mode hints, whole or cut to fit a narrow pane."""
-    shown = text.removesuffix("...")
-    if shown == text:
-        return text in _AGY_MODE_PLACEHOLDERS
-    return " mode:" in shown and any(hint.startswith(shown) for hint in _AGY_MODE_PLACEHOLDERS)
+    normalized = _collapse_ws(text)
+    if normalized in _AGY_MODE_PLACEHOLDERS:
+        return True
+    for suffix in ("...", "…"):
+        if normalized.endswith(suffix):
+            shown = normalized[: -len(suffix)]
+            return " mode:" in shown and any(
+                hint.startswith(shown) for hint in _AGY_MODE_PLACEHOLDERS
+            )
+    return False
+
+
+def _is_wrapped_agy_mode_placeholder(lines: list[str]) -> bool:
+    """Whether *lines* form one of agy's mode hints wrapped across composer rows."""
+    return bool(lines) and any(
+        _is_agy_mode_placeholder(joined)
+        for joined in (_collapse_ws(" ".join(lines)), _collapse_ws("".join(lines)))
+    )
 
 
 def _agy_draft_candidate_lines(region: str) -> list[str]:
@@ -3044,10 +3058,12 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     empty composer (:data:`_AGY_MODE_PLACEHOLDERS`), even when the user's own text
     contains a word like ``Generating`` or a footer phrase — otherwise a
     legitimate message would be filtered out and misread as "never rendered".
-    Status/footer rows (idle/active/"Generating …") carry no ``>`` prompt, so the
-    chrome filters apply only to those non-draft lines.
+    Status/footer rows (idle/active/"Generating …", separator rules, and
+    non-prompt mode hints) carry no ``>`` prompt, so the chrome filters apply
+    only to those non-draft lines. A mode placeholder wrapped across multiple
+    composer rows is also filtered out.
     """
-    candidates: list[str] = []
+    entries: list[tuple[str, bool]] = []
     for raw_line in region.splitlines():
         line = raw_line.strip()
         if not line or line == ">":
@@ -3055,16 +3071,33 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
         if line.startswith(">"):
             draft = line[1:].strip()
             if draft and not _is_agy_mode_placeholder(draft):
-                candidates.append(draft)
+                entries.append((draft, True))
+            continue
+        if _agy_separator_line(line):
             continue
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
             continue
         if "Generating" in line:
             continue
         # A running turn's status rows can be drawn inside the box, e.g. a queued chip.
-        if _AGY_ACTIVITY_ROW_RE.match(line) or line.startswith(_AGY_THINKING_ROW_PREFIX):
+        if (
+            _AGY_ACTIVITY_ROW_RE.match(line)
+            or line.startswith(_AGY_THINKING_ROW_PREFIX)
+            or line.endswith(_AGY_SEND_IMMEDIATELY_HINT)
+            or _AGY_INTERRUPTED_ROW_RE.match(line)
+        ):
             continue
-        candidates.append(line)
+        if _is_agy_mode_placeholder(line):
+            continue
+        entries.append((line, False))
+    candidates = [text for text, _ in entries]
+    if _is_wrapped_agy_mode_placeholder(candidates):
+        return []
+    for idx in range(1, len(entries)):
+        if all(not is_prompt for _, is_prompt in entries[idx:]) and (
+            _is_wrapped_agy_mode_placeholder(candidates[idx:])
+        ):
+            return candidates[:idx]
     return candidates
 
 
@@ -3687,7 +3720,9 @@ def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
     footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)
     rows: list[str] = []
     for line in lines[prompt_rows[-1] :]:
-        if any(marker in line for marker in footer_markers):
+        if (rows and _agy_separator_line(line)) or any(
+            marker in line for marker in footer_markers
+        ):
             break
         rows.append(line)
     return "\n".join(rows)
