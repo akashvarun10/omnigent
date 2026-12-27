@@ -1013,6 +1013,11 @@ class SysSessionCreateTool(Tool):
             "or in a new one; the project's agent, workspace and git defaults don't apply. "
             "A project_name other than this session's project makes a standalone "
             "session there, not a nested agent. "
+            "Pass standalone=true to create a top-level project session (in this session's "
+            "project unless project_name or project_id overrides it) without attaching it "
+            "to your session family; omitting placement with standalone=true defaults to "
+            "same_host. Pass role (e.g. 'orchestrator', 'coder', 'reviewer') to tag the "
+            "session with its orchestration role metadata. "
             "An independent worker's optional "
             f"first message must contain 1–{SESSION_MESSAGE_MAX_CHARS} characters. "
             "Independent sessions do not forward replies: "
@@ -1046,10 +1051,30 @@ class SysSessionCreateTool(Tool):
                             "type": "string",
                             "enum": ["child", "same_host", "host", "managed"],
                             "description": (
-                                "Default child; same_host, host or managed launches a private "
-                                "independent session (agent_id only), grouped in this family "
-                                "when nested agents are enabled, unless project_name names "
-                                "another project."
+                                "Default child (or same_host when standalone=true); same_host, "
+                                "host or managed launches a private independent session "
+                                "(agent_id only), grouped in this family when nested agents are "
+                                "enabled, unless standalone=true or project_name names another "
+                                "project."
+                            ),
+                        },
+                        "standalone": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional (default false). When true, creates a top-level "
+                                "project session (same project as the caller unless "
+                                "project_name/project_id overrides it) that is NOT bound into "
+                                "the caller's session family, and stamps "
+                                "omnigent.orchestrated_by metadata. Requires agent_id and "
+                                "cannot be combined with placement='child'; if placement is "
+                                "omitted, defaults to 'same_host'."
+                            ),
+                        },
+                        "role": {
+                            "type": "string",
+                            "description": (
+                                "Optional orchestration role label stamped on the new session "
+                                "as omnigent.role, e.g. 'orchestrator', 'coder', or 'reviewer'."
                             ),
                         },
                         "host_id": {

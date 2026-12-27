@@ -25,6 +25,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import sys
 import urllib.error
 import urllib.parse
@@ -997,3 +999,549 @@ def run_route_subagent_main(
     if output is not None:
         sys.stdout.write(json.dumps(output))
     return 0
+
+
+# ── CLI shell-out redirect guard ────────────────────────────────────────────
+#
+# When a harness holds ``sys_session_create``, shelling out to a sibling coding
+# harness CLI (e.g. ``Bash("codex exec ...")``) bypasses Omnigent entirely:
+# the spawned harness gets no session record, never appears on the Project
+# Kanban board, and traps tool approvals inside terminal output. The guard
+# below inspects shell tool calls and redirects raw CLI launches to
+# ``sys_session_create(standalone=True, ...)``.
+
+#: Shell tool names across supported harnesses.
+SHELL_TOOL_NAMES: tuple[str, ...] = ("Bash", "bash", "shell", "shell_command", "exec_command")
+_SHELL_TOOL_NAMES_LOWER = frozenset(name.lower() for name in SHELL_TOOL_NAMES)
+#: Claude Code ``PreToolUse`` matcher for its shell tool.
+BASH_TOOL_MATCHER = "Bash"
+
+#: Opt-out escape hatch: set to ``"0"``, ``"false"``, ``"no"``, or ``"off"``
+#: to allow direct harness CLI invocations in shells (e.g. when testing a CLI
+#: binary itself).
+CLI_REDIRECT_GUARD_ENV_VAR = "OMNIGENT_CLI_REDIRECT_GUARD"
+_FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+
+#: Sibling coding harness CLI executables -> human-readable harness labels.
+#: Intentionally omits ``goose`` because ``goose`` collides with the widely
+#: used Go SQL database migration tool (``goose up`` / ``goose status``).
+HARNESS_CLI_BINARIES: dict[str, str] = {
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "cursor": "Cursor",
+    "cursor-agent": "Cursor",
+    "opencode": "OpenCode",
+    "pi": "Pi",
+    "kimi": "Kimi",
+    "kiro-cli": "Kiro",
+    "qwen": "Qwen",
+    "hermes": "Hermes",
+    "devin": "Devin",
+}
+
+#: Package specifiers run via ``npx`` / ``bunx`` / ``pnpm dlx`` / ``yarn dlx``
+#: / ``npm exec`` / ``uvx`` -> ``(canonical_cli_name, harness_label)``.
+_HARNESS_CLI_PACKAGES: dict[str, tuple[str, str]] = {
+    "@openai/codex": ("codex", "Codex"),
+    "@anthropic-ai/claude-code": ("claude", "Claude Code"),
+    "opencode-ai": ("opencode", "OpenCode"),
+    "@mariozechner/pi-coding-agent": ("pi", "Pi"),
+    "kimi-cli": ("kimi", "Kimi"),
+    "@qwen-code/qwen-code": ("qwen", "Qwen"),
+}
+
+#: Flags that indicate a purely informational CLI query rather than a session
+#: launch (matched before ``--``).
+_BENIGN_CLI_FLAGS = frozenset({"--help", "-h", "--version", "-V"})
+#: Flags that are benign when they are the *only* arguments (no prompt/task).
+_BENIGN_STANDALONE_FLAGS = frozenset({"-v", "--verbose"})
+#: Subcommands that perform auth, inspection, or maintenance rather than
+#: launching a coding agent session.
+_BENIGN_CLI_SUBCOMMANDS = frozenset(
+    {
+        "help",
+        "version",
+        "login",
+        "logout",
+        "auth",
+        "doctor",
+        "config",
+        "mcp",
+        "completion",
+        "completions",
+        "update",
+        "upgrade",
+        "install",
+        "uninstall",
+        "setup-token",
+        "models",
+        "features",
+        "whoami",
+    }
+)
+#: Cursor-specific non-agent IDE/extension management flags.
+_CURSOR_BENIGN_FLAGS = frozenset(
+    {
+        "--list-extensions",
+        "--install-extension",
+        "--uninstall-extension",
+        "--show-versions",
+        "--status",
+        "--locate-shell-integration-path",
+    }
+)
+
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_REDIR_PREFIX_RE = re.compile(r"^\d*[<>].*$")
+_SHELL_SEPARATORS = frozenset({";", "&", "&&", "|", "||", "(", ")", "{", "}", "\n"})
+_SHELL_KEYWORDS = frozenset({"then", "do", "else", "elif", "!"})
+_SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+_PKG_RUNNERS = frozenset({"npx", "bunx", "uvx"})
+_DLX_MANAGERS = frozenset({"pnpm", "yarn", "npm"})
+_SIMPLE_WRAPPERS = frozenset({"nohup", "time", "exec", "builtin", "caffeinate"})
+
+#: Hook timeout budget for the pure-local CLI redirect guard (no network I/O).
+CLI_GUARD_HOOK_TIMEOUT_S = 5.0
+
+
+def is_shell_tool(tool_name: Any) -> bool:  # type: ignore[explicit-any]
+    """Report whether *tool_name* is a shell execution tool."""
+    return isinstance(tool_name, str) and tool_name.strip().lower() in _SHELL_TOOL_NAMES_LOWER
+
+
+def cli_redirect_guard_disabled() -> bool:
+    """Report whether the CLI redirect guard is disabled via environment."""
+    raw = os.environ.get(CLI_REDIRECT_GUARD_ENV_VAR, "").strip().lower()
+    return raw in _FALSY_ENV_VALUES
+
+
+def _tokenize_shell(command: str) -> list[str] | None:
+    """Tokenize a POSIX shell command, preserving quotes and command separators.
+
+    Returns ``None`` on malformed syntax (e.g. unclosed quotes or complex
+    heredocs) so the guard fails open instead of raising or false-positiving.
+    """
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        lex.commenters = "#"
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def _split_command_segments(tokens: Sequence[str]) -> list[list[str]]:
+    """Split a shell token stream into individual simple-command segments."""
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEPARATORS:
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        if not current and tok in _SHELL_KEYWORDS:
+            continue
+        current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _strip_package_version(spec: str) -> str:
+    """Strip a trailing ``@version`` tag from an npm/package specifier."""
+    if spec.startswith("@"):
+        # Scoped package: ``@scope/name@version`` -> ``@scope/name``.
+        slash = spec.find("/")
+        if slash == -1:
+            return spec
+        at = spec.find("@", slash + 1)
+        return spec[:at] if at != -1 else spec
+    at = spec.find("@")
+    return spec[:at] if at != -1 else spec
+
+
+def _match_harness_binary(token: str, *, allow_package_spec: bool) -> tuple[str, str] | None:
+    """Resolve a command token to ``(cli_name, harness_label)``, or ``None``."""
+    if not token:
+        return None
+    if allow_package_spec:
+        pkg = _strip_package_version(token).lower()
+        if pkg in _HARNESS_CLI_PACKAGES:
+            return _HARNESS_CLI_PACKAGES[pkg]
+        if not token.startswith("@") and "/" not in token and "\\" not in token:
+            base = pkg
+        else:
+            base = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    else:
+        base = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    label = HARNESS_CLI_BINARIES.get(base)
+    return (base, label) if label is not None else None
+
+
+def _is_benign_cli_args(cli_name: str, args: Sequence[str]) -> bool:
+    """Report whether *args* represent a harmless info/admin CLI invocation."""
+    if not args:
+        return False
+    pre_double_dash: list[str] = []
+    for arg in args:
+        if arg == "--":
+            break
+        pre_double_dash.append(arg)
+    if any(arg in _BENIGN_CLI_FLAGS for arg in pre_double_dash):
+        return True
+    if cli_name in ("cursor", "cursor-agent") and any(
+        arg in _CURSOR_BENIGN_FLAGS
+        or arg.startswith(("--install-extension=", "--uninstall-extension="))
+        for arg in pre_double_dash
+    ):
+        return True
+    if all(arg in _BENIGN_STANDALONE_FLAGS for arg in pre_double_dash) and len(
+        pre_double_dash
+    ) == len(args):
+        return True
+    # First non-flag token is the subcommand (if any); benign admin/info
+    # subcommands like ``codex login`` or ``claude doctor`` are not agent runs.
+    first_positional = next((arg for arg in pre_double_dash if not arg.startswith("-")), None)
+    return first_positional is not None and first_positional.lower() in _BENIGN_CLI_SUBCOMMANDS
+
+
+def _inspect_segment(segment: Sequence[str], *, depth: int) -> tuple[str, str] | None:
+    """Inspect one simple-command segment for a harness CLI invocation."""
+    idx = 0
+    n = len(segment)
+    allow_package_spec = False
+
+    while idx < n:
+        tok = segment[idx]
+        if _ENV_ASSIGNMENT_RE.match(tok):
+            idx += 1
+            continue
+        if tok in ("<", ">", ">>", "2>", "2>>", "&>"):
+            idx += 2
+            continue
+        if _REDIR_PREFIX_RE.match(tok):
+            idx += 1
+            continue
+
+        base = tok.rsplit("/", 1)[-1].lower()
+
+        if base in _SIMPLE_WRAPPERS:
+            idx += 1
+            if base == "time" and idx < n and segment[idx] == "-p":
+                idx += 1
+            continue
+
+        if base == "command":
+            idx += 1
+            while idx < n and segment[idx].startswith("-") and segment[idx] != "--":
+                flag = segment[idx]
+                if "v" in flag or "V" in flag:
+                    # ``command -v codex`` / ``command -V codex`` is a lookup.
+                    return None
+                idx += 1
+            if idx < n and segment[idx] == "--":
+                idx += 1
+            continue
+
+        if base == "env":
+            idx += 1
+            while idx < n:
+                arg = segment[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-u", "-C", "--unset", "--chdir"):
+                    idx += 2
+                    continue
+                if arg.startswith("-") or _ENV_ASSIGNMENT_RE.match(arg):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if base == "sudo":
+            idx += 1
+            while idx < n:
+                arg = segment[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U"):
+                    idx += 2
+                    continue
+                if arg.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if base == "nice":
+            idx += 1
+            while idx < n and segment[idx].startswith("-"):
+                if segment[idx] in ("-n", "--adjustment"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+
+        if base == "ionice":
+            idx += 1
+            while idx < n and segment[idx].startswith("-"):
+                if segment[idx] in ("-c", "-n", "-p", "-P", "-u"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+
+        if base == "stdbuf":
+            idx += 1
+            while idx < n and segment[idx].startswith("-"):
+                if segment[idx] in ("-i", "-o", "-e"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+
+        if base == "timeout":
+            idx += 1
+            while idx < n and segment[idx].startswith("-"):
+                arg = segment[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-s", "-k", "--signal", "--kill-after"):
+                    idx += 2
+                else:
+                    idx += 1
+            # Skip the positional duration argument (e.g. ``60``, ``5m``).
+            if idx < n:
+                idx += 1
+            continue
+
+        if base in _PKG_RUNNERS:
+            allow_package_spec = True
+            idx += 1
+            while idx < n and segment[idx].startswith("-"):
+                arg = segment[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-p", "--package", "--from"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+
+        if base in _DLX_MANAGERS and idx + 1 < n and segment[idx + 1] in ("dlx", "exec"):
+            allow_package_spec = True
+            idx += 2
+            while idx < n and segment[idx].startswith("-"):
+                arg = segment[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-p", "--package"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+
+        if base in _SHELL_INTERPRETERS and depth < 2:
+            sub_idx = idx + 1
+            while sub_idx < n and segment[sub_idx].startswith("-"):
+                flag = segment[sub_idx]
+                if flag == "--":
+                    break
+                if not flag.startswith("--") and "c" in flag[1:]:
+                    if sub_idx + 1 < n:
+                        return detect_harness_cli_invocation(
+                            segment[sub_idx + 1], _depth=depth + 1
+                        )
+                    return None
+                sub_idx += 1
+            return None
+
+        matched = _match_harness_binary(tok, allow_package_spec=allow_package_spec)
+        if matched is None:
+            return None
+        cli_name, harness_label = matched
+        if _is_benign_cli_args(cli_name, segment[idx + 1 :]):
+            return None
+        return (cli_name, harness_label)
+
+    return None
+
+
+def detect_harness_cli_invocation(
+    command: str,
+    *,
+    _depth: int = 0,
+) -> tuple[str, str] | None:
+    """
+    Detect a direct sibling coding-harness CLI invocation in a shell command.
+
+    Parses *command* with POSIX shell quoting rules so mentions inside strings
+    (``git commit -m "fix codex"``, ``rg codex``, ``echo codex``), lookups
+    (``which codex``, ``command -v codex``), and harmless info/admin checks
+    (``codex --version``, ``claude --help``, ``codex login``) return ``None``.
+    Returns ``(cli_name, harness_label)`` for actual invocations including
+    chained commands (``cd foo && codex exec ...``), env prefixes, wrappers
+    (``npx``, ``bunx``, ``pnpm dlx``, ``timeout``, ``env``), and ``sh -c``.
+
+    :param command: Shell command string from a ``Bash`` / ``shell`` tool call.
+    :param _depth: Internal recursion guard for ``sh -c`` / ``bash -c``.
+    :returns: ``(cli_name, harness_label)`` if an invocation is detected, else
+        ``None``.
+    """
+    if not command or not command.strip() or _depth > 2:
+        return None
+    tokens = _tokenize_shell(command)
+    if not tokens:
+        return None
+    for segment in _split_command_segments(tokens):
+        hit = _inspect_segment(segment, depth=_depth)
+        if hit is not None:
+            return hit
+    return None
+
+
+def cli_redirect_reason(
+    cli_name: str,
+    harness_label: str,
+    *,
+    requesting_harness: str | None = None,
+) -> str:
+    """
+    Build the deny reason redirecting a raw CLI shell-out to ``sys_session_create``.
+
+    :param cli_name: Matched CLI binary name, e.g. ``"codex"``.
+    :param harness_label: Human-readable harness name, e.g. ``"Codex"``.
+    :param requesting_harness: Harness whose model reads this, used to spell
+        the MCP tool names via :func:`mcp_tool_name`.
+    :returns: Actionable deny reason instructing the agent to use
+        ``sys_session_create(standalone=True, ...)``.
+    """
+    create = mcp_tool_name(_SPAWN_TOOL, requesting_harness)
+    agent_list = mcp_tool_name(_AGENT_LIST_TOOL, requesting_harness)
+    return (
+        f"Do not shell out to the `{cli_name}` CLI directly via a shell command: "
+        f"raw {harness_label} subprocesses have no Omnigent session record, never appear "
+        "on the Project Kanban board, and trap tool approvals inside terminal output. "
+        f"Instead, launch {harness_label} as a managed Omnigent session with "
+        f'{create}(agent_id="<id from {agent_list}>", standalone=True, '
+        'message="<your task brief>") so it appears on the Project Kanban board with '
+        "its own visible status and interactive tool approvals. "
+        f"{_mcp_discovery_note(requesting_harness)} "
+        f"Make that call now instead of running `{cli_name}`."
+    )
+
+
+def guard_cli_shell_out(
+    payload: dict[str, Any],  # type: ignore[explicit-any]
+    *,
+    harness: str | None = None,
+    bridge_dir: str | Path | None = None,
+    router_dir: str | Path | None = None,
+    available_tools: frozenset[str] | None = None,
+) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """
+    Guard a ``PreToolUse`` shell tool call against raw harness CLI shell-outs.
+
+    Activates only when:
+    1. :data:`CLI_REDIRECT_GUARD_ENV_VAR` is not set to a falsy opt-out value.
+    2. ``tool_name`` is a shell tool (:func:`is_shell_tool`).
+    3. The shell command invokes a sibling coding harness CLI
+       (:func:`detect_harness_cli_invocation`).
+    4. The session explicitly advertises ``sys_session_create`` (via
+       *available_tools* or ``tool_relay.json`` in *bridge_dir* / *router_dir*).
+       Unlike :func:`routed_spawn_instruction`, an absent or unreadable relay
+       file fails open (returns ``None``) so sessions without spawn capability
+       are never blocked.
+
+    :param payload: ``PreToolUse`` hook payload.
+    :param harness: Requesting harness, e.g. ``"claude-native"`` or
+        ``"claude-sdk"``, used to format MCP tool names in the deny reason.
+    :param bridge_dir: Session bridge directory holding ``tool_relay.json``.
+    :param router_dir: Fallback directory holding ``tool_relay.json``.
+    :param available_tools: Explicit set of Omnigent tools held by the session.
+        When ``None``, reads ``tool_relay.json`` from *bridge_dir* /
+        *router_dir* / discovered router dir.
+    :returns: ``PreToolUse`` deny hook output, or ``None`` for "no opinion".
+    """
+    if cli_redirect_guard_disabled():
+        return None
+    if not is_shell_tool(payload.get("tool_name")):
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        command = tool_input.get("cmd")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    hit = detect_harness_cli_invocation(command)
+    if hit is None:
+        return None
+    if available_tools is None:
+        relay_dir = bridge_dir or router_dir or discover_router_dir()
+        tools = advertised_relay_tools(relay_dir)
+    else:
+        tools = available_tools
+    if _SPAWN_TOOL not in tools:
+        return None
+    cli_name, harness_label = hit
+    return _deny(cli_redirect_reason(cli_name, harness_label, requesting_harness=harness))
+
+
+def run_cli_guard_main(
+    argv: Sequence[str],
+    *,
+    prog: str = "omnigent-cli-redirect-guard",
+    harness: str | None = None,
+    label: str | None = None,
+) -> int:
+    """
+    Run the CLI shell-out redirect guard as a ``PreToolUse`` hook subprocess.
+
+    :param argv: Command-line arguments after the subcommand, if any.
+    :param prog: Program label for usage text.
+    :param harness: Default harness label when ``--harness`` is omitted.
+    :param label: Diagnostic prefix; ``None`` uses *prog*.
+    :returns: Always ``0`` so a guard error never breaks a shell tool call.
+    """
+    args = parse_hook_args(prog, argv)
+    payload = read_stdin_payload(label or prog)
+    if payload is None:
+        return 0
+    output = guard_cli_shell_out(
+        payload,
+        harness=args.harness or harness,
+        bridge_dir=args.bridge_dir,
+        router_dir=args.router_dir,
+    )
+    if output is not None:
+        sys.stdout.write(json.dumps(output))
+    return 0
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "cli-guard":
+        return run_cli_guard_main(raw[1:])
+    print(
+        f"omnigent subagent router: unknown subcommand {raw[0] if raw else ''!r}",
+        file=sys.stderr,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
+

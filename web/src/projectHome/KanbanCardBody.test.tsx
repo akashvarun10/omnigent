@@ -297,4 +297,70 @@ describe("KanbanCardBody", () => {
     expect(screen.getByTestId("kanban-card-response")).toHaveTextContent("Newer reply B.");
     expect(screen.getByTestId("kanban-card-response")).not.toHaveTextContent("Older reply A.");
   });
+
+  it("renders a readable harness pill, role pill, and orchestrated indicator when labeled", () => {
+    renderCard(
+      session("worker", "Implement OAuth callback", {
+        status: "running",
+        updated_at: 100,
+        family: undefined,
+        harness: "codex-native",
+        labels: {
+          "omnigent.wrapper": "codex-native-ui",
+          "omnigent.role": "coder",
+          "omnigent.orchestrated_by": "orch_1",
+          "omnigent.orchestrator_title": "Auth epic",
+        },
+      }),
+    );
+    expect(screen.getByTestId("kanban-card-harness-pill")).toHaveTextContent("Codex");
+    expect(screen.getByTestId("kanban-card-role")).toHaveTextContent("Coder");
+    const orchestrated = screen.getByTestId("kanban-card-orchestrated");
+    expect(orchestrated).toHaveTextContent("Orchestrated");
+    expect(orchestrated).toHaveAttribute("title", "Orchestrated by Auth epic");
+  });
+
+  it("omits role and orchestrated indicators on ad-hoc sessions", () => {
+    renderCard(
+      session("adhoc", "Quick scratchpad", {
+        status: "idle",
+        updated_at: 100,
+        family: undefined,
+        labels: { "omnigent.wrapper": "claude-code-native-ui" },
+      }),
+    );
+    expect(screen.getByTestId("kanban-card-harness-pill")).toHaveTextContent("Claude Code");
+    expect(screen.queryByTestId("kanban-card-role")).toBeNull();
+    expect(screen.queryByTestId("kanban-card-orchestrated")).toBeNull();
+  });
+
+  it("shows distinct nested harnesses and cross-harness attention labels on collapsed family cards", () => {
+    const card = renderCard(
+      session("head", "Ship billing migration", {
+        status: "idle",
+        updated_at: 100,
+        labels: { "omnigent.wrapper": "claude-code-native-ui" },
+      }),
+      session("claude-sub", "Read schema", {
+        status: "idle",
+        updated_at: 120,
+        labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+      }),
+      session("codex-sub", "Run migration tests", {
+        status: "running",
+        pending_elicitations_count: 1,
+        updated_at: 200,
+        harness: "codex-native",
+        labels: { "omnigent.wrapper": "codex-native-ui" },
+      }),
+    );
+    expect(card.column).toBe("Needs attention");
+    expect(screen.getByTestId("kanban-card-harness-pill")).toHaveTextContent("Claude Code");
+    const nestedPills = screen.getAllByTestId("kanban-card-nested-harness");
+    expect(nestedPills).toHaveLength(1);
+    expect(nestedPills[0]).toHaveTextContent("Codex");
+    expect(screen.getByTestId("kanban-card-nested-attention")).toHaveTextContent(
+      "Codex needs attention",
+    );
+  });
 });
