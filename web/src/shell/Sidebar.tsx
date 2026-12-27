@@ -462,6 +462,7 @@ import {
   UNTITLED_CONVERSATION_LABEL,
   withAutomationFolder,
 } from "./sidebarNav";
+import { groupRowsByKanbanStatus, SIDEBAR_KANBAN_DOT_CLASS } from "./sidebarKanbanGroups";
 import { CREATED_BY_SESSION_LABEL_KEY, useSessionCreator } from "./CreatedBySession";
 import { SidebarServerPicker } from "./SidebarServerPicker";
 import { isRowFullyVisible } from "./sidebarRowVisibility";
@@ -2837,6 +2838,7 @@ function ProjectFolder({
           onToggleSelected={onToggleSelected}
           onProjectAssigned={onProjectAssigned}
           reorderGroup={reorderable ? `project:${name}` : undefined}
+          kanbanStatusGroups={!archived}
           emptyMessage={
             loadingFirstPage || sessionError ? undefined : archived ? (
               "No archived sessions"
@@ -5276,6 +5278,7 @@ function ConversationList({
                             groupingUi && !grouped ? undefined : sessionsFilterMenu
                           }
                           reorderGroup={reorderable ? "Sessions" : undefined}
+                          kanbanStatusGroups={activeTab !== "archived"}
                           {...sessionRowProps}
                         />
                       )}
@@ -6138,6 +6141,7 @@ function ConversationSection({
   onProjectAssigned,
   reorderGroup,
   listRef,
+  kanbanStatusGroups = false,
 }: {
   headerDrag?: ProjectHeaderDrag;
   title?: string;
@@ -6202,6 +6206,8 @@ function ConversationSection({
   reorderGroup?: string;
   /** The rows list, for a project folder's Show more slide; keeps every row mounted. */
   listRef?: RefObject<HTMLUListElement | null>;
+  /** Segregate expanded rows into Kanban status buckets with title-only rows. */
+  kanbanStatusGroups?: boolean;
 }) {
   const location = useLocation();
   const rebasePath = useRebasePath();
@@ -6296,6 +6302,19 @@ function ConversationSection({
   const groupingEmptyState = isFeatureEnabled(useContext(ServerInfoContext), "sidebar_grouping_ui");
   const grids = useGridSessions();
   const gridMembers = new Set(grids?.activeGrid ? gridSessionIds(grids.activeGrid.layout) : []);
+  const kanbanActive = kanbanStatusGroups && !isCollapsed && visibleFamilyRows.length > 0;
+  const kanbanUnseenTick = useUnseenTick(kanbanActive);
+  const kanbanDraftIds = useSessionDraftIds(kanbanActive);
+  const kanbanIdPrefix = useId();
+  const kanbanGroups = useMemo(() => {
+    if (!kanbanActive) return null;
+    void kanbanUnseenTick;
+    void kanbanDraftIds;
+    return groupRowsByKanbanStatus(visibleFamilyRows, (row) => {
+      const unseen = showsUnreadFor(row, isConversationUnseen(row.id, row.updated_at, row.status));
+      return statusBucket(row, unseen, hasSessionDraft(row.id));
+    });
+  }, [kanbanActive, kanbanUnseenTick, kanbanDraftIds, visibleFamilyRows]);
   const renderRow = (conv: Conversation, placement?: VirtualRowPlacement) => (
     <ConversationRow
       key={nestedSessionSidebarKey(conv.id)}
@@ -6321,6 +6340,7 @@ function ConversationSection({
       isSelected={selectedIds.has(conv.id)}
       onToggleSelected={onToggleSelected}
       onProjectAssigned={onProjectAssigned}
+      titleOnly={kanbanStatusGroups}
       {...reorderByRow.get(conv)}
     />
   );
@@ -6430,6 +6450,40 @@ function ConversationSection({
             ) : (
               <p className="px-2 py-1 text-ui text-muted-foreground">{emptyMessage}</p>
             )
+          ) : kanbanGroups ? (
+            <ul
+              ref={listRef}
+              data-testid="sidebar-kanban-groups"
+              className={cn("flex flex-col gap-px", indentRows && "pl-6")}
+            >
+              {kanbanGroups.flatMap((lane, laneIndex) => {
+                const slug = lane.bucket.toLowerCase().replace(/\s+/g, "-");
+                const headingId = `${kanbanIdPrefix}-${slug}`;
+                return [
+                  <li
+                    key={`kanban-lane:${lane.bucket}`}
+                    id={headingId}
+                    role="presentation"
+                    data-testid={`sidebar-kanban-lane-${slug}`}
+                    className={cn(
+                      "flex items-center gap-1.5 px-2 pb-1 text-[11px] font-medium text-muted-foreground select-none",
+                      laneIndex === 0 ? "pt-0.5" : "pt-2.5",
+                    )}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        SIDEBAR_KANBAN_DOT_CLASS[lane.bucket],
+                      )}
+                    />
+                    <span>{lane.bucket}</span>
+                    <span className="tabular-nums text-muted-foreground/75">{lane.count}</span>
+                  </li>,
+                  ...lane.rows.map((conv) => renderRow(conv)),
+                ];
+              })}
+            </ul>
           ) : rowsScroller ? (
             // Padding, not the list's own, since windowed rows are absolutely placed.
             <div className={cn(indentRows && "pl-6")}>
@@ -7596,10 +7650,13 @@ function ConversationRowImpl({
   nextId,
   reorderIndex,
   placement,
+  titleOnly = false,
 }: {
   conversation: Conversation;
   /** Where the row sits in a windowed list; unset when every row is mounted. */
   placement?: VirtualRowPlacement;
+  /** Render only the single-line thread title without secondary row metadata or leading icon. */
+  titleOnly?: boolean;
   familyIndented?: boolean;
   familyExpanded?: boolean;
   /** Reserve the family icon's gutter so every title lines up with nested titles. */
@@ -7977,21 +8034,26 @@ function ConversationRowImpl({
     (conversation.project_id === enclosingFolder?.id
       ? enclosingFolder?.rolesBySessionId.get(conversation.id)
       : null);
-  const showRowIcon = showHarness || !!factoryRole;
+  const showRowIcon = !titleOnly && (showHarness || !!factoryRole);
   const iconInGutter =
-    !!factoryRole && enclosingFolder !== null && !enclosingFolder.factory && !showHarness;
+    !titleOnly &&
+    !!factoryRole &&
+    enclosingFolder !== null &&
+    !enclosingFolder.factory &&
+    !showHarness;
   const iconInFlow = showRowIcon && !iconInGutter;
   const inOwnProjectFolder =
     enclosingFolder !== null && sessionBelongsToProject(conversation, enclosingFolder, viewerId);
   const metaProject =
-    show.includes("project") && !inOwnProjectFolder && currentProject !== null
+    !titleOnly && show.includes("project") && !inOwnProjectFolder && currentProject !== null
       ? { name: currentProject, icon: projectFlyoutIcon }
       : null;
-  const metaEnvironment = show.includes("environment") ? (
-    <SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />
-  ) : null;
-  const metaRepo = show.includes("repo") ? sessionRepoName(conversation) : null;
-  const metaBranch = useSessionBranch(conversation, show.includes("branch"));
+  const metaEnvironment =
+    !titleOnly && show.includes("environment") ? (
+      <SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />
+    ) : null;
+  const metaRepo = !titleOnly && show.includes("repo") ? sessionRepoName(conversation) : null;
+  const metaBranch = useSessionBranch(conversation, !titleOnly && show.includes("branch"));
   // Overlays (checkbox, badges, controls; each also `-translate-y-1/2`) center on
   // the row, or on the title line — padding + half its 20px box — above a meta line.
   const overlayTop =
@@ -8998,6 +9060,7 @@ const ConversationRow = memo(ConversationRowImpl, (prev, next) => {
     prev.placement?.index === next.placement?.index &&
     prev.placement?.top === next.placement?.top &&
     prev.placement?.measureRef === next.placement?.measureRef &&
+    prev.titleOnly === next.titleOnly &&
     conversationRenderEqual(prev.conversation, next.conversation)
   );
 });
