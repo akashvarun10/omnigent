@@ -368,7 +368,7 @@ def should_skip_permissions(
         autonomous / server-spawned / detached launch).
     :returns: ``True`` when the bypass flag should be appended to the agy argv.
     """
-    if permission_mode == _BYPASS_PERMISSION_MODE:
+    if permission_mode in {_BYPASS_PERMISSION_MODE, "turbo", "skip"}:
         return True
     return headless
 
@@ -402,16 +402,12 @@ def build_agy_launch(
       *conversation_id* MUST be agy's real (discovered) UUID, persisted from a
       prior launch; agy cannot resume the launcher's minted placeholder.
 
-    **Permission mode → agy flag.** ``--dangerously-skip-permissions`` is
-    appended when :func:`should_skip_permissions` says so — i.e. when
-    ``permission_mode == "bypassPermissions"`` OR the launch is *headless*
-    (no interactive client will attach to answer agy's ``request-review``
-    prompt, which would otherwise hang an unattended turn). Otherwise it is
-    omitted so agy's default ``request-review`` prompts the attached user. This
-    is the *only* pre-emptive control agy honors; it is all-or-nothing and
-    cannot be routed to the web UI or made per-tool (the genuine Omnigent policy
-    gate for this harness is post-hoc/audit-only). The flag is not duplicated
-    when *extra_args* already carries it.
+    **Permission mode → agy flag.** ``--dangerously-skip-permissions`` (Turbo)
+    is appended when :func:`should_skip_permissions` says so — i.e. when
+    ``permission_mode`` is ``"bypassPermissions"`` / ``"turbo"`` / ``"skip"``
+    OR the launch is *headless*. Otherwise, ``permission_mode == "auto"`` maps
+    to ``--mode=auto`` and ``permission_mode == "ask"`` maps to
+    ``--mode=default`` unless ``extra_args`` already supplies a ``--mode`` flag.
 
     Both launch paths resolve setup credentials here and pass the resulting
     environment to the child. The terminal spec supplies the workspace cwd.
@@ -424,8 +420,8 @@ def build_agy_launch(
     :param resume: ``True`` to resume an existing conversation; ``False``
         to start a fresh one.
     :param permission_mode: The session's effective Omnigent permission mode,
-        e.g. ``"bypassPermissions"``. ``None`` (the default) is a non-bypass
-        mode. See :func:`should_skip_permissions`.
+        e.g. ``"turbo"``, ``"auto"``, ``"ask"``, or ``"bypassPermissions"``.
+        See :func:`should_skip_permissions`.
     :param headless: ``True`` when no interactive client will attach to the agy
         TUI (sandbox / autonomous / server-spawned / detached). Forces the
         bypass flag so agy does not hang waiting for a ``request-review``
@@ -461,13 +457,15 @@ def build_agy_launch(
         argv.extend(["--conversation", conversation_id])
     if model is not None:
         argv.extend(["--model", model])
-    # Append the coarse bypass flag iff permission mode / headless calls for it,
-    # and only when the caller's pass-through args have not already added it
-    # (a user can pass it explicitly; avoid a confusing duplicate).
-    if should_skip_permissions(permission_mode=permission_mode, headless=headless) and (
-        _SKIP_PERMISSIONS_FLAG not in extra_args
-    ):
-        argv.append(_SKIP_PERMISSIONS_FLAG)
+    has_mode_arg = any(arg == "--mode" or arg.startswith("--mode=") for arg in extra_args)
+    if should_skip_permissions(permission_mode=permission_mode, headless=headless):
+        if _SKIP_PERMISSIONS_FLAG not in extra_args:
+            argv.append(_SKIP_PERMISSIONS_FLAG)
+    elif not has_mode_arg:
+        if permission_mode == "auto":
+            argv.append("--mode=auto")
+        elif permission_mode == "ask":
+            argv.append("--mode=default")
     argv.extend(extra_args)
 
     return argv, launch.extra_env
