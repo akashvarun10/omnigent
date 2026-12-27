@@ -25,6 +25,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleAlertIcon,
+  CloudIcon,
   CornerDownRightIcon,
   FolderGit2Icon,
   GitBranchIcon,
@@ -102,6 +103,7 @@ import {
   kanbanDropAction,
   nestedAttentionLabel,
   projectBoardRows,
+  sessionExecutionInfo,
   sessionOrchestrationInfo,
   sessionRoleLabel,
   takeArrivals,
@@ -776,6 +778,7 @@ export function KanbanCardBody({
   const [headHarness, ...nestedHarnesses] = cardHarnesses(card);
   const roleLabel = sessionRoleLabel(conversation);
   const orchestration = sessionOrchestrationInfo(conversation);
+  const executionInfo = sessionExecutionInfo(conversation);
   const orchestratorDisplay = orchestration
     ? (orchestration.orchestratorTitle ??
       sessionTitlesById.get(orchestration.orchestratorId) ??
@@ -888,6 +891,7 @@ export function KanbanCardBody({
               conversation={headHarness.conversation}
               testId="kanban-card-harness"
               withFallback
+              color
             />
             <span className="truncate">{headHarness.label}</span>
           </span>
@@ -905,6 +909,7 @@ export function KanbanCardBody({
                     conversation={entry.conversation}
                     testId={`kanban-card-nested-harness-icon-${index}`}
                     withFallback
+                    color
                   />
                   <span className="truncate">{entry.label}</span>
                 </span>
@@ -937,6 +942,21 @@ export function KanbanCardBody({
               </TooltipTrigger>
               <TooltipContent>{orchestratedTooltip}</TooltipContent>
             </Tooltip>
+          )}
+          {executionInfo?.target === "remote" && (
+            <span
+              data-testid="kanban-card-execution"
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-xs font-medium",
+                executionInfo.offloadReason?.startsWith("cpu_") ||
+                  executionInfo.offloadReason?.startsWith("workers_")
+                  ? "bg-warning/15 text-warning"
+                  : "bg-brand-accent/15 text-brand-accent",
+              )}
+            >
+              <CloudIcon aria-hidden className="size-3 shrink-0" />
+              <span>{executionInfo.label}</span>
+            </span>
           )}
         </div>
         <div

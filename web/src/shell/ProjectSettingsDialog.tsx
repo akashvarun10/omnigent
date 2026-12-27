@@ -61,6 +61,7 @@ import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 import { ProjectAgentFields, ProjectSettingsField as Field } from "./ProjectAgentFields";
+import { ProjectExecutionOffloadSection } from "@/projectHome/ProjectExecutionOffloadSection";
 
 const NONE = "__none__";
 const CONNECT_HOST = "__connect_host__";
@@ -575,6 +576,8 @@ export function ProjectSettingsDialog({
               </p>
             )}
           </Field>
+
+          <ProjectExecutionOffloadSection projectKey={projectId} disabled={inputsDisabled} />
 
           {(!factoryEnabled || hostId !== SANDBOX_HOST_CHOICE) && (
             <Field
