@@ -109,7 +109,6 @@ import {
   ClockPlusIcon,
   CircleAlertIcon,
   CircleStopIcon,
-  CloudIcon,
   CornerDownRightIcon,
   FolderGit2Icon,
   FolderIcon,
@@ -463,7 +462,11 @@ import {
   UNTITLED_CONVERSATION_LABEL,
   withAutomationFolder,
 } from "./sidebarNav";
-import { groupRowsByKanbanStatus, SIDEBAR_KANBAN_DOT_CLASS } from "./sidebarKanbanGroups";
+import {
+  groupRowsByKanbanStatus,
+  isKanbanLaneExpandedByDefault,
+  SIDEBAR_KANBAN_DOT_CLASS,
+} from "./sidebarKanbanGroups";
 import { CREATED_BY_SESSION_LABEL_KEY, useSessionCreator } from "./CreatedBySession";
 import { SidebarServerPicker } from "./SidebarServerPicker";
 import { isRowFullyVisible } from "./sidebarRowVisibility";
@@ -483,6 +486,7 @@ import {
 } from "@/lib/pullRequestStatus";
 import {
   SessionEnvironmentLabel,
+  SessionExecutionLocationBadge,
   SessionHarnessIcon,
   sessionLocationLabel,
   sessionRepoName,
@@ -6307,6 +6311,9 @@ function ConversationSection({
   const kanbanUnseenTick = useUnseenTick(kanbanActive);
   const kanbanDraftIds = useSessionDraftIds(kanbanActive);
   const kanbanIdPrefix = useId();
+  const [kanbanLaneOverrides, setKanbanLaneOverrides] = useState<
+    Partial<Record<StatusBucket, boolean>>
+  >({});
   const kanbanGroups = useMemo(() => {
     if (!kanbanActive) return null;
     void kanbanUnseenTick;
@@ -6316,6 +6323,14 @@ function ConversationSection({
       return statusBucket(row, unseen, hasSessionDraft(row.id));
     });
   }, [kanbanActive, kanbanUnseenTick, kanbanDraftIds, visibleFamilyRows]);
+  const isKanbanLaneExpanded = (bucket: StatusBucket): boolean =>
+    kanbanLaneOverrides[bucket] ?? isKanbanLaneExpandedByDefault(bucket);
+  const toggleKanbanLane = (bucket: StatusBucket) => {
+    setKanbanLaneOverrides((prev) => {
+      const current = prev[bucket] ?? isKanbanLaneExpandedByDefault(bucket);
+      return { ...prev, [bucket]: !current };
+    });
+  };
   const renderRow = (conv: Conversation, placement?: VirtualRowPlacement) => (
     <ConversationRow
       key={nestedSessionSidebarKey(conv.id)}
@@ -6460,29 +6475,72 @@ function ConversationSection({
               {kanbanGroups.flatMap((lane, laneIndex) => {
                 const slug = lane.bucket.toLowerCase().replace(/\s+/g, "-");
                 const headingId = `${kanbanIdPrefix}-${slug}`;
-                return [
+                const expanded = isKanbanLaneExpanded(lane.bucket);
+                const isDefaultCollapsed = !isKanbanLaneExpandedByDefault(lane.bucket);
+                const header = (
                   <li
                     key={`kanban-lane:${lane.bucket}`}
                     id={headingId}
                     role="presentation"
                     data-testid={`sidebar-kanban-lane-${slug}`}
                     className={cn(
-                      "flex items-center gap-1.5 px-2 pb-1 text-[11px] font-medium text-muted-foreground select-none",
-                      laneIndex === 0 ? "pt-0.5" : "pt-2.5",
+                      laneIndex === 0
+                        ? "pt-0.5"
+                        : isDefaultCollapsed && !expanded
+                          ? "pt-1.5"
+                          : "pt-2.5",
+                      expanded && "pb-1",
                     )}
                   >
-                    <span
-                      aria-hidden="true"
+                    <button
+                      type="button"
+                      aria-expanded={expanded}
+                      data-testid={`sidebar-kanban-lane-toggle-${slug}`}
+                      onClick={() => toggleKanbanLane(lane.bucket)}
                       className={cn(
-                        "size-1.5 shrink-0 rounded-full",
-                        SIDEBAR_KANBAN_DOT_CLASS[lane.bucket],
+                        "flex w-full items-center gap-1.5 text-left text-[11px] font-medium text-muted-foreground transition-colors select-none hover:text-foreground",
+                        !expanded
+                          ? "rounded-md border border-border/60 bg-muted/25 px-2 py-1 hover:bg-muted/45"
+                          : "rounded px-2 py-0.5 hover:bg-muted/30",
                       )}
-                    />
-                    <span>{lane.bucket}</span>
-                    <span className="tabular-nums text-muted-foreground/75">{lane.count}</span>
-                  </li>,
-                  ...lane.rows.map((conv) => renderRow(conv)),
-                ];
+                    >
+                      {expanded ? (
+                        <>
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "size-1.5 shrink-0 rounded-full",
+                              SIDEBAR_KANBAN_DOT_CLASS[lane.bucket],
+                            )}
+                          />
+                          <span>{lane.bucket}</span>
+                          <span className="tabular-nums text-muted-foreground/75">
+                            {lane.count}
+                          </span>
+                          <ChevronRightIcon
+                            aria-hidden="true"
+                            className="ml-auto size-3 shrink-0 rotate-90 text-muted-foreground/70 transition-transform"
+                          />
+                        </>
+                      ) : (
+                        <>
+                          <ChevronRightIcon
+                            aria-hidden="true"
+                            className="size-3 shrink-0 text-muted-foreground/70 transition-transform"
+                          />
+                          <span>{lane.bucket}</span>
+                          <span aria-hidden="true" className="text-muted-foreground/50">
+                            ·
+                          </span>
+                          <span className="tabular-nums text-muted-foreground/75">
+                            {lane.count}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  </li>
+                );
+                return expanded ? [header, ...lane.rows.map((conv) => renderRow(conv))] : [header];
               })}
             </ul>
           ) : rowsScroller ? (
@@ -8259,11 +8317,11 @@ function ConversationRowImpl({
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
           {isIdleStopped && <span className="sr-only">Agent stopped after being idle</span>}
         </span>
-        {conversation.labels?.["omnigent.execution"]?.trim().toLowerCase() === "remote" && (
-          <CloudIcon
-            data-testid="session-row-remote"
-            aria-label="Running remotely"
-            className="ml-1.5 size-3 shrink-0 text-brand-accent"
+        {titleOnly && (
+          <SessionExecutionLocationBadge
+            conversation={conversation}
+            hostsById={hostsById}
+            className="ml-1.5 shrink-0"
           />
         )}
         {familyMenuCount !== undefined && (

@@ -88,6 +88,7 @@ import {
 import { SessionActionsProvider, useSessionActions } from "@/shell/useSessionActions";
 import { showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import {
+  SessionExecutionLocationBadge,
   SessionHarnessIcon,
   sessionLocationLabel,
   sessionRepoName,
@@ -97,6 +98,7 @@ import {
 import {
   boardHarnessOptions,
   cardHarnesses,
+  explicitSessionHarnessLabel,
   filterKanbanCards,
   KANBAN_COLUMNS,
   kanbanColumns,
@@ -563,68 +565,134 @@ function DraggableKanbanCard({
     id: card.conversation.id,
     data: { card },
   });
+  const hostsById = useContext(HostsByIdContext);
   // Touch screens have no hover to reveal the actions menu.
   const menuAlwaysShown = useIsMobileViewport();
+  const nestedMembers = card.members.slice(1);
   return (
-    <div className={cn("group/card relative", isDragging && "opacity-40")}>
-      {/* Listeners only: the card keeps its link semantics rather than dnd-kit's button role. */}
-      <Link
-        ref={setNodeRef}
-        {...listeners}
-        to={`/c/${card.conversation.id}`}
-        draggable={false}
-        data-testid="kanban-card"
-        onClick={(event) => {
-          if (suppressClick()) event.preventDefault();
-        }}
-        className="block rounded-xl focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-      >
-        <KanbanCardBody
-          card={card}
-          hideAwaitingTag={hideAwaitingTag}
-          reserveCornerAction={quickViewHref !== undefined}
-          reserveMenu={menuAlwaysShown ? "always" : "hover"}
-          className={cn(
-            "group-hover/card:border-foreground/25",
-            selected && "border-foreground/40 group-hover/card:border-foreground/40",
-          )}
-        />
-      </Link>
-      {/* Siblings of the card's link, since links can't nest interactive content. */}
-      {!isDragging && (
-        <SessionActionsProvider>
-          <KanbanCardMenu
+    <div className="flex flex-col">
+      <div className={cn("group/card relative", isDragging && "opacity-40")}>
+        {/* Listeners only: the card keeps its link semantics rather than dnd-kit's button role. */}
+        <Link
+          ref={setNodeRef}
+          {...listeners}
+          to={`/c/${card.conversation.id}`}
+          draggable={false}
+          data-testid="kanban-card"
+          onClick={(event) => {
+            if (suppressClick()) event.preventDefault();
+          }}
+          className="block rounded-xl focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <KanbanCardBody
             card={card}
-            projectName={projectName}
-            alwaysShown={menuAlwaysShown}
-            onLeave={selected ? onCloseQuickView : undefined}
+            hideAwaitingTag={hideAwaitingTag}
+            reserveCornerAction={quickViewHref !== undefined}
+            reserveMenu={menuAlwaysShown ? "always" : "hover"}
+            className={cn(
+              "group-hover/card:border-foreground/25",
+              selected && "border-foreground/40 group-hover/card:border-foreground/40",
+            )}
           />
-        </SessionActionsProvider>
-      )}
-      {quickViewHref !== undefined && !isDragging && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              asChild
-              variant="ghost"
-              size="icon-sm"
-              className={cn(
-                "absolute right-2 bottom-2 text-muted-foreground",
-                !selected && "opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100",
-              )}
-            >
-              <Link
-                to={quickViewHref}
-                draggable={false}
-                aria-label={`Quick view ${conversationDisplayLabel(card.conversation)}`}
-                data-testid="kanban-card-quick-view"
+        </Link>
+        {/* Siblings of the card's link, since links can't nest interactive content. */}
+        {!isDragging && (
+          <SessionActionsProvider>
+            <KanbanCardMenu
+              card={card}
+              projectName={projectName}
+              alwaysShown={menuAlwaysShown}
+              onLeave={selected ? onCloseQuickView : undefined}
+            />
+          </SessionActionsProvider>
+        )}
+        {quickViewHref !== undefined && !isDragging && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                asChild
+                variant="ghost"
+                size="icon-sm"
+                className={cn(
+                  "absolute right-2 bottom-2 text-muted-foreground",
+                  !selected && "opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100",
+                )}
               >
-                <SendHorizontalIcon />
+                <Link
+                  to={quickViewHref}
+                  draggable={false}
+                  aria-label={`Quick view ${conversationDisplayLabel(card.conversation)}`}
+                  data-testid="kanban-card-quick-view"
+                >
+                  <SendHorizontalIcon />
+                </Link>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">Quick view</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
+      {!isDragging && nestedMembers.length > 0 && (
+        <div
+          data-testid="kanban-nested-subcards"
+          className="mt-1.5 ml-3 flex flex-col gap-1.5 border-l border-border/70 pl-3"
+        >
+          {nestedMembers.map((member) => {
+            const parkedInTerminal = member.status === "running" && Boolean(member.blocked_on);
+            const needsAttention =
+              (member.pending_elicitations_count ?? 0) > 0 ||
+              member.status === "failed" ||
+              parkedInTerminal;
+            const isWorking =
+              !needsAttention && (member.status === "running" || member.background_work_running);
+            const harnessName = explicitSessionHarnessLabel(member);
+            return (
+              <Link
+                key={member.id}
+                to={`/c/${member.id}`}
+                draggable={false}
+                data-testid="kanban-nested-subcard"
+                className={cn(
+                  "flex flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  needsAttention
+                    ? "border-warning/40 bg-warning/5 hover:border-warning/70"
+                    : "border-border/75 bg-card/75 hover:border-foreground/25",
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-1.5 text-xs">
+                  <SessionHarnessIcon conversation={member} withFallback color />
+                  {harnessName && (
+                    <span className="truncate font-medium text-foreground">{harnessName}</span>
+                  )}
+                  <span aria-hidden className="text-muted-foreground/50">
+                    ·
+                  </span>
+                  {needsAttention ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 font-medium text-warning">
+                      <CircleAlertIcon aria-hidden className="size-3 shrink-0" />
+                      <span>{member.status === "failed" ? "Failed" : "Needs attention"}</span>
+                    </span>
+                  ) : isWorking ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 font-medium text-session-active">
+                      <Loader2Icon aria-hidden className="size-3 shrink-0 animate-spin" />
+                      <span>Working</span>
+                    </span>
+                  ) : (
+                    <span className="shrink-0 text-muted-foreground">Done</span>
+                  )}
+                  <SessionExecutionLocationBadge
+                    conversation={member}
+                    hostsById={hostsById}
+                    className="ml-auto shrink-0"
+                  />
+                </div>
+                <p className="truncate text-xs text-muted-foreground">
+                  {conversationDisplayLabel(member)}
+                </p>
               </Link>
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">Quick view</TooltipContent>
-        </Tooltip>
+            );
+          })}
+        </div>
       )}
     </div>
   );

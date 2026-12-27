@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { statusBucket } from "./sidebarNav";
-import { groupRowsByKanbanStatus, SIDEBAR_KANBAN_BUCKETS } from "./sidebarKanbanGroups";
+import {
+  groupRowsByKanbanStatus,
+  isKanbanLaneExpandedByDefault,
+  SIDEBAR_KANBAN_BUCKETS,
+} from "./sidebarKanbanGroups";
 
 function makeConversation(overrides: Partial<Conversation> & { id: string }): Conversation {
   return {
@@ -80,5 +84,13 @@ describe("groupRowsByKanbanStatus", () => {
 
   it("returns an empty array for no rows", () => {
     expect(groupRowsByKanbanStatus([], () => "Done")).toEqual([]);
+  });
+
+  it("expands only Needs attention and Working by default and collapses Done, Unread, and Draft", () => {
+    expect(isKanbanLaneExpandedByDefault("Needs attention")).toBe(true);
+    expect(isKanbanLaneExpandedByDefault("Working")).toBe(true);
+    expect(isKanbanLaneExpandedByDefault("Unread")).toBe(false);
+    expect(isKanbanLaneExpandedByDefault("Draft")).toBe(false);
+    expect(isKanbanLaneExpandedByDefault("Done")).toBe(false);
   });
 });
