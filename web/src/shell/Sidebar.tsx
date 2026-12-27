@@ -109,6 +109,7 @@ import {
   ClockPlusIcon,
   CircleAlertIcon,
   CircleStopIcon,
+  CloudIcon,
   CornerDownRightIcon,
   FolderGit2Icon,
   FolderIcon,
@@ -8034,7 +8035,7 @@ function ConversationRowImpl({
     (conversation.project_id === enclosingFolder?.id
       ? enclosingFolder?.rolesBySessionId.get(conversation.id)
       : null);
-  const showRowIcon = !titleOnly && (showHarness || !!factoryRole);
+  const showRowIcon = titleOnly || showHarness || !!factoryRole;
   const iconInGutter =
     !titleOnly &&
     !!factoryRole &&
@@ -8258,6 +8259,13 @@ function ConversationRowImpl({
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
           {isIdleStopped && <span className="sr-only">Agent stopped after being idle</span>}
         </span>
+        {conversation.labels?.["omnigent.execution"]?.trim().toLowerCase() === "remote" && (
+          <CloudIcon
+            data-testid="session-row-remote"
+            aria-label="Running remotely"
+            className="ml-1.5 size-3 shrink-0 text-brand-accent"
+          />
+        )}
         {familyMenuCount !== undefined && (
           <span
             data-testid="session-row-family-count"
@@ -8297,7 +8305,12 @@ function ConversationRowImpl({
       {factoryRole ? (
         <FactoryAvatar name={factoryRole.name} colorKey={factoryRole.id} className="size-4" />
       ) : (
-        <SessionHarnessIcon conversation={conversation} testId="session-row-harness" withFallback />
+        <SessionHarnessIcon
+          conversation={conversation}
+          testId="session-row-harness"
+          withFallback
+          color
+        />
       )}
     </span>
   );

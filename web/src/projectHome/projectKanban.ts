@@ -21,6 +21,8 @@ import {
 export const ROLE_LABEL_KEY = "omnigent.role";
 export const ORCHESTRATED_BY_LABEL_KEY = "omnigent.orchestrated_by";
 export const ORCHESTRATOR_TITLE_LABEL_KEY = "omnigent.orchestrator_title";
+export const EXECUTION_LABEL_KEY = "omnigent.execution";
+export const OFFLOAD_REASON_LABEL_KEY = "omnigent.offload_reason";
 
 export interface KanbanCard {
   /** The family's head row, or the lone session. */
@@ -37,6 +39,12 @@ export interface KanbanCard {
 export interface SessionOrchestrationInfo {
   orchestratorId: string;
   orchestratorTitle: string | null;
+}
+
+export interface SessionExecutionInfo {
+  target: "local" | "remote";
+  offloadReason: string | null;
+  label: string;
 }
 
 export interface CardHarnessEntry {
@@ -85,6 +93,29 @@ export function sessionOrchestrationInfo(
   return { orchestratorId, orchestratorTitle };
 }
 
+/** Execution target & offload badge metadata from `omnigent.execution` / `omnigent.offload_reason`. */
+export function sessionExecutionInfo(conversation: Conversation): SessionExecutionInfo | null {
+  const rawTarget = conversation.labels?.[EXECUTION_LABEL_KEY]?.trim().toLowerCase();
+  if (rawTarget !== "remote" && rawTarget !== "local") return null;
+  const rawReason = conversation.labels?.[OFFLOAD_REASON_LABEL_KEY]?.trim() || null;
+  if (rawTarget === "local") {
+    return { target: "local", offloadReason: null, label: "Local" };
+  }
+  if (rawReason?.startsWith("cpu_")) {
+    const pct = rawReason.slice(4);
+    return { target: "remote", offloadReason: rawReason, label: `Remote · Offloaded (CPU ${pct})` };
+  }
+  if (rawReason?.startsWith("workers_")) {
+    const count = rawReason.slice(8);
+    return {
+      target: "remote",
+      offloadReason: rawReason,
+      label: `Remote · Offloaded (${count} local workers)`,
+    };
+  }
+  return { target: "remote", offloadReason: rawReason, label: "Remote" };
+}
+
 /**
  * Distinct harnesses represented on a card, head first followed by any
  * additional harnesses from nested members in member order.
@@ -130,7 +161,10 @@ export function boardHarnessOptions(
   }
   return [...samples.entries()]
     .map(([label, sample]) => ({ label, count: counts.get(label) ?? 0, sample }))
-    .sort((a, b) => harnessSortRank(a.label) - harnessSortRank(b.label) || a.label.localeCompare(b.label));
+    .sort(
+      (a, b) =>
+        harnessSortRank(a.label) - harnessSortRank(b.label) || a.label.localeCompare(b.label),
+    );
 }
 
 /**
@@ -260,7 +294,9 @@ export function nestedAttentionLabel(card: KanbanCard): string | null {
   );
   const memberHarnesses = card.attentionMembers.map(explicitSessionHarnessLabel);
   const allKnown = memberHarnesses.every((label): label is string => label !== null);
-  const distinctHarnesses = [...new Set(memberHarnesses.filter((label): label is string => label !== null))];
+  const distinctHarnesses = [
+    ...new Set(memberHarnesses.filter((label): label is string => label !== null)),
+  ];
 
   if (allKnown && distinctHarnesses.length === 1) {
     const harness = distinctHarnesses[0];
@@ -289,7 +325,10 @@ export function filterKanbanCards(
   harnessFilter: string | null = null,
 ): KanbanCard[] {
   return cards.filter((card) => {
-    if (harnessFilter !== null && !cardHarnesses(card).some((entry) => entry.label === harnessFilter)) {
+    if (
+      harnessFilter !== null &&
+      !cardHarnesses(card).some((entry) => entry.label === harnessFilter)
+    ) {
       return false;
     }
     return filterConversations(card.members, searchQuery).length > 0;
