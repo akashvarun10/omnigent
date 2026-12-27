@@ -2481,6 +2481,7 @@ def register_core_routes(
                 user_id=user_id,
             )
         agent_sibling = False
+        standalone_project_id: str | None = None
         if source is not None and request.app.state.feature_flags.enabled(
             Feature.SIBLING_SESSIONS
         ):
@@ -2515,6 +2516,17 @@ def register_core_routes(
                     )
                 # An agent that names another project gets a standalone session there;
                 # the source and destination checks above still apply.
+                body.sibling_source_id = None
+            elif body.standalone:
+                if not agent_sibling:
+                    raise OmnigentError(
+                        "Standalone sessions cannot join a session family",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                # Standalone orchestrated sessions stay in the caller's project
+                # (unless project_id overrode it) as top-level sessions without
+                # attaching to the caller's session family.
+                standalone_project_id = sibling_source.project_id
                 body.sibling_source_id = None
             elif running_task is not None and running_task.project_id != sibling_source.project_id:
                 body.sibling_source_id = None
@@ -2572,6 +2584,7 @@ def register_core_routes(
             launching_task=launching_task,
             launch_tree=launch_tree,
             running_task=running_task,
+            standalone_project_id=standalone_project_id,
             continuation=continuation,
             level_cap=source_level_cap,
         )
@@ -2624,6 +2637,7 @@ def register_core_routes(
         launching_task: ScheduledTask | None,
         launch_tree: LaunchTree | Exception | None = None,
         running_task: ScheduledTask | None = None,
+        standalone_project_id: str | None = None,
         identity_source: str | None = None,
         continuation: Conversation | None = None,
         propagate_identity_race: bool = False,
@@ -2679,8 +2693,8 @@ def register_core_routes(
                         running_task.project_id
                         if running_task is not None
                         else source.project_id
-                        if source is not None
-                        else None
+                        if source is not None and source.project_id is not None
+                        else standalone_project_id
                     ),
                     created_by_scheduled_task_id=(
                         source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)

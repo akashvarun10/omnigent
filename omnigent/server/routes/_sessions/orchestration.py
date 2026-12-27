@@ -16517,6 +16517,10 @@ async def _create_session_from_existing_agent(
         ]
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
+        if body.standalone:
+            initial_labels["omnigent.orchestrated_by"] = created_by_session_id
+            if created_by is not None and created_by.title:
+                initial_labels.setdefault("omnigent.orchestrator_title", created_by.title)
     from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
     from omnigent.server.routes._mac_chrome_input import (
         foreign_child_labels,

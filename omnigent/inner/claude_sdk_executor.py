@@ -4229,6 +4229,57 @@ class ClaudeSDKExecutor(Executor):
         hooks["PreToolUse"] = entries
         options.hooks = hooks
 
+    def _install_cli_redirect_guard_hook(
+        self,
+        sdk: _ClaudeSDK,
+        options: Any,  # type: ignore[explicit-any]  # ClaudeAgentOptions — avoid a hard sdk import
+        tools: Sequence[Any],  # type: ignore[explicit-any]  # ToolDef sequence
+    ) -> None:
+        """
+        Register the in-process CLI shell-out redirect ``PreToolUse`` hook.
+
+        No-op unless the session exposes ``sys_session_create`` (either among
+        its in-process *tools* or via ``tool_relay.json`` in the discovered
+        router dir) and ``HookMatcher`` is available.
+        """
+        hook_matcher_cls = getattr(sdk, "HookMatcher", None)
+        if hook_matcher_cls is None:
+            return
+        router_dir = subagent_router.discover_router_dir()
+        tool_names = frozenset(
+            name
+            for tool in tools
+            if isinstance((name := getattr(tool, "name", None)), str) and name
+        ) | subagent_router.advertised_relay_tools(router_dir)
+        if "sys_session_create" not in tool_names:
+            return
+
+        async def guard_cli(
+            payload: Any,  # type: ignore[explicit-any]  # HookInput TypedDict
+            tool_use_id: str | None,  # noqa: ARG001 -- HookCallback signature
+            context: Any,  # type: ignore[explicit-any]  # HookContext  # noqa: ARG001 -- HookCallback signature
+        ) -> dict[str, Any]:  # type: ignore[explicit-any]  # HookJSONOutput
+            if not isinstance(payload, dict):
+                return {}
+            output = subagent_router.guard_cli_shell_out(
+                payload,
+                harness="claude-sdk",
+                available_tools=tool_names,
+            )
+            return output or {}
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        entries = list(hooks.get("PreToolUse") or [])
+        entries.append(
+            hook_matcher_cls(
+                matcher=subagent_router.BASH_TOOL_MATCHER,
+                timeout=subagent_router.CLI_GUARD_HOOK_TIMEOUT_S,
+                hooks=[guard_cli],
+            )
+        )
+        hooks["PreToolUse"] = entries
+        options.hooks = hooks
+
     def _ask_user_question_enabled(self, sdk: _ClaudeSDK) -> bool:
         """Whether ``AskUserQuestion`` may be exposed to the model.
 
@@ -4984,6 +5035,7 @@ class ClaudeSDKExecutor(Executor):
         self._install_ask_user_question_hook(sdk, options)
         if "Bash" in base_tools:
             self._install_bash_policy_hook(sdk, options)
+            self._install_cli_redirect_guard_hook(sdk, options, tools)
 
         # Log the full configuration for debugging
         logger.info(

@@ -36,6 +36,7 @@ import {
   MonitorCloudIcon,
   MoreHorizontalIcon,
   SendHorizontalIcon,
+  WorkflowIcon,
   type LucideIcon,
 } from "lucide-react";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
@@ -93,12 +94,16 @@ import {
   useSessionBranch,
 } from "@/shell/sessionRowMeta";
 import {
+  boardHarnessOptions,
+  cardHarnesses,
   filterKanbanCards,
   KANBAN_COLUMNS,
   kanbanColumns,
   kanbanDropAction,
   nestedAttentionLabel,
   projectBoardRows,
+  sessionOrchestrationInfo,
+  sessionRoleLabel,
   takeArrivals,
   type KanbanCard,
 } from "./projectKanban";
@@ -124,10 +129,22 @@ const COLUMN_TAG_ICON: Record<StatusBucket, LucideIcon> = {
   Done: CheckIcon,
 };
 
+const ROLE_TAG_CLASS: Record<string, string> = {
+  orchestrator: "bg-brand-accent/15 text-brand-accent",
+  coder: "bg-session-active/15 text-session-active",
+  reviewer: "bg-warning/15 text-warning",
+};
+
+function rolePillClass(roleLabel: string): string {
+  return ROLE_TAG_CLASS[roleLabel.toLowerCase()] ?? "bg-secondary text-secondary-foreground";
+}
+
 // Host metadata for the cards' Environment, resolved once by the board.
 const HostsByIdContext = createContext<ReadonlyMap<string, Host>>(new Map());
 // Cards that just joined the board, highlighted for ARRIVAL_HIGHLIGHT_MS.
 const ArrivedIdsContext = createContext<ReadonlySet<string>>(new Set());
+// Loaded board session titles keyed by id, so orchestrated cards can name their orchestrator.
+const SessionTitlesByIdContext = createContext<ReadonlyMap<string, string>>(new Map());
 const ARRIVAL_HIGHLIGHT_MS = 2000;
 
 /** Ids of sessions created since the board first loaded, each for a moment. */
@@ -224,6 +241,11 @@ export function ProjectKanbanBoard({
     () => new Map((hosts ?? []).map((host) => [host.host_id, host] as const)),
     [hosts],
   );
+  const sessionTitlesById = useMemo(
+    () => new Map(rows.map((row) => [row.id, conversationDisplayLabel(row)] as const)),
+    [rows],
+  );
+  const [selectedHarness, setSelectedHarness] = useState<string | null>(null);
 
   const [dragged, setDragged] = useState<KanbanCard | null>(null);
   const dragEndedAt = useRef(Number.NEGATIVE_INFINITY);
@@ -250,9 +272,21 @@ export function ProjectKanbanBoard({
     );
   }
 
+  const allBoardCards = KANBAN_COLUMNS.flatMap((column) => columns.get(column)!);
+  const searchMatchedCards = filterKanbanCards(allBoardCards, searchQuery);
+  const harnessOptions = boardHarnessOptions(allBoardCards, searchMatchedCards);
+  const activeHarness =
+    selectedHarness !== null && harnessOptions.some((option) => option.label === selectedHarness)
+      ? selectedHarness
+      : null;
+
   const visibleCards = new Map(
-    KANBAN_COLUMNS.map((column) => [column, filterKanbanCards(columns.get(column)!, searchQuery)]),
+    KANBAN_COLUMNS.map((column) => [
+      column,
+      filterKanbanCards(columns.get(column)!, searchQuery, activeHarness),
+    ]),
   );
+  const hasActiveFilter = searchQuery.trim().length > 0 || activeHarness !== null;
   const renderColumn = (column: StatusBucket, inTab = false) => (
     <KanbanColumn
       key={column}
@@ -260,7 +294,7 @@ export function ProjectKanbanBoard({
       projectName={projectName}
       column={column}
       cards={visibleCards.get(column)!}
-      emptyLabel={searchQuery.trim() ? "No matching sessions" : "No sessions"}
+      emptyLabel={hasActiveFilter ? "No matching sessions" : "No sessions"}
       dropAllowed={dragged !== null && kanbanDropAction(dragged, column) !== null}
       suppressClick={() => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS}
       quickViewHref={quickViewHref}
@@ -273,62 +307,117 @@ export function ProjectKanbanBoard({
   return (
     <HostsByIdContext.Provider value={hostsById}>
       <ArrivedIdsContext.Provider value={arrivedIds}>
-        <DndContext
-          sensors={sensors}
-          onDragStart={({ active }) => setDragged(active.data.current?.card ?? null)}
-          onDragCancel={() => setDragged(null)}
-          onDragEnd={({ over }) => {
-            const card = dragged;
-            setDragged(null);
-            dragEndedAt.current = Date.now();
-            const target = over?.data.current?.column as StatusBucket | undefined;
-            if (!card || !target) return;
-            const action = kanbanDropAction(card, target);
-            if (action === "mark_read") markCardRead(card);
-            else if (action === "mark_unread") markCardUnread(card);
-          }}
-        >
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div
-              role="region"
-              aria-label={`${projectName} kanban board`}
-              data-testid="project-kanban-board"
-              className={
-                isMobile
-                  ? "flex min-h-0 flex-1 flex-col"
-                  : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-[calc(0.5rem-1px)] pt-1 pb-4"
-              }
-            >
-              {isMobile ? (
-                <KanbanLaneTabs
-                  cardCounts={
-                    new Map(
-                      KANBAN_COLUMNS.map((column) => [column, visibleCards.get(column)!.length]),
-                    )
-                  }
-                  renderLane={(column) => renderColumn(column, true)}
-                />
-              ) : (
-                KANBAN_COLUMNS.map((column) => renderColumn(column))
+        <SessionTitlesByIdContext.Provider value={sessionTitlesById}>
+          <DndContext
+            sensors={sensors}
+            onDragStart={({ active }) => setDragged(active.data.current?.card ?? null)}
+            onDragCancel={() => setDragged(null)}
+            onDragEnd={({ over }) => {
+              const card = dragged;
+              setDragged(null);
+              dragEndedAt.current = Date.now();
+              const target = over?.data.current?.column as StatusBucket | undefined;
+              if (!card || !target) return;
+              const action = kanbanDropAction(card, target);
+              if (action === "mark_read") markCardRead(card);
+              else if (action === "mark_unread") markCardUnread(card);
+            }}
+          >
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {harnessOptions.length > 1 && (
+                <div
+                  role="toolbar"
+                  aria-label="Filter by harness"
+                  data-testid="kanban-harness-filter"
+                  className={cn(
+                    "flex shrink-0 flex-wrap items-center gap-1.5 pt-1 pb-2",
+                    isMobile ? "px-4" : "px-2",
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={activeHarness === null}
+                    data-testid="kanban-harness-filter-all"
+                    onClick={() => setSelectedHarness(null)}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                      activeHarness === null
+                        ? "border-foreground/25 bg-secondary text-foreground"
+                        : "border-border/70 bg-background/80 text-muted-foreground hover:border-foreground/20 hover:text-foreground",
+                    )}
+                  >
+                    <span>All</span>
+                    <span className="tabular-nums opacity-75">{searchMatchedCards.length}</span>
+                  </button>
+                  {harnessOptions.map((option) => {
+                    const active = activeHarness === option.label;
+                    return (
+                      <button
+                        key={option.label}
+                        type="button"
+                        aria-pressed={active}
+                        data-testid={`kanban-harness-filter-option-${option.label}`}
+                        onClick={() => setSelectedHarness(active ? null : option.label)}
+                        className={cn(
+                          "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                          active
+                            ? "border-foreground/25 bg-secondary text-foreground"
+                            : "border-border/70 bg-background/80 text-muted-foreground hover:border-foreground/20 hover:text-foreground",
+                        )}
+                      >
+                        <SessionHarnessIcon
+                          conversation={option.sample}
+                          testId={`kanban-harness-filter-icon-${option.label}`}
+                          withFallback
+                        />
+                        <span>{option.label}</span>
+                        <span className="tabular-nums opacity-75">{option.count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div
+                role="region"
+                aria-label={`${projectName} kanban board`}
+                data-testid="project-kanban-board"
+                className={
+                  isMobile
+                    ? "flex min-h-0 flex-1 flex-col"
+                    : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-[calc(0.5rem-1px)] pt-1 pb-4"
+                }
+              >
+                {isMobile ? (
+                  <KanbanLaneTabs
+                    cardCounts={
+                      new Map(
+                        KANBAN_COLUMNS.map((column) => [column, visibleCards.get(column)!.length]),
+                      )
+                    }
+                    renderLane={(column) => renderColumn(column, true)}
+                  />
+                ) : (
+                  KANBAN_COLUMNS.map((column) => renderColumn(column))
+                )}
+              </div>
+              {query.hasNextPage && (
+                <div className="flex shrink-0 justify-center pb-4">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={query.isFetchingNextPage}
+                    onClick={() => void query.fetchNextPage()}
+                  >
+                    {query.isFetchingNextPage ? "Loading…" : "Load more sessions"}
+                  </Button>
+                </div>
               )}
             </div>
-            {query.hasNextPage && (
-              <div className="flex shrink-0 justify-center pb-4">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={query.isFetchingNextPage}
-                  onClick={() => void query.fetchNextPage()}
-                >
-                  {query.isFetchingNextPage ? "Loading…" : "Load more sessions"}
-                </Button>
-              </div>
-            )}
-          </div>
-          <DragOverlay dropAnimation={null}>
-            {dragged && <KanbanCardBody card={dragged} className="w-64 rotate-1 shadow-xl" />}
-          </DragOverlay>
-        </DndContext>
+            <DragOverlay dropAnimation={null}>
+              {dragged && <KanbanCardBody card={dragged} className="w-64 rotate-1 shadow-xl" />}
+            </DragOverlay>
+          </DndContext>
+        </SessionTitlesByIdContext.Provider>
       </ArrivedIdsContext.Provider>
     </HostsByIdContext.Provider>
   );
@@ -683,6 +772,18 @@ export function KanbanCardBody({
   const show = useOptionalSidebarShow();
   const hostsById = useContext(HostsByIdContext);
   const arrived = useContext(ArrivedIdsContext).has(conversation.id);
+  const sessionTitlesById = useContext(SessionTitlesByIdContext);
+  const [headHarness, ...nestedHarnesses] = cardHarnesses(card);
+  const roleLabel = sessionRoleLabel(conversation);
+  const orchestration = sessionOrchestrationInfo(conversation);
+  const orchestratorDisplay = orchestration
+    ? (orchestration.orchestratorTitle ??
+      sessionTitlesById.get(orchestration.orchestratorId) ??
+      orchestration.orchestratorId)
+    : null;
+  const orchestratedTooltip = orchestratorDisplay
+    ? `Orchestrated by ${orchestratorDisplay}`
+    : "Orchestrated";
   const repo = show.includes("repo") ? sessionRepoName(conversation) : null;
   const branch = useSessionBranch(conversation, show.includes("branch"));
   const environmentLabel = sessionLocationLabel(conversation, hostsById);
@@ -690,16 +791,10 @@ export function KanbanCardBody({
     conversation.host_id && hostsById.get(conversation.host_id)?.sandbox_provider
       ? MonitorCloudIcon
       : LaptopIcon;
-  const metaParts: { key: string; icon?: LucideIcon; value: ReactNode }[] = [
+  const metaParts: { key: string; icon?: LucideIcon; value: ReactNode; className?: string }[] = [
     {
       key: "updated",
       value: <SessionUpdatedLabel updatedAt={conversation.updated_at} />,
-    },
-    {
-      key: "harness",
-      value: (
-        <SessionHarnessIcon conversation={conversation} testId="kanban-card-harness" withFallback />
-      ),
     },
     {
       key: "environment",
@@ -734,6 +829,7 @@ export function KanbanCardBody({
   if (attentionLabel !== null) {
     metaParts.push({
       key: "nested-attention",
+      className: "font-medium text-warning",
       value: (
         <span title={card.attentionMembers.map(conversationDisplayLabel).join(", ")}>
           {attentionLabel}
@@ -782,25 +878,86 @@ export function KanbanCardBody({
           </p>
         )}
       </div>
-      <div
-        data-testid="kanban-card-metadata"
-        className={cn(
-          "mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground",
-          reserveCornerAction && "min-h-4 pr-7",
-        )}
-      >
-        {metaParts.map(({ key, icon: Icon, value }, index) => (
-          <Fragment key={key}>
-            {index > 0 && key !== "environment" && <span aria-hidden>·</span>}
+      <div data-testid="kanban-card-metadata" className="mt-0.5 flex min-w-0 flex-col gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span
+            data-testid="kanban-card-harness-pill"
+            className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border border-border/70 bg-muted/60 px-1.5 py-0.5 text-xs font-medium text-foreground/90"
+          >
+            <SessionHarnessIcon
+              conversation={headHarness.conversation}
+              testId="kanban-card-harness"
+              withFallback
+            />
+            <span className="truncate">{headHarness.label}</span>
+          </span>
+          {nestedHarnesses.map((entry, index) => (
+            <Tooltip key={entry.label}>
+              <TooltipTrigger asChild>
+                <span
+                  data-testid="kanban-card-nested-harness"
+                  className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border border-dashed border-border bg-background/70 px-1.5 py-0.5 text-xs text-muted-foreground"
+                >
+                  <span aria-hidden className="text-[11px] leading-none">
+                    +
+                  </span>
+                  <SessionHarnessIcon
+                    conversation={entry.conversation}
+                    testId={`kanban-card-nested-harness-icon-${index}`}
+                    withFallback
+                  />
+                  <span className="truncate">{entry.label}</span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>{`Includes nested ${entry.label} session`}</TooltipContent>
+            </Tooltip>
+          ))}
+          {roleLabel !== null && (
             <span
-              data-testid={key === "harness" ? undefined : `kanban-card-${key}`}
-              className="flex max-w-full min-w-0 items-center gap-1"
+              data-testid="kanban-card-role"
+              className={cn(
+                "inline-flex items-center rounded-md border border-transparent px-1.5 py-0.5 text-xs font-medium",
+                rolePillClass(roleLabel),
+              )}
             >
-              {Icon && <Icon aria-hidden className="size-3.5 shrink-0" />}
-              <span className="truncate">{value}</span>
+              {roleLabel}
             </span>
-          </Fragment>
-        ))}
+          )}
+          {orchestration !== null && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  data-testid="kanban-card-orchestrated"
+                  title={orchestratedTooltip}
+                  className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/60 px-1.5 py-0.5 text-xs text-muted-foreground"
+                >
+                  <WorkflowIcon aria-hidden className="size-3 shrink-0" />
+                  <span>Orchestrated</span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>{orchestratedTooltip}</TooltipContent>
+            </Tooltip>
+          )}
+        </div>
+        <div
+          className={cn(
+            "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground",
+            reserveCornerAction && "min-h-4 pr-7",
+          )}
+        >
+          {metaParts.map(({ key, icon: Icon, value, className: partClass }, index) => (
+            <Fragment key={key}>
+              {index > 0 && <span aria-hidden>·</span>}
+              <span
+                data-testid={`kanban-card-${key}`}
+                className={cn("flex max-w-full min-w-0 items-center gap-1", partClass)}
+              >
+                {Icon && <Icon aria-hidden className="size-3.5 shrink-0" />}
+                <span className="truncate">{value}</span>
+              </span>
+            </Fragment>
+          ))}
+        </div>
       </div>
     </div>
   );

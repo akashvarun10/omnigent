@@ -122,6 +122,12 @@ if TYPE_CHECKING:
 from omnigent.inner.hook_scripts.subagent_router import (
     AGENT_TOOL_MATCHER as CLAUDE_SUBAGENT_TOOL_MATCHER,
 )
+from omnigent.inner.hook_scripts.subagent_router import (
+    BASH_TOOL_MATCHER as CLAUDE_CLI_GUARD_TOOL_MATCHER,
+)
+from omnigent.inner.hook_scripts.subagent_router import (
+    CLI_GUARD_HOOK_TIMEOUT_S,
+)
 from omnigent.inner.terminal_lifecycle import (
     TERMINAL_INSTANCE_ID_ENV,
     TERMINAL_LAUNCH_ID_ENV,
@@ -3205,11 +3211,42 @@ def build_hook_settings(
         memory_permission_command = f". {relay_env_quoted} && " + relay_curl(
             "/hook/claude/memory-permission", max_time=3, options="-sf"
         )
+        relay_json_quoted = shlex.quote(str(bridge_dir / _TOOL_RELAY_FILE))
+        cli_guard_python = _python_hook_command(
+            [
+                python,
+                "-I",
+                "-m",
+                "omnigent.inner.hook_scripts.subagent_router",
+                "cli-guard",
+                "--bridge-dir",
+                str(bridge_dir),
+                "--harness",
+                "claude-native",
+            ]
+        )
+        # Skip spawning Python altogether on sessions whose tool_relay.json
+        # does not advertise ``sys_session_create``.
+        cli_guard_command = (
+            f"if [ -r {relay_json_quoted} ] && "
+            f'grep -q \'"sys_session_create"\' {relay_json_quoted}; then '
+            f"{cli_guard_python}; fi"
+        )
         hooks["PreToolUse"] = [
             {"hooks": [evaluate_policy_hook]},
             {
                 "matcher": "^mcp__omnigent__memory_(get|list|search|write)$",
                 "hooks": [{"type": "command", "command": memory_permission_command}],
+            },
+            {
+                "matcher": CLAUDE_CLI_GUARD_TOOL_MATCHER,
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": cli_guard_command,
+                        "timeout": int(CLI_GUARD_HOOK_TIMEOUT_S),
+                    }
+                ],
             },
         ]
         # PostToolUse already has TodoWrite and TaskUpdate matchers

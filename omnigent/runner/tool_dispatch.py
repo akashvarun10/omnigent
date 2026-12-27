@@ -3804,6 +3804,11 @@ _UNCONFIRMED_FIRST_TASK_GUIDANCE = (
     "do not automatically resend the task."
 )
 
+# Orchestration metadata labels stamped on standalone / role-tagged sessions.
+ORCHESTRATED_BY_LABEL_KEY = "omnigent.orchestrated_by"
+SESSION_ROLE_LABEL_KEY = "omnigent.role"
+_SESSION_ROLE_MAX_CHARS = 64
+
 # sys_session_create argument -> session-create field, shared by the JSON
 # (agent_id) and multipart (config_path) creates so neither drops one.
 _SESSION_CREATE_FIELDS = (
@@ -3837,13 +3842,19 @@ def _build_session_create_body(
     model: object = None,
     reasoning_effort: object = None,
     permission_mode: object = None,
+    *,
+    standalone: bool = False,
+    role: object = None,
 ) -> _JsonObject:
     """
     Build the JSON ``POST /v1/sessions`` body for ``sys_session_create``.
 
     ``parent_session_id`` defaults to ``conversation_id``; independent
-    placements remove it before using the gated endpoint. A non-empty ``title``,
-    ``model``, and ``reasoning_effort`` are included when provided. The first
+    placements remove it before using the gated endpoint, and
+    ``standalone=True`` omits it up front while stamping ``standalone: True``
+    and ``omnigent.orchestrated_by`` metadata. A non-empty ``title``,
+    ``model``, ``reasoning_effort``, ``permission_mode``, and ``role``
+    (stamped as ``omnigent.role``) are included when provided. The first
     message is not part of the body: callers send it after the create, except
     that a managed placement carries it as ``initial_input``.
 
@@ -3854,7 +3865,9 @@ def _build_session_create_body(
     vocabularies at create.
 
     :param agent_id: The existing agent to launch, e.g. ``"ag_abc123"``.
-    :param conversation_id: The caller's session id — the forced parent.
+    :param conversation_id: The caller's session id — the forced parent when
+        ``standalone`` is ``False``, or the orchestrator id stamped into
+        ``omnigent.orchestrated_by`` when ``standalone`` is ``True``.
     :param title: Optional session label; included only when a non-empty
         string.
     :param model: Optional model override, e.g. ``"databricks-glm-5-2"``;
@@ -3863,11 +3876,14 @@ def _build_session_create_body(
         written as ``reasoning_effort`` on the session.
     :param permission_mode: Optional native permission mode, e.g.
         ``"approve-for-me"``; the server maps it to the harness's launch args.
+    :param standalone: When ``True``, omit ``parent_session_id``, set
+        ``standalone: True``, and stamp ``omnigent.orchestrated_by``.
+    :param role: Optional orchestration role (e.g. ``"coder"``, ``"reviewer"``),
+        stamped as ``omnigent.role`` when a non-empty string.
     :returns: The JSON request body.
     """
-    return {
+    body: _JsonObject = {
         "agent_id": agent_id,
-        "parent_session_id": conversation_id,
         **_session_create_fields(
             {
                 "title": title,
@@ -3877,6 +3893,17 @@ def _build_session_create_body(
             }
         ),
     }
+    labels: dict[str, str] = {}
+    if standalone:
+        body["standalone"] = True
+        labels[ORCHESTRATED_BY_LABEL_KEY] = conversation_id
+    else:
+        body["parent_session_id"] = conversation_id
+    if isinstance(role, str) and role.strip():
+        labels[SESSION_ROLE_LABEL_KEY] = role.strip()
+    if labels:
+        body["labels"] = labels
+    return body
 
 
 def _project_argument_error(args: _JsonObject, placement: str) -> str | None:
@@ -4152,11 +4179,46 @@ async def _execute_session_create(
                 )
             }
         )
-    placement = args.get("placement", "child")
+    standalone_raw = args.get("standalone", False)
+    if not isinstance(standalone_raw, bool):
+        return json.dumps({"error": "standalone must be a boolean"})
+    standalone = standalone_raw
+    role_raw = args.get("role")
+    role: str | None = None
+    if role_raw is not None:
+        if not isinstance(role_raw, str) or not role_raw.strip():
+            return json.dumps({"error": "role must be a nonempty string"})
+        role = role_raw.strip()
+        if len(role) > _SESSION_ROLE_MAX_CHARS:
+            return json.dumps(
+                {"error": f"role must be at most {_SESSION_ROLE_MAX_CHARS} characters"}
+            )
+    explicit_placement_arg = args.get("placement")
+    if explicit_placement_arg is None:
+        placement = "same_host" if standalone else "child"
+    else:
+        placement = explicit_placement_arg
     if placement not in ("child", "same_host", "host", "managed"):
         return json.dumps({"error": "placement must be child, same_host, host or managed"})
+    if standalone and placement == "child":
+        return json.dumps(
+            {
+                "error": (
+                    "standalone=true cannot be combined with placement='child'; "
+                    "omit placement or use same_host, host, or managed"
+                )
+            }
+        )
     if placement != "child" and has_config_path:
-        return json.dumps({"error": "Independent sessions require agent_id"})
+        return json.dumps(
+            {
+                "error": (
+                    "Standalone sessions require agent_id"
+                    if standalone
+                    else "Independent sessions require agent_id"
+                )
+            }
+        )
     explicit_placement = {
         key: args[key] for key in ("host_id", "workspace", "git") if args.get(key) is not None
     }
@@ -4235,6 +4297,8 @@ async def _execute_session_create(
         model=args.get("model"),
         reasoning_effort=args.get("reasoning_effort"),
         permission_mode=permission_mode,
+        standalone=standalone,
+        role=role,
     )
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
@@ -4242,7 +4306,7 @@ async def _execute_session_create(
     if placement != "child":
         from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 
-        body.pop("parent_session_id")
+        body.pop("parent_session_id", None)
         body.update(explicit_placement)
         # The server validates placement against this bound source.
         headers[ORCHESTRATION_SOURCE_HEADER] = conversation_id
@@ -4459,6 +4523,10 @@ async def _execute_session_create(
                 _optional_string(data.get("project_id")), server_client
             ),
         }
+        if standalone:
+            handle["standalone"] = True
+        if role is not None:
+            handle["role"] = role
         if placement in ("same_host", "host") and args.get("message"):
             from omnigent.runner.session_message import execute_message_tool
 
@@ -4734,6 +4802,9 @@ async def _upload_config_bundle(
         "parent_session_id": conversation_id,
         **_session_create_fields(args),
     }
+    role = args.get("role")
+    if isinstance(role, str) and role.strip():
+        metadata["labels"] = {SESSION_ROLE_LABEL_KEY: role.strip()}
     effort = metadata.get("reasoning_effort")
     if isinstance(effort, str):
         try:

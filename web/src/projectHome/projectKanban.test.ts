@@ -7,11 +7,20 @@ import {
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import { statusBucket, type StatusBucket } from "@/shell/sidebarNav";
 import {
+  boardHarnessOptions,
+  cardHarnesses,
+  explicitSessionHarnessLabel,
   filterKanbanCards,
   kanbanColumns,
   kanbanDropAction,
   nestedAttentionLabel,
+  ORCHESTRATED_BY_LABEL_KEY,
+  ORCHESTRATOR_TITLE_LABEL_KEY,
   projectBoardRows,
+  ROLE_LABEL_KEY,
+  sessionHarnessLabel,
+  sessionOrchestrationInfo,
+  sessionRoleLabel,
   takeArrivals,
 } from "./projectKanban";
 
@@ -305,5 +314,198 @@ describe("project kanban", () => {
     expect(takeArrivals(rows, known, 1000)).toEqual(["new"]);
     expect(known).toEqual(new Set(["seen", "new", "paged_in"]));
     expect(takeArrivals(rows, known, 1000)).toEqual([]);
+  });
+
+  it("resolves human-readable harness labels from wrapper, subagent wrapper, harness, or agent", () => {
+    expect(
+      sessionHarnessLabel({
+        id: "a",
+        labels: { "omnigent.wrapper": "claude-code-native-ui" },
+      } as unknown as Conversation),
+    ).toBe("Claude Code");
+    expect(
+      sessionHarnessLabel({
+        id: "b",
+        labels: { "omnigent.wrapper": "codex-native-ui-subagent" },
+      } as unknown as Conversation),
+    ).toBe("Codex");
+    expect(sessionHarnessLabel({ id: "c", harness: "cursor" } as Conversation)).toBe("Cursor");
+    expect(sessionHarnessLabel({ id: "d", harness: "pi" } as Conversation)).toBe("Pi");
+    expect(sessionHarnessLabel({ id: "e", agent_name: "polly" } as Conversation)).toBe("Polly");
+    expect(explicitSessionHarnessLabel({ id: "f" } as Conversation)).toBeNull();
+    expect(sessionHarnessLabel({ id: "f" } as Conversation)).toBe("Other");
+  });
+
+  it("parses role and orchestration labels cleanly", () => {
+    expect(
+      sessionRoleLabel({
+        id: "a",
+        labels: { [ROLE_LABEL_KEY]: "orchestrator" },
+      } as unknown as Conversation),
+    ).toBe("Orchestrator");
+    expect(
+      sessionRoleLabel({
+        id: "b",
+        labels: { [ROLE_LABEL_KEY]: "code-reviewer" },
+      } as unknown as Conversation),
+    ).toBe("Code Reviewer");
+    expect(sessionRoleLabel({ id: "c", labels: { [ROLE_LABEL_KEY]: "  " } } as unknown as Conversation)).toBeNull();
+    expect(sessionRoleLabel({ id: "d" } as Conversation)).toBeNull();
+
+    expect(
+      sessionOrchestrationInfo({
+        id: "a",
+        labels: {
+          [ORCHESTRATED_BY_LABEL_KEY]: "orch_1",
+          [ORCHESTRATOR_TITLE_LABEL_KEY]: "Ship v2",
+        },
+      } as unknown as Conversation),
+    ).toEqual({ orchestratorId: "orch_1", orchestratorTitle: "Ship v2" });
+    expect(
+      sessionOrchestrationInfo({
+        id: "b",
+        labels: { [ORCHESTRATED_BY_LABEL_KEY]: "orch_2" },
+      } as unknown as Conversation),
+    ).toEqual({ orchestratorId: "orch_2", orchestratorTitle: null });
+    expect(sessionOrchestrationInfo({ id: "c" } as Conversation)).toBeNull();
+  });
+
+  it("lists distinct harnesses on a card head-first and orders board harness options canonically", () => {
+    const claudeHead = {
+      id: "head",
+      labels: { "omnigent.wrapper": "claude-code-native-ui" },
+    } as unknown as Conversation;
+    const claudeChild = {
+      id: "c2",
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    } as unknown as Conversation;
+    const codexChild = { id: "c3", harness: "codex-native" } as Conversation;
+    const piLone = { id: "pi", harness: "pi" } as Conversation;
+    const familyCard = {
+      conversation: claudeHead,
+      members: [claudeHead, claudeChild, codexChild],
+      column: "Working" as const,
+      attentionMembers: [],
+    };
+    const piCard = {
+      conversation: piLone,
+      members: [piLone],
+      column: "Done" as const,
+      attentionMembers: [],
+    };
+
+    expect(cardHarnesses(familyCard).map((entry) => ({ label: entry.label, isHead: entry.isHead }))).toEqual([
+      { label: "Claude Code", isHead: true },
+      { label: "Codex", isHead: false },
+    ]);
+
+    const options = boardHarnessOptions([piCard, familyCard]);
+    expect(options.map((option) => ({ label: option.label, count: option.count }))).toEqual([
+      { label: "Claude Code", count: 1 },
+      { label: "Codex", count: 1 },
+      { label: "Pi", count: 1 },
+    ]);
+
+    // When countedCards is narrowed by search, all board harnesses remain listed with updated counts.
+    const narrowed = boardHarnessOptions([piCard, familyCard], [piCard]);
+    expect(narrowed.map((option) => ({ label: option.label, count: option.count }))).toEqual([
+      { label: "Claude Code", count: 0 },
+      { label: "Codex", count: 0 },
+      { label: "Pi", count: 1 },
+    ]);
+  });
+
+  it("surfaces harness names in nestedAttentionLabel and falls back cleanly for many harnesses", () => {
+    const head = {
+      ...row("head", 1, true),
+      labels: { "omnigent.wrapper": "claude-code-native-ui" },
+      status: "idle",
+      updated_at: 100,
+    } as Conversation;
+    const mkAttention = (id: string, fields: Partial<Conversation>) =>
+      ({ ...row(id, 2, true), updated_at: 200, ...fields }) as Conversation;
+    const cardWith = (...attentionMembers: Conversation[]) => ({
+      conversation: head,
+      members: [head, ...attentionMembers],
+      column: "Needs attention" as const,
+      attentionMembers,
+    });
+
+    expect(
+      nestedAttentionLabel(
+        cardWith(mkAttention("a", { harness: "codex-native", status: "running", pending_elicitations_count: 1 })),
+      ),
+    ).toBe("Codex needs attention");
+    expect(
+      nestedAttentionLabel(cardWith(mkAttention("a", { harness: "codex-native", status: "failed" }))),
+    ).toBe("Codex failed");
+    expect(
+      nestedAttentionLabel(
+        cardWith(
+          mkAttention("a", { harness: "codex-native", status: "running", pending_elicitations_count: 1 }),
+          mkAttention("b", { harness: "codex", status: "running", pending_elicitations_count: 1 }),
+        ),
+      ),
+    ).toBe("2 Codex need attention");
+    expect(
+      nestedAttentionLabel(
+        cardWith(
+          mkAttention("a", { harness: "codex-native", status: "failed" }),
+          mkAttention("b", { harness: "cursor", status: "failed" }),
+        ),
+      ),
+    ).toBe("Codex, Cursor failed");
+    expect(
+      nestedAttentionLabel(
+        cardWith(
+          mkAttention("a", { harness: "codex-native", status: "running", pending_elicitations_count: 1 }),
+          mkAttention("b", { harness: "codex", status: "running", pending_elicitations_count: 1 }),
+          mkAttention("c", { harness: "cursor", status: "running", pending_elicitations_count: 1 }),
+        ),
+      ),
+    ).toBe("3 need attention (Codex, Cursor)");
+    expect(
+      nestedAttentionLabel(
+        cardWith(
+          mkAttention("a", { harness: "codex-native", status: "running", pending_elicitations_count: 1 }),
+          mkAttention("b", { harness: "cursor", status: "running", pending_elicitations_count: 1 }),
+          mkAttention("c", { harness: "pi", status: "running", pending_elicitations_count: 1 }),
+        ),
+      ),
+    ).toBe("3 need attention");
+  });
+
+  it("composes harness filter with search query, matching nested member harnesses", () => {
+    const claudeHead = {
+      id: "a",
+      title: "Orchestrate auth",
+      labels: { "omnigent.wrapper": "claude-code-native-ui" },
+    } as unknown as Conversation;
+    const codexChild = {
+      id: "b",
+      title: "Write auth tests",
+      harness: "codex-native",
+    } as Conversation;
+    const cursorLone = {
+      id: "c",
+      title: "Fix auth styles",
+      harness: "cursor",
+    } as Conversation;
+    const familyCard = {
+      conversation: claudeHead,
+      members: [claudeHead, codexChild],
+      column: "Working" as const,
+      attentionMembers: [],
+    };
+    const cursorCard = {
+      conversation: cursorLone,
+      members: [cursorLone],
+      column: "Done" as const,
+      attentionMembers: [],
+    };
+
+    expect(filterKanbanCards([familyCard, cursorCard], "", "Codex")).toEqual([familyCard]);
+    expect(filterKanbanCards([familyCard, cursorCard], "styles", "Codex")).toEqual([]);
+    expect(filterKanbanCards([familyCard, cursorCard], "auth", "Cursor")).toEqual([cursorCard]);
   });
 });

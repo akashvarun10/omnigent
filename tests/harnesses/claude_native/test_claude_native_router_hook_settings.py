@@ -72,11 +72,14 @@ def test_router_hook_coexists_with_policy_hooks(tmp_path: Path) -> None:
         subagent_router_dir=bridge_dir,
         turn_routing=True,
     )
+    from omnigent.inner.hook_scripts.subagent_router import BASH_TOOL_MATCHER
+
     pre_tool_use = settings["hooks"]["PreToolUse"]
     matchers = [entry.get("matcher") for entry in pre_tool_use]
     assert matchers == [
         None,
         "^mcp__omnigent__memory_(get|list|search|write)$",
+        BASH_TOOL_MATCHER,
         AGENT_TOOL_MATCHER,
     ]
 

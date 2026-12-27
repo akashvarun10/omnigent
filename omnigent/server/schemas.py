@@ -1934,6 +1934,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
     labels: dict[str, str] = Field(default_factory=dict)
     sibling_source_id: str | None = None
+    standalone: bool = False
     parent_session_id: str | None = None
     sub_agent_name: str | None = None
     host_type: Literal["external", "managed"] = "external"
@@ -1954,6 +1955,12 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     subagent_routing_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
+
+    @model_validator(mode="after")
+    def _check_standalone(self) -> Self:
+        if self.standalone and self.parent_session_id is not None:
+            raise ValueError("standalone sessions cannot have a parent_session_id")
+        return self
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
