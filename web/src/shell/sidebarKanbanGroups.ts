@@ -1,8 +1,27 @@
 // Kanban-style status segregation for sidebar thread lists (both inside
 // project folders and in the outside-project Sessions list).
 
+import type { ChildSessionInfo } from "@/hooks/useChildSessions";
 import type { Conversation } from "@/hooks/useConversations";
 import type { StatusBucket } from "./sidebarNav";
+
+/** Adapt a ChildSessionInfo from useChildSessions into a Conversation-like object for harness/status/location rendering. */
+export function childSessionAsConversation(
+  child: ChildSessionInfo,
+  parent: Pick<Conversation, "host_id">,
+): Conversation {
+  const failed = child.current_task_status === "failed" || Boolean(child.last_task_error);
+  return {
+    id: child.id,
+    title: child.task_summary || child.title || child.session_name || child.id,
+    status: failed ? "failed" : child.busy ? "running" : "idle",
+    pending_elicitations_count: child.pending_elicitations_count,
+    labels: child.labels,
+    host_id: parent.host_id,
+    created_at: 0,
+    updated_at: 0,
+  } as Conversation;
+}
 
 /** Display order for sidebar Kanban lanes: action-needed and active first, done last. */
 export const SIDEBAR_KANBAN_BUCKETS: readonly StatusBucket[] = [

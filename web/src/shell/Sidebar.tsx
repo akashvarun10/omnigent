@@ -463,10 +463,12 @@ import {
   withAutomationFolder,
 } from "./sidebarNav";
 import {
+  childSessionAsConversation,
   groupRowsByKanbanStatus,
   isKanbanLaneExpandedByDefault,
   SIDEBAR_KANBAN_DOT_CLASS,
 } from "./sidebarKanbanGroups";
+import { useChildSessions } from "@/hooks/useChildSessions";
 import { explicitSessionHarnessLabel } from "@/projectHome/projectKanban";
 import { CREATED_BY_SESSION_LABEL_KEY, useSessionCreator } from "./CreatedBySession";
 import { SidebarServerPicker } from "./SidebarServerPicker";
@@ -8115,6 +8117,9 @@ function ConversationRowImpl({
   const metaRepo = !titleOnly && show.includes("repo") ? sessionRepoName(conversation) : null;
   const metaBranch = useSessionBranch(conversation, !titleOnly && show.includes("branch"));
   const kanbanHarnessLabel = titleOnly ? explicitSessionHarnessLabel(conversation) : null;
+  const { children: childSubagents } = useChildSessions(
+    titleOnly && !familyIndented && !isProvisionalRow ? conversation.id : null,
+  );
   // Overlays (checkbox, badges, controls; each also `-translate-y-1/2`) center on
   // the row, or on the title line — padding + half its 20px box — above a meta line.
   const overlayTop =
@@ -8451,7 +8456,9 @@ function ConversationRowImpl({
           "mobile-touch-target",
           // Aligns the parent title with its nested rows' titles (ml-6 + px-2); other
           // top-level rows keep the same gutter so every title starts at one edge.
-          (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-8",
+          (familyExpanded !== undefined ||
+            (!titleOnly && alignTitleWithFamilies && !familyIndented)) &&
+            "pl-8",
           // Mobile drops the pin + kebab (see the trailing controls below), so it
           // reserves only what the badge needs — the same width desktop uses at
           // rest, before hover reveals the controls.
@@ -9078,6 +9085,51 @@ function ConversationRowImpl({
           flyoutDetails
         )}
       </HoverCard>
+      {titleOnly && !selectionMode && childSubagents.length > 0 && (
+        <ul
+          data-testid="sidebar-child-subagents"
+          className="mt-0.5 ml-3 flex flex-col gap-0.5 border-l border-border/60 pl-2.5"
+        >
+          {childSubagents.map((child) => {
+            const childConv = childSessionAsConversation(child, conversation);
+            const failed = childConv.status === "failed";
+            const needsAttention = failed || child.pending_elicitations_count > 0;
+            const isWorking = !needsAttention && child.busy;
+            return (
+              <li key={child.id}>
+                <Link
+                  to={`/c/${child.id}`}
+                  onClick={onClick}
+                  data-testid="sidebar-child-subagent-row"
+                  className={cn(
+                    "flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs transition-colors",
+                    SIDEBAR_HOVER_HIGHLIGHT,
+                    needsAttention
+                      ? "text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {needsAttention ? (
+                    <CircleAlertIcon
+                      aria-label={failed ? "Failed" : "Needs attention"}
+                      className="size-3 shrink-0 text-warning"
+                    />
+                  ) : isWorking ? (
+                    <Loader2Icon
+                      aria-label="Working"
+                      className="size-3 shrink-0 animate-spin text-session-active"
+                    />
+                  ) : (
+                    <CheckMarkIcon aria-label="Done" className="size-3 shrink-0 text-success" />
+                  )}
+                  <SessionHarnessIcon conversation={childConv} withFallback color />
+                  <span className="min-w-0 truncate">{childConv.title}</span>
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       {actionDialogs}
     </li>
   );
