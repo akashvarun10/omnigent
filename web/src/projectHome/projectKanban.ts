@@ -220,9 +220,23 @@ export function projectBoardRows(
   viewerId: string | null,
 ): Conversation[] {
   const sharedRuns = loadedRows.filter((row) => isSharedAutomationRun(row, viewerId));
-  return dedupeConversationsById([...projectRows, ...sharedRuns]).filter(
+  const directRows = dedupeConversationsById([...projectRows, ...sharedRuns]).filter(
     (row) => !row.archived && sessionInSidebarFolder(row, project, viewerId, true),
   );
+  if (directRows.length === 0) return directRows;
+
+  const projectSessionIds = new Set(directRows.map((row) => row.id));
+  const projectFamilyIds = new Set(
+    directRows.map((row) => row.family?.id).filter((id): id is string => Boolean(id)),
+  );
+  const nestedRows = loadedRows.filter(
+    (row) =>
+      !row.archived &&
+      !projectSessionIds.has(row.id) &&
+      ((row.parent_session_id != null && projectSessionIds.has(row.parent_session_id)) ||
+        (row.family?.id != null && projectFamilyIds.has(row.family.id))),
+  );
+  return dedupeConversationsById([...directRows, ...nestedRows]);
 }
 
 /**

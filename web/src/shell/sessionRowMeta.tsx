@@ -1,7 +1,14 @@
 import AntigravityColor from "@lobehub/icons/es/Antigravity/components/Color";
 import DevinColor from "@lobehub/icons/es/Devin/components/Color";
 import KiroColor from "@lobehub/icons/es/Kiro/components/Color";
-import { FolderGit2Icon, GitBranchIcon, LaptopIcon, type LucideIcon } from "lucide-react";
+import {
+  CloudIcon,
+  FolderGit2Icon,
+  GitBranchIcon,
+  LaptopIcon,
+  ServerIcon,
+  type LucideIcon,
+} from "lucide-react";
 import { Fragment, type ComponentType, type ReactNode } from "react";
 
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
@@ -98,6 +105,94 @@ export function SessionEnvironmentLabel({
   hostsById: ReadonlyMap<string, Host>;
 }) {
   return sessionEnvironmentLabel(conversation, hostsById, useDesktopHostId());
+}
+
+export interface ExecutionLocationInfo {
+  kind: "local" | "cloud" | "machine";
+  label: string;
+}
+
+/** Classify whether a session runs locally, in a cloud/remote sandbox, or on another user machine. */
+export function resolveExecutionLocation(
+  conversation: Pick<Conversation, "host_id" | "labels">,
+  hostsById: ReadonlyMap<string, Host>,
+  desktopHostId: string | null,
+): ExecutionLocationInfo {
+  const hostId = conversation.host_id;
+  const host = hostId ? hostsById.get(hostId) : undefined;
+  const executionLabel = conversation.labels?.["omnigent.execution"]?.trim().toLowerCase();
+  if (executionLabel === "remote" || host?.sandbox_provider) {
+    return {
+      kind: "cloud",
+      label: host?.sandbox_provider ? sandboxOptionLabel(host.sandbox_provider) : "Cloud",
+    };
+  }
+  if (hostId) {
+    const onlineHostIds = [...hostsById.values()]
+      .filter((h) => h.status === "online" && !h.sandbox_provider)
+      .map((h) => h.host_id);
+    const localHostId = resolveThisMachineHostId(
+      desktopHostId,
+      isCurrentServerLocal(),
+      onlineHostIds,
+    );
+    if (localHostId && hostId !== localHostId) {
+      return { kind: "machine", label: host?.name ?? hostId };
+    }
+    if (!localHostId && host?.name) {
+      return { kind: "machine", label: host.name };
+    }
+  }
+  return { kind: "local", label: "Local" };
+}
+
+/** Compact icon/pill indicating Local machine, Cloud sandbox, or another user machine. */
+export function SessionExecutionLocationBadge({
+  conversation,
+  hostsById,
+  className,
+}: {
+  conversation: Pick<Conversation, "host_id" | "labels">;
+  hostsById: ReadonlyMap<string, Host>;
+  className?: string;
+}) {
+  const desktopHostId = useDesktopHostId();
+  const info = resolveExecutionLocation(conversation, hostsById, desktopHostId);
+  if (info.kind === "cloud") {
+    return (
+      <span
+        data-testid="session-location-cloud"
+        title={`Cloud (${info.label})`}
+        aria-label={`Running in ${info.label}`}
+        className={className}
+      >
+        <CloudIcon aria-hidden="true" className="size-3 shrink-0 text-brand-accent" />
+      </span>
+    );
+  }
+  if (info.kind === "machine") {
+    return (
+      <span
+        data-testid="session-location-machine"
+        title={`Remote machine: ${info.label}`}
+        aria-label={`Running on ${info.label}`}
+        className={`inline-flex max-w-20 shrink-0 items-center gap-1 rounded border border-border/70 bg-muted/50 px-1 py-0.5 text-[10px] leading-none text-muted-foreground ${className ?? ""}`}
+      >
+        <ServerIcon aria-hidden="true" className="size-2.5 shrink-0" />
+        <span className="truncate">{info.label}</span>
+      </span>
+    );
+  }
+  return (
+    <span
+      data-testid="session-location-local"
+      title="Local"
+      aria-label="Running locally"
+      className={className}
+    >
+      <LaptopIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/65" />
+    </span>
+  );
 }
 
 // Its own component so only rows showing the timestamp subscribe to the shared clock.

@@ -13,6 +13,16 @@ export const SIDEBAR_KANBAN_BUCKETS: readonly StatusBucket[] = [
   "Done",
 ] as const;
 
+/** Lanes expanded by default in the sidebar; Done, Unread, and Draft start compressed. */
+export const DEFAULT_EXPANDED_KANBAN_BUCKETS: ReadonlySet<StatusBucket> = new Set([
+  "Needs attention",
+  "Working",
+]);
+
+export function isKanbanLaneExpandedByDefault(bucket: StatusBucket): boolean {
+  return DEFAULT_EXPANDED_KANBAN_BUCKETS.has(bucket);
+}
+
 /** Native Omnigent status dot tint for each Kanban lane header. */
 export const SIDEBAR_KANBAN_DOT_CLASS: Record<StatusBucket, string> = {
   "Needs attention": "bg-warning",
