@@ -150,10 +150,12 @@ export function resolveExecutionLocation(
 export function SessionExecutionLocationBadge({
   conversation,
   hostsById,
+  showLabel = false,
   className,
 }: {
   conversation: Pick<Conversation, "host_id" | "labels">;
   hostsById: ReadonlyMap<string, Host>;
+  showLabel?: boolean;
   className?: string;
 }) {
   const desktopHostId = useDesktopHostId();
@@ -164,9 +166,10 @@ export function SessionExecutionLocationBadge({
         data-testid="session-location-cloud"
         title={`Cloud (${info.label})`}
         aria-label={`Running in ${info.label}`}
-        className={className}
+        className={`inline-flex min-w-0 items-center gap-1 ${className ?? ""}`}
       >
         <CloudIcon aria-hidden="true" className="size-3 shrink-0 text-brand-accent" />
+        {showLabel && <span className="truncate">{info.label}</span>}
       </span>
     );
   }
@@ -176,9 +179,13 @@ export function SessionExecutionLocationBadge({
         data-testid="session-location-machine"
         title={`Remote machine: ${info.label}`}
         aria-label={`Running on ${info.label}`}
-        className={`inline-flex max-w-20 shrink-0 items-center gap-1 rounded border border-border/70 bg-muted/50 px-1 py-0.5 text-[10px] leading-none text-muted-foreground ${className ?? ""}`}
+        className={
+          showLabel
+            ? `inline-flex min-w-0 items-center gap-1 ${className ?? ""}`
+            : `inline-flex max-w-20 shrink-0 items-center gap-1 rounded border border-border/70 bg-muted/50 px-1 py-0.5 text-[10px] leading-none text-muted-foreground ${className ?? ""}`
+        }
       >
-        <ServerIcon aria-hidden="true" className="size-2.5 shrink-0" />
+        <ServerIcon aria-hidden="true" className="size-3 shrink-0" />
         <span className="truncate">{info.label}</span>
       </span>
     );
@@ -188,9 +195,10 @@ export function SessionExecutionLocationBadge({
       data-testid="session-location-local"
       title="Local"
       aria-label="Running locally"
-      className={className}
+      className={`inline-flex min-w-0 items-center gap-1 ${className ?? ""}`}
     >
-      <LaptopIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/65" />
+      <LaptopIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/75" />
+      {showLabel && <span>Local</span>}
     </span>
   );
 }
