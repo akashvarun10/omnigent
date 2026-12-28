@@ -29,6 +29,11 @@ export interface ForkDialogContextValue {
     upToResponseId?: string;
     workspaceRecovery?: boolean;
   }) => void;
+  /**
+   * Open the Orca-style cross-harness handoff dialog, optionally preselecting
+   * the target agent by name or id.
+   */
+  openHandoffDialog?: (opts?: { sourceSessionId?: string; initialAgentName?: string }) => void;
 }
 
 const ForkDialogContext = createContext<ForkDialogContextValue | null>(null);

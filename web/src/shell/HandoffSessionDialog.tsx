@@ -145,6 +145,7 @@ export interface HandoffSessionDialogProps {
   sourceWorkspace?: string | null;
   sourceHostId?: string | null;
   sourceGitBranch?: string | null;
+  initialAgentName?: string | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -155,6 +156,7 @@ export function HandoffSessionDialog({
   sourceWorkspace,
   sourceHostId,
   sourceGitBranch,
+  initialAgentName,
   open,
   onOpenChange,
 }: HandoffSessionDialogProps) {
@@ -194,6 +196,7 @@ export function HandoffSessionDialog({
           sourceWorkspace={sourceWorkspace}
           sourceHostId={sourceHostId}
           sourceGitBranch={sourceGitBranch}
+          initialAgentName={initialAgentName}
           visible={open}
           onClose={() => onOpenChange(false)}
         />
@@ -208,6 +211,7 @@ function HandoffSessionForm({
   sourceWorkspace,
   sourceHostId,
   sourceGitBranch,
+  initialAgentName,
   visible,
   onClose,
 }: {
@@ -216,6 +220,7 @@ function HandoffSessionForm({
   sourceWorkspace?: string | null;
   sourceHostId?: string | null;
   sourceGitBranch?: string | null;
+  initialAgentName?: string | null;
   visible: boolean;
   onClose: () => void;
 }) {
@@ -310,8 +315,17 @@ function HandoffSessionForm({
     sourceHarness,
   ]);
 
+  const initialAgentId = useMemo(() => {
+    if (!initialAgentName) return null;
+    const match = selectableAgents.find(
+      (a) => a.name === initialAgentName || a.id === initialAgentName,
+    );
+    return match?.id ?? null;
+  }, [initialAgentName, selectableAgents]);
+
   const selectedAgentId =
     pickedAgentId ||
+    initialAgentId ||
     currentAgentId ||
     selectableAgents[0]?.id ||
     sourceAgent?.id ||
