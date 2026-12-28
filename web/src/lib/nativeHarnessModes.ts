@@ -47,6 +47,9 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
   },
   "antigravity-native": {
     default: "manual",
+    ask: "manual",
+    auto: "automatic",
+    turbo: "full-access",
     skip: "full-access",
   },
   genie: {
@@ -88,24 +91,29 @@ export function permissionModeConcept(
   return PERMISSION_MODE_CONCEPTS[canonicalHarness]?.[value] ?? "default";
 }
 
-// Antigravity (agy) permission control. agy exposes exactly ONE pre-emptive
-// knob — `--dangerously-skip-permissions`, an all-or-nothing bypass — with no
-// per-tool equivalent of acceptEdits/plan, so this is a two-value toggle rather
-// than Claude's graded selector. "default" sends no flags and leaves agy's own
-// request-review prompt in place. Keep in sync with `agy --help`.
+// Antigravity (agy) permission presets: Ask (request review), Auto (sandboxed
+// safe-action auto-approval via `--mode=auto`), and Turbo (always-proceed via
+// `--dangerously-skip-permissions`). Values "default" and "skip" are preserved
+// for backwards compatibility with saved preferences.
 export const AGY_NATIVE_DEFAULT_SKIP_MODE = "default";
 export const AGY_NATIVE_SKIP_VALUE = "skip";
 export const AGY_NATIVE_SKIP_MODES: NativeHarnessMode[] = [
   {
     value: "default",
-    label: "Ask every time",
-    description: "Prompts before each tool runs",
-    args: [],
+    label: "Ask",
+    description: "Request review before file edits and commands",
+    args: ["--mode=default"],
+  },
+  {
+    value: "auto",
+    label: "Auto",
+    description: "Auto-approve safe edits & sandboxed commands; ask on risky actions",
+    args: ["--mode=auto"],
   },
   {
     value: "skip",
-    label: "Skip permissions",
-    description: "Runs everything; no prompts or safety checks",
+    label: "Turbo",
+    description: "Auto-approve all tool actions without prompting",
     args: ["--dangerously-skip-permissions"],
   },
 ];

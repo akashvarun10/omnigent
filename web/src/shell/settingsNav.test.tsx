@@ -230,6 +230,7 @@ describe("settingsSectionTitle", () => {
     ["mcp", "MCP · Settings"],
     ["shortcuts", "Keyboard shortcuts · Settings"],
     ["import", "Import sessions · Settings"],
+    ["usage", "Usage & limits · Settings"],
     ["managed-memory", "Manage memory · Settings"],
     ["account", "Account · Settings"],
     ["notifications", "Notifications · Settings"],

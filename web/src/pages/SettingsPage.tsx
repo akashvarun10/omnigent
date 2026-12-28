@@ -473,6 +473,8 @@ import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
 import { WidenWindowForRightSidebarControl } from "./settings/WidenWindowForRightSidebarControl";
+import { HarnessUsageDashboard } from "@/components/HarnessUsageDashboard";
+import { USAGE_LIMITS_ENTRY } from "@/pages/settings/search/catalog/usage";
 
 // Admin-only management surfaces, rendered as the Members / Policies settings
 // sub-categories. Visible to admins in all modes (accounts, OIDC, single-user).
@@ -570,6 +572,7 @@ export function SettingsPage() {
       )}
       {section === "shortcuts" && <ShortcutsSection />}
       {section === "import" && <ImportSection />}
+      {section === "usage" && <UsageLimitsSection />}
       {section === "managed-memory" && info !== "loading" && info.memory === true && (
         <Section title="Manage memory">
           <ManagedMemorySettingsGroup />
@@ -580,6 +583,20 @@ export function SettingsPage() {
       {section === "cli" && isElectronShell() && <LocalCliSection />}
       {section === "updates" && isElectronShell() && <UpdatesSection />}
     </PageScroll>
+  );
+}
+
+/** Usage & rate limits dashboard for Codex, Claude Code, Antigravity, and Pi. */
+function UsageLimitsSection() {
+  return (
+    <Section
+      title="Usage & limits"
+      description="Live session concurrency, 5-hour rolling windows, and 7-day rate limits across Codex, Claude Code, Antigravity, and Pi."
+    >
+      <SettingsItem entry={USAGE_LIMITS_ENTRY}>
+        <HarnessUsageDashboard entry={USAGE_LIMITS_ENTRY} />
+      </SettingsItem>
+    </Section>
   );
 }
 

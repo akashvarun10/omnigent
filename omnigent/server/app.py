@@ -187,6 +187,7 @@ from omnigent.server.routes.default_policies import create_default_policies_rout
 from omnigent.server.routes.dictation import create_dictation_router
 from omnigent.server.routes.extension_assets import create_extension_assets_router
 from omnigent.server.routes.extensions import create_extensions_router
+from omnigent.server.routes.harness_usage import create_harness_usage_router
 from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
@@ -5970,6 +5971,14 @@ def create_app(
             conversation_store,
             auth_provider=auth_provider,
             feature_flags=resolved_feature_flags,
+        ),
+        prefix="/v1",
+        tags=["usage"],
+    )
+    app.include_router(
+        create_harness_usage_router(
+            conversation_store,
+            auth_provider=auth_provider,
         ),
         prefix="/v1",
         tags=["usage"],
