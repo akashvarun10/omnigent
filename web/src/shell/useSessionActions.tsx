@@ -38,6 +38,7 @@ import { useNavigate } from "@/lib/routing";
 import { useArchivePrompt } from "./ArchivePrompt";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import { ForkSessionDialog } from "./ForkSessionDialog";
+import { HandoffSessionDialog } from "./HandoffSessionDialog";
 import { isOpenSession } from "./openSession";
 import type { SessionLeaveCause } from "./sessionCommands/archiveNavigation";
 
@@ -58,6 +59,7 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
 export interface SessionActions {
   setShareOpen: (open: boolean) => void;
   setForkOpen: (open: boolean) => void;
+  setHandoffOpen: (open: boolean) => void;
   setAutomationOpen: (open: boolean) => void;
   setStopOpen: (open: boolean) => void;
   setDeleteOpen: (open: boolean) => void;
@@ -117,6 +119,7 @@ export function useSessionActions({
   const [deleteBranch, setDeleteBranch] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [leaveOpen, setLeaveOpen] = useState(false);
   const isArchived = conversation.archived === true;
@@ -253,6 +256,17 @@ export function useSessionActions({
           sourceGitBranch={conversation.git_branch}
           open
           onOpenChange={setForkOpen}
+        />
+      )}
+      {handoffOpen && (
+        <HandoffSessionDialog
+          sourceSessionId={conversation.id}
+          sourceTitle={conversation.title}
+          sourceWorkspace={conversation.workspace}
+          sourceHostId={conversation.host_id}
+          sourceGitBranch={conversation.git_branch}
+          open
+          onOpenChange={setHandoffOpen}
         />
       )}
       {automationOpen && (
@@ -440,6 +454,7 @@ export function useSessionActions({
   return {
     setShareOpen,
     setForkOpen,
+    setHandoffOpen,
     setAutomationOpen,
     setStopOpen,
     setDeleteOpen,

@@ -364,9 +364,18 @@ export function HarnessUsageDashboard({ entry }: { entry?: SettingsEntry }) {
           data-testid="harness-usage-error"
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
         >
-          <div className="flex items-center gap-2">
-            <AlertTriangleIcon className="size-4 shrink-0" aria-hidden="true" />
-            <span>{error}</span>
+          <div className="flex items-start gap-2">
+            <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <div className="flex flex-col gap-0.5">
+              <span>{error}</span>
+              {/\b404\b/.test(error) && (
+                <span className="text-xs text-destructive/85">
+                  The connected Omnigent server does not expose <code>GET /v1/harness-usage</code>{" "}
+                  yet. Start or reinstall the backend from your fork and restart it to see live
+                  usage &amp; limits.
+                </span>
+              )}
+            </div>
           </div>
           <Button
             type="button"

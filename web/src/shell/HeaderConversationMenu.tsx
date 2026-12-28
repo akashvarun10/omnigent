@@ -3,6 +3,7 @@ import {
   AppWindowIcon,
   ArchiveIcon,
   ArchiveRestoreIcon,
+  ArrowRightLeftIcon,
   ChevronLeftIcon,
   ClockPlusIcon,
   DownloadIcon,
@@ -110,6 +111,7 @@ interface HeaderConversationMenuProps {
   shareDisabledReason?: string;
   onShare: () => void;
   onFork: () => void;
+  onHandoff?: () => void;
   hasAgentInfo?: boolean;
   onAgentInfo?: () => void;
   /**
@@ -134,6 +136,7 @@ export function HeaderConversationMenu({
   shareDisabledReason,
   onShare,
   onFork,
+  onHandoff,
   hasAgentInfo = false,
   onAgentInfo,
   viewItems = null,
@@ -423,6 +426,17 @@ export function HeaderConversationMenu({
           {desktopShortcuts && (
             <CompactShortcutKeys keys={FORK_SESSION_KEYS} className="ml-auto pl-4" />
           )}
+        </SessionActionMenuItem>
+      )}
+      {canFork && onHandoff && (
+        <SessionActionMenuItem
+          data-testid="header-handoff-conversation"
+          disabledReason={forkDisabledReason}
+          className={itemClass}
+          onSelect={onHandoff}
+        >
+          <ArrowRightLeftIcon className="size-3.5" />
+          Hand off to agent
         </SessionActionMenuItem>
       )}
       {spaceChoices.data !== undefined && spaceChoices.data.length > 0 && (

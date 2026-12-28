@@ -3,6 +3,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
   ArrowLeftIcon,
+  ArrowRightLeftIcon,
   BotIcon,
   EllipsisVerticalIcon,
   FileIcon,
@@ -246,6 +247,8 @@ interface ChatHeaderProps {
   onShare: () => void;
   /** Open the fork dialog for the active session. */
   onFork: () => void;
+  /** Open the handoff dialog for the active session. */
+  onHandoff?: () => void;
   /** Whether the agent has tools/policies worth surfacing. */
   hasAgentInfo: boolean;
   /** Open the mobile agent-info dialog. */
@@ -413,6 +416,7 @@ export function ChatHeader({
   shareDisabledReason,
   onShare,
   onFork,
+  onHandoff,
   hasAgentInfo,
   onAgentInfo,
   hasHeaderMenu,
@@ -602,6 +606,7 @@ export function ChatHeader({
         shareDisabledReason={shareDisabledReason}
         onShare={onShare}
         onFork={onFork}
+        onHandoff={onHandoff}
         hasAgentInfo={isMobile && hasAgentInfo}
         onAgentInfo={onAgentInfo}
         viewItems={isMobile ? <ViewModeMenuItems /> : null}
@@ -855,6 +860,17 @@ export function ChatHeader({
                 <GitForkIcon className="size-3.5" />
                 Fork
               </SessionActionMenuItem>
+              {onHandoff && (
+                <SessionActionMenuItem
+                  className="mobile-touch-target"
+                  disabledReason={forkDisabledReason}
+                  onSelect={onHandoff}
+                  data-testid="header-handoff-conversation"
+                >
+                  <ArrowRightLeftIcon className="size-3.5" />
+                  Hand off to agent
+                </SessionActionMenuItem>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         )}
@@ -908,6 +924,17 @@ export function ChatHeader({
                   >
                     <GitForkIcon className="size-4" />
                     Fork
+                  </SessionActionMenuItem>
+                )}
+                {canFork && onHandoff && (
+                  <SessionActionMenuItem
+                    className="mobile-touch-target"
+                    disabledReason={forkDisabledReason}
+                    onSelect={onHandoff}
+                    data-testid="header-handoff-conversation"
+                  >
+                    <ArrowRightLeftIcon className="size-4" />
+                    Hand off to agent
                   </SessionActionMenuItem>
                 )}
                 {canShare && (

@@ -96,6 +96,7 @@ import { createPortal } from "react-dom";
 import {
   AppWindowIcon,
   ArchiveIcon,
+  ArrowRightLeftIcon,
   BellIcon,
   BellOffIcon,
   ArrowUpDownIcon,
@@ -6651,6 +6652,7 @@ export function ConversationMenuItems({
   moveToProject,
   setShareOpen,
   setForkOpen,
+  setHandoffOpen,
   canCreateAutomation,
   setAutomationOpen,
   setIsEditing,
@@ -6690,6 +6692,7 @@ export function ConversationMenuItems({
   moveToProject: ReturnType<typeof useMoveToProject>;
   setShareOpen: (open: boolean) => void;
   setForkOpen: (open: boolean) => void;
+  setHandoffOpen?: (open: boolean) => void;
   /** Whether "Create automation" applies to this session. */
   canCreateAutomation: boolean;
   setAutomationOpen: (open: boolean) => void;
@@ -6957,6 +6960,18 @@ export function ConversationMenuItems({
           <CompactShortcutKeys keys={FORK_SESSION_KEYS} className="ml-auto pl-4" />
         )}
       </SessionActionMenuItem>
+      {setHandoffOpen && (
+        <SessionActionMenuItem
+          className="mobile-touch-target"
+          Item={C.Item}
+          data-testid="handoff-conversation"
+          disabledReason={forkDisabledReason}
+          onSelect={() => setHandoffOpen(true)}
+        >
+          <ArrowRightLeftIcon className="size-3.5" />
+          Hand off to agent
+        </SessionActionMenuItem>
+      )}
       {isOwner ? (
         <C.Item
           className="mobile-touch-target"
@@ -8010,6 +8025,7 @@ function ConversationRowImpl({
   const {
     setShareOpen,
     setForkOpen,
+    setHandoffOpen,
     setAutomationOpen,
     setStopOpen,
     setDeleteOpen,
@@ -8292,6 +8308,7 @@ function ConversationRowImpl({
     moveToProject,
     setShareOpen,
     setForkOpen,
+    setHandoffOpen,
     canCreateAutomation,
     setAutomationOpen,
     setIsEditing,

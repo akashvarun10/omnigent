@@ -25,6 +25,7 @@ import {
   getSessionContextBreakdown,
   getSessionSlim,
   getSessionUsage,
+  handoffSession,
   importCodeIsRetryable,
   importErrorFromException,
   importLocalSessions,
@@ -3622,5 +3623,95 @@ describe("validationDetailMessage", () => {
 
   it.each([null, "text", {}, [], [{ loc: ["body"] }]])("returns null for %j", (detail) => {
     expect(validationDetailMessage(detail)).toBeNull();
+  });
+});
+
+describe("handoffSession", () => {
+  it("posts snake_case handoff options and normalizes session and metadata", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(
+        {
+          session: {
+            id: "conv_handoff_1",
+            agent_id: "ag_codex",
+            agent_name: "codex-native-ui",
+            status: "idle",
+            created_at: 1_700_000_500,
+            title: "Handoff: Debug auth",
+            host_id: "host_1",
+            workspace: "/repo",
+            labels: { "omnigent.execution": "remote" },
+          },
+          handoff_prompt: "Continue debugging auth",
+          truncated: true,
+          omitted_items: 3,
+          source_item_count: 15,
+          mode: "transcript",
+        },
+        { status: 201 },
+      ),
+    );
+
+    const result = await handoffSession("conv src", {
+      mode: "transcript",
+      agentId: "ag_codex",
+      title: "Handoff: Debug auth",
+      hostType: "external",
+      hostId: "host_1",
+      workspace: "/repo",
+      modelOverride: "gpt-5.4",
+      reasoningEffort: "high",
+      terminalLaunchArgs: ["--full-auto"],
+      labels: { "omnigent.execution": "remote" },
+      sendImmediately: true,
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/sessions/conv%20src/handoff",
+      expect.objectContaining({
+        method: "POST",
+      }),
+    );
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({
+      mode: "transcript",
+      agent_id: "ag_codex",
+      title: "Handoff: Debug auth",
+      host_type: "external",
+      host_id: "host_1",
+      workspace: "/repo",
+      model_override: "gpt-5.4",
+      reasoning_effort: "high",
+      terminal_launch_args: ["--full-auto"],
+      labels: { "omnigent.execution": "remote" },
+      send_immediately: true,
+    });
+
+    expect(result).toEqual({
+      session: expect.objectContaining({
+        id: "conv_handoff_1",
+        agentId: "ag_codex",
+        agentName: "codex-native-ui",
+        hostId: "host_1",
+        workspace: "/repo",
+      }),
+      handoffPrompt: "Continue debugging auth",
+      truncated: true,
+      omittedItems: 3,
+      sourceItemCount: 15,
+      mode: "transcript",
+    });
+  });
+
+  it("throws ApiError on non-OK response", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(
+        { error: { code: "not_found", message: "Source session not found." } },
+        { ok: false, status: 404, statusText: "Not Found" },
+      ),
+    );
+    await expect(
+      handoffSession("conv_missing", { mode: "status", agentId: "ag_codex" }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
   });
 });

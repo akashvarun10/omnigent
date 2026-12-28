@@ -3376,6 +3376,78 @@ class SessionForkRequest(_SandboxProfileSelection):
         return self
 
 
+class SessionHandoffRequest(_SandboxProfileSelection):
+    """Request body for ``POST /v1/sessions/{source_id}/handoff``."""
+
+    mode: Literal["status", "transcript"] = "status"
+    agent_id: str
+    title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
+    host_type: Literal["external", "managed"] = "external"
+    sandbox_provider: str | None = None
+    host_id: str | None = None
+    workspace: str | None = None
+    workspaces: list[str] | None = None
+    model_override: str | None = None
+    reasoning_effort: str | None = None
+    terminal_launch_args: list[str] | None = None
+    labels: dict[str, str] = Field(default_factory=dict)
+    send_immediately: bool = True
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _check_managed_handoff_fields(self) -> Self:
+        """Enforce the per-``host_type`` contract for a session handoff."""
+        if self.host_type == "managed":
+            if {"workspace", "workspaces"} <= self.model_fields_set:
+                raise ValueError(
+                    "set either 'workspace' (one repository) or 'workspaces' "
+                    "(several) for host_type 'managed', not both"
+                )
+            if self.workspaces is not None and len(self.workspaces) > _MAX_MANAGED_WORKSPACES:
+                raise ValueError(
+                    f"host_type 'managed' takes at most {_MAX_MANAGED_WORKSPACES} "
+                    f"repositories in 'workspaces' (got {len(self.workspaces)})"
+                )
+            _check_managed_sandbox_target(
+                self.host_id,
+                self.workspaces or ([self.workspace] if self.workspace is not None else []),
+            )
+            return self
+        if self.host_id is not None:
+            raise ValueError(
+                "host_id only applies to host_type 'managed' — an external "
+                "handoff binds its host afterwards"
+            )
+        if self.sandbox_provider is not None:
+            raise ValueError(
+                "sandbox_provider only applies to host_type 'managed' — "
+                "external hosts are not server-provisioned"
+            )
+        if self.workspace is not None:
+            raise ValueError(
+                "workspace only applies to host_type 'managed' — an external "
+                "handoff picks its directory when it binds a host"
+            )
+        if "workspaces" in self.model_fields_set:
+            raise ValueError(
+                "workspaces only applies to host_type 'managed' — an external "
+                "handoff picks its directory when it binds a host"
+            )
+        return self
+
+
+class SessionHandoffResponse(BaseModel):
+    """Response body for ``POST /v1/sessions/{source_id}/handoff``."""
+
+    session: SessionResponse
+    handoff_prompt: str
+    truncated: bool
+    omitted_items: int
+    source_item_count: int
+    mode: Literal["status", "transcript"]
+
+
 class SessionManagedHostRequest(BaseModel):
     """
     Request body for ``POST /v1/sessions/{session_id}/managed-host``.

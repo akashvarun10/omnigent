@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation, useMoveToProject } from "@/hooks/useConversations";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
@@ -26,12 +27,31 @@ const conversation: Conversation = {
 
 function renderMenu(
   kanbanCard: boolean,
-  { muted = false, unread = false, supported = false } = {},
+  {
+    muted = false,
+    unread = false,
+    supported = false,
+    setHandoffOpen,
+  }: {
+    muted?: boolean;
+    unread?: boolean;
+    supported?: boolean;
+    setHandoffOpen?: (open: boolean) => void;
+  } = {},
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   onTestFinished(() => queryClient.clear());
   const row: Conversation = { ...conversation, labels: muted ? { [MUTED_LABEL_KEY]: "1" } : {} };
   queryClient.setQueryData(["conversation-backfill", row.id], row);
+  queryClient.setQueryData(sessionQueryOptions(row.id).queryKey, {
+    id: row.id,
+    agentId: "ag_card",
+    status: "idle",
+    createdAt: 0,
+    labels: row.labels,
+    items: [],
+    pendingElicitations: [],
+  });
   const noop = vi.fn();
   render(
     <QueryClientProvider client={queryClient}>
@@ -57,6 +77,7 @@ function renderMenu(
                   moveToProject={{} as ReturnType<typeof useMoveToProject>}
                   setShareOpen={noop}
                   setForkOpen={noop}
+                  setHandoffOpen={setHandoffOpen ?? noop}
                   canCreateAutomation
                   setAutomationOpen={noop}
                   setIsEditing={noop}
@@ -113,6 +134,7 @@ describe("ConversationMenuItems on a kanban card", () => {
   it("keeps only the actions that change the board", () => {
     expect(renderMenu(true)).toEqual([
       "Fork",
+      "Hand off to agent",
       "Rename",
       "Mark as unread",
       "Move session",
@@ -120,6 +142,13 @@ describe("ConversationMenuItems on a kanban card", () => {
       "Archive",
       "Delete",
     ]);
+  });
+
+  it("opens the handoff dialog from Hand off to agent", () => {
+    const setHandoffOpen = vi.fn();
+    renderMenu(true, { setHandoffOpen });
+    fireEvent.click(screen.getByTestId("handoff-conversation"));
+    expect(setHandoffOpen).toHaveBeenCalledWith(true);
   });
 
   it("leaves the sidebar row's pin, share and automation actions in place", () => {

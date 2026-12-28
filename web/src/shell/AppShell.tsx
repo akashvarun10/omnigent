@@ -239,6 +239,7 @@ import { joinShellTabsCloses, type ShellTabsClose, useShellCloseRequest } from "
 import { CloseWindowDialog } from "./CloseWindowDialog";
 import { QuitDialog } from "./QuitDialog";
 import { ForkSessionDialog } from "./ForkSessionDialog";
+import { HandoffSessionDialog } from "./HandoffSessionDialog";
 import { ForkDialogContextProvider, type ForkDialogContextValue } from "./ForkDialogContext";
 import { resolveDefaultShell } from "./preferredShell";
 import { type ShellCloseCallbacks, WorkspacePanel } from "./WorkspacePanel";
@@ -1057,6 +1058,8 @@ function AppShellImpl() {
   const [forkOpen, setForkOpen] = useState(false);
   const [forkSourceSessionId, setForkSourceSessionId] = useState<string | null>(null);
   const [forkHostSessionId, setForkHostSessionId] = useState<string | null>(null);
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [handoffSourceSessionId, setHandoffSourceSessionId] = useState<string | null>(null);
   // Truncation point for a "fork from here" opened from a message's
   // actions (ChatPage, via ForkDialogContext). `null` = full clone —
   // the mobile menu Clone entry's behavior. Cleared whenever the dialog
@@ -1100,6 +1103,9 @@ function AppShellImpl() {
   const forkSourceSession = forkSourceSessionId ? scopedForkSourceSession : activeSession;
   const effectiveForkSourceSessionId = forkSourceSessionId ?? serverConversationId;
   const forkSourceReady = !forkSourceSessionId || scopedForkSourceSession !== null;
+  const { session: scopedHandoffSourceSession } = useSession(handoffSourceSessionId);
+  const handoffSourceSession = handoffSourceSessionId ? scopedHandoffSourceSession : activeSession;
+  const effectiveHandoffSourceSessionId = handoffSourceSessionId ?? serverConversationId;
   // While a warm switch pends (store switched, router not committed), the rail
   // frame already shows the incoming session but its contents still render the
   // outgoing session's — mask them until the commit lands, matching file or not.
@@ -3917,6 +3923,11 @@ function AppShellImpl() {
                       });
                       setForkHostSessionId(header.activeSession?.parentSessionId ?? null);
                     }}
+                    onHandoff={() => {
+                      if (header.forkDisabledReason) return;
+                      setHandoffSourceSessionId(header.serverConversationId ?? null);
+                      setHandoffOpen(true);
+                    }}
                     hasAgentInfo={header.hasAgentInfo}
                     onAgentInfo={() => setAgentInfoOpen(true)}
                     hasHeaderMenu={header.hasHeaderMenu}
@@ -4272,6 +4283,18 @@ function AppShellImpl() {
                   setForkWorkspaceRecovery(false);
                 }
               }}
+            />
+          )}
+          {effectiveHandoffSourceSessionId && handoffOpen && (
+            <HandoffSessionDialog
+              key={`handoff-session-dialog-${effectiveHandoffSourceSessionId}`}
+              sourceSessionId={effectiveHandoffSourceSessionId}
+              sourceTitle={handoffSourceSession?.title}
+              sourceWorkspace={handoffSourceSession?.workspace}
+              sourceHostId={handoffSourceSession?.hostId}
+              sourceGitBranch={handoffSourceSession?.gitBranch}
+              open={handoffOpen}
+              onOpenChange={setHandoffOpen}
             />
           )}
           <CloseShellDialog

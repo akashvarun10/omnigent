@@ -1376,6 +1376,101 @@ export async function forkSession(
   return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
 }
 
+export type HandoffContextMode = "status" | "transcript";
+
+export interface HandoffSessionOptions {
+  mode: HandoffContextMode;
+  agentId: string;
+  title?: string;
+  hostType?: "external" | "managed";
+  sandboxProvider?: string;
+  hostId?: string;
+  workspace?: string | null;
+  workspaces?: string[] | null;
+  modelOverride?: string;
+  reasoningEffort?: string | null;
+  terminalLaunchArgs?: string[];
+  labels?: Record<string, string>;
+  sendImmediately?: boolean;
+}
+
+export interface HandoffSessionResult {
+  session: Session;
+  handoffPrompt: string;
+  truncated: boolean;
+  omittedItems: number;
+  sourceItemCount: number;
+  mode: HandoffContextMode;
+}
+
+/**
+ * Hand off a session to a fresh session on any agent/harness via
+ * `POST /v1/sessions/{source_id}/handoff`.
+ */
+export async function handoffSession(
+  sourceId: string,
+  options: HandoffSessionOptions,
+): Promise<HandoffSessionResult> {
+  const body: {
+    mode: HandoffContextMode;
+    agent_id: string;
+    title?: string;
+    host_type?: "external" | "managed";
+    sandbox_provider?: string;
+    host_id?: string;
+    workspace?: string | null;
+    workspaces?: string[] | null;
+    model_override?: string;
+    reasoning_effort?: string | null;
+    terminal_launch_args?: string[];
+    labels?: Record<string, string>;
+    send_immediately: boolean;
+  } = {
+    mode: options.mode,
+    agent_id: options.agentId,
+    send_immediately: options.sendImmediately ?? true,
+  };
+  if (options.title !== undefined) body.title = options.title;
+  if (options.hostType !== undefined) body.host_type = options.hostType;
+  if (options.sandboxProvider !== undefined) body.sandbox_provider = options.sandboxProvider;
+  if (options.hostId !== undefined) body.host_id = options.hostId;
+  if (options.workspace !== undefined) body.workspace = options.workspace;
+  if (options.workspaces !== undefined) body.workspaces = options.workspaces;
+  if (options.modelOverride !== undefined) body.model_override = options.modelOverride;
+  if (options.reasoningEffort !== undefined) body.reasoning_effort = options.reasoningEffort;
+  if (options.terminalLaunchArgs !== undefined) {
+    body.terminal_launch_args = options.terminalLaunchArgs;
+  }
+  if (options.labels !== undefined) body.labels = options.labels;
+
+  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sourceId)}/handoff`, {
+    method: "POST",
+    retryRateLimited: true,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Omnigent-Client": getClientSurface(),
+      ...browserAgentToolsRequestHeaders(),
+    },
+    body: JSON.stringify(body),
+  });
+  const wire = await readJsonOrThrow<{
+    session: SessionResponseWire;
+    handoff_prompt: string;
+    truncated: boolean;
+    omitted_items: number;
+    source_item_count: number;
+    mode: HandoffContextMode;
+  }>(res);
+  return {
+    session: sessionFromWire(wire.session),
+    handoffPrompt: wire.handoff_prompt,
+    truncated: wire.truncated,
+    omittedItems: wire.omitted_items,
+    sourceItemCount: wire.source_item_count,
+    mode: wire.mode,
+  };
+}
+
 /** A user prompt `/rewind` can return to. */
 export interface RewindPrompt {
   /** The prompt's item id, e.g. "msg_abc". */
