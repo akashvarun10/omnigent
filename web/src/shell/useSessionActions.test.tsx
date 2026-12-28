@@ -220,3 +220,37 @@ describe("useSessionActions Stop, reporting after its caller unmounts", () => {
     expect(toasts).toEqual(["Couldn't stop the session: host offline"]);
   });
 });
+
+vi.mock("./HandoffSessionDialog", () => ({
+  HandoffSessionDialog: ({ open, sourceSessionId }: { open: boolean; sourceSessionId: string }) =>
+    open ? <div data-testid="mock-handoff-dialog" data-source={sourceSessionId} /> : null,
+}));
+
+function HandoffRow() {
+  const actions = useSessionActions({
+    conversation: SHARED,
+    label: "Session A",
+    viewerId: "viewer@example.com",
+    serverInfo: "loading",
+    componentIdPrefix: "test.conversation",
+  });
+  const { setHandoffOpen } = actions;
+  useEffect(() => setHandoffOpen(true), [setHandoffOpen]);
+  return actions.dialogs;
+}
+
+describe("useSessionActions Handoff", () => {
+  it("mounts HandoffSessionDialog when setHandoffOpen(true) is called", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <SessionActionsProvider>
+            <HandoffRow />
+          </SessionActionsProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const dialog = await screen.findByTestId("mock-handoff-dialog");
+    expect(dialog).toHaveAttribute("data-source", "conv_a");
+  });
+});

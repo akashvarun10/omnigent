@@ -15353,6 +15353,8 @@ async def _create_session_from_existing_agent(
     continuation: Conversation | None = None,
     level_cap: int | None = None,
     role_session: RoleSessionRequest | None = None,
+    extra_labels: Mapping[str, str] | None = None,
+    force_approval_required: bool = False,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -15716,9 +15718,13 @@ async def _create_session_from_existing_agent(
         if _parent_for_routing is not None
         else None
     )
-    approval_required = project_identity_id is not None or any(
-        session is not None and role_requires_approval(session.labels)
-        for session in (_parent_for_routing, created_by, continuation)
+    approval_required = (
+        force_approval_required
+        or project_identity_id is not None
+        or any(
+            session is not None and role_requires_approval(session.labels)
+            for session in (_parent_for_routing, created_by, continuation)
+        )
     )
     inherits_modes = not approval_required
     if approval_required:
@@ -16455,6 +16461,8 @@ async def _create_session_from_existing_agent(
     # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
     initial_labels.update(project_resolution.launch_labels)
     initial_labels.update(getattr(request.state, "role_launch_labels", None) or {})
+    if extra_labels:
+        initial_labels.update(extra_labels)
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,

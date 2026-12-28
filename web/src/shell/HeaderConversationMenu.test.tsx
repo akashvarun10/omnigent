@@ -289,6 +289,19 @@ describe("HeaderConversationMenu", () => {
     expect(fork).toBeInTheDocument();
   });
 
+  it("renders Hand off to agent right after Fork when onHandoff is provided", () => {
+    const onHandoff = vi.fn();
+    renderMenu({ onHandoff });
+    openMenu();
+    const items = screen.getAllByRole("menuitem");
+    const forkIndex = items.indexOf(screen.getByTestId("header-fork-conversation"));
+    const handoff = screen.getByTestId("header-handoff-conversation");
+    expect(items[forkIndex + 1]).toBe(handoff);
+    expect(handoff).toHaveTextContent("Hand off to agent");
+    fireEvent.click(handoff);
+    expect(onHandoff).toHaveBeenCalledOnce();
+  });
+
   it("exposes an accessible trigger and the established action order", () => {
     renderMenu();
     const trigger = screen.getByRole("button", { name: "Conversation actions" });

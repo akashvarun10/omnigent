@@ -783,6 +783,7 @@ function KanbanCardMenu({
             moveToProject={moveToProject}
             setShareOpen={actions.setShareOpen}
             setForkOpen={actions.setForkOpen}
+            setHandoffOpen={actions.setHandoffOpen}
             canCreateAutomation={false}
             setAutomationOpen={actions.setAutomationOpen}
             setIsEditing={setRenameOpen}

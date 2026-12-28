@@ -153,6 +153,12 @@ if TYPE_CHECKING:
 # the SQLAlchemy store both import it.
 FORK_SOURCE_LABEL_KEY = "omnigent.fork.source_id"
 
+# Server-owned provenance labels stamped when a session is created via
+# ``POST /v1/sessions/{source_id}/handoff``. Clients cannot write these keys.
+HANDOFF_SOURCE_LABEL_KEY = "omnigent.handed_off_from"
+HANDOFF_MODE_LABEL_KEY = "omnigent.handoff.mode"
+HANDOFF_SOURCE_HARNESS_LABEL_KEY = "omnigent.handoff.source_harness"
+
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the
 # clone at fork time when the source had one. A native harness launching

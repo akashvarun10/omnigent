@@ -113,6 +113,7 @@ function renderHeader(props: {
   mobileMenu?: typeof mobileMenu;
   onOpenSidebar?: (peek?: boolean) => void;
   onFork?: () => void;
+  onHandoff?: () => void;
   settingsMode?: boolean;
 }) {
   const qc =
@@ -147,6 +148,7 @@ function renderHeader(props: {
             shareDisabledReason={props.shareDisabledReason}
             onShare={() => {}}
             onFork={props.onFork ?? (() => {})}
+            onHandoff={props.onHandoff}
             hasAgentInfo={props.hasAgentInfo ?? false}
             onAgentInfo={() => {}}
             hasHeaderMenu={props.hasHeaderMenu ?? false}
@@ -1200,6 +1202,27 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
 
     expect(onFork).toHaveBeenCalledOnce();
+  });
+
+  it("offers Hand off to agent in fallback menus when onHandoff is provided", () => {
+    const onHandoff = vi.fn();
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: conversation.id,
+      conversationTitle: conversation.title,
+      actionConversation: null,
+      canFork: true,
+      onFork: () => {},
+      onHandoff,
+    });
+
+    fireEvent.pointerDown(screen.getByTestId("desktop-fork-actions-menu"), { button: 0 });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
+      "Fork",
+      "Hand off to agent",
+    ]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Hand off to agent" }));
+    expect(onHandoff).toHaveBeenCalledOnce();
   });
 
   it.each([false, true])("disables the fallback Fork menu (mobile=%s)", (mobile) => {

@@ -57,9 +57,11 @@ if TYPE_CHECKING:
     from omnigent.server.scheduled.task_policies import LaunchTree
 
 from omnigent.entities import (
+    USER_SESSION_TITLE_MAX_CHARS,
     Agent,
     CommentsFingerprint,
     Conversation,
+    ConversationItem,
     ScheduledTask,
     StoredFile,
     synthesize_conversation_title,
@@ -337,6 +339,8 @@ from omnigent.server.schemas import (
     SessionEventInput,
     SessionFamily,
     SessionForkRequest,
+    SessionHandoffRequest,
+    SessionHandoffResponse,
     SessionLabelsResponse,
     SessionList,
     SessionListItem,
@@ -346,8 +350,14 @@ from omnigent.server.schemas import (
     SessionRewindAttachment,
     SessionRewindRequest,
     SessionRewindResponse,
+    SessionStartupInput,
     SupersessionReason,
     UpdateSessionRequest,
+)
+from omnigent.server.session_handoff import (
+    HANDOFF_PAGE_SIZE,
+    MAX_HANDOFF_SCANNED_ITEMS,
+    build_handoff_prompt,
 )
 from omnigent.server.session_instructions import SessionInstructionsRead, read_session_init_payload
 from omnigent.server.session_journal import titled_for_workflow_run
@@ -370,6 +380,9 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store import (
     FORK_CONTINUATION_MAX_ITEMS,
+    HANDOFF_MODE_LABEL_KEY,
+    HANDOFF_SOURCE_HARNESS_LABEL_KEY,
+    HANDOFF_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -2643,6 +2656,8 @@ def register_core_routes(
         propagate_identity_race: bool = False,
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
+        extra_labels: Mapping[str, str] | None = None,
+        force_approval_required: bool = False,
         activity: ActivityLog,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
@@ -2712,6 +2727,8 @@ def register_core_routes(
                     continuation=continuation,
                     level_cap=level_cap,
                     role_session=role_session,
+                    extra_labels=extra_labels,
+                    force_approval_required=force_approval_required,
                 )
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
@@ -7932,6 +7949,233 @@ def register_core_routes(
         )
         response.side_chat_allowed = await side_chat_allowed(user_id, new_conv.id, new_conv)
         return response
+
+    # ── POST /sessions/{source_id}/handoff ──────────────────────
+
+    def _scan_handoff_source_items(
+        source_id: str,
+    ) -> tuple[list[ConversationItem], bool]:
+        """Read committed source items newest-first up to ``MAX_HANDOFF_SCANNED_ITEMS``."""
+        collected_desc: list[ConversationItem] = []
+        after: str | None = None
+        scanned_truncated = False
+        while len(collected_desc) < MAX_HANDOFF_SCANNED_ITEMS:
+            remaining = MAX_HANDOFF_SCANNED_ITEMS - len(collected_desc)
+            page_limit = min(HANDOFF_PAGE_SIZE, remaining)
+            try:
+                page = conversation_store.list_items(
+                    source_id,
+                    limit=page_limit,
+                    after=after,
+                    order="desc",
+                )
+            except StaleCursorError:
+                scanned_truncated = True
+                break
+            if not page.data:
+                break
+            collected_desc.extend(page.data)
+            if not page.has_more:
+                break
+            if len(collected_desc) >= MAX_HANDOFF_SCANNED_ITEMS:
+                scanned_truncated = True
+                break
+            after = page.last_id
+            if after is None:
+                break
+        return list(reversed(collected_desc)), scanned_truncated
+
+    @router.post(
+        "/sessions/{source_id}/handoff",
+        status_code=201,
+        response_model=None,
+        responses={201: {"model": SessionHandoffResponse}},
+    )
+    async def handoff_session(
+        request: Request,
+        source_id: str,
+        body: SessionHandoffRequest,
+    ) -> SessionHandoffResponse:
+        """Hand off context from an existing session into a fresh top-level session."""
+        from omnigent.factory.role_launch import role_requires_approval
+        from omnigent.server.managed_hosts import read_managed_repo_workspaces
+        from omnigent.server.routes._session_create_validation import (
+            resolve_project_session_create,
+            validate_session_agent,
+        )
+
+        user_id = _require_user(request, auth_provider)
+        access = await _require_access_and_level(
+            user_id,
+            source_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+        )
+        source = access.conversation
+        if source is None:
+            source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+            if source is None:
+                raise OmnigentError(
+                    f"Session not found: {source_id!r}",
+                    code=ErrorCode.NOT_FOUND,
+                )
+
+        reject_proactive_agent_id(body.agent_id)
+        target_agent = await validate_session_agent(
+            user_id=user_id,
+            agent_id=body.agent_id,
+            agent_store=agent_store,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        )
+
+        handoff_project_id: str | None = None
+        if source.project_id is not None:
+            project_check_body = ProjectSessionCreateRequest(
+                project_id=source.project_id,
+                agent_id=target_agent.id,
+                workspace=None,
+                git=None,
+            )
+            try:
+                handoff_resolution = await resolve_project_session_create(
+                    body=project_check_body,
+                    user_id=user_id,
+                    project_store=project_store,
+                )
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.NOT_FOUND:
+                    raise
+            else:
+                handoff_project_id = handoff_resolution.project_id
+
+        client_labels = dict(body.labels)
+        _reject_reserved_cost_control_label_seed(client_labels)
+        _reject_server_reserved_label_seed(client_labels)
+
+        source_harness = await asyncio.to_thread(
+            resolve_continuation_harness,
+            source,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+        server_labels: dict[str, str] = {
+            HANDOFF_SOURCE_LABEL_KEY: source.id,
+            HANDOFF_MODE_LABEL_KEY: body.mode,
+        }
+        if source_harness is not None:
+            server_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = source_harness
+
+        approval_required = role_requires_approval(source.labels)
+
+        source_items, scanned_truncated = await asyncio.to_thread(
+            _scan_handoff_source_items,
+            source.id,
+        )
+        prompt_result = build_handoff_prompt(
+            source,
+            source_items,
+            mode=body.mode,
+            source_harness=source_harness,
+            scanned_truncated=scanned_truncated,
+        )
+
+        fields_set = body.model_fields_set
+        handoff_workspace: str | None = None
+        handoff_workspaces: list[str] | None = None
+        if body.host_type == "managed":
+            if "workspaces" in fields_set:
+                handoff_workspaces = list(body.workspaces or [])
+            elif "workspace" in fields_set:
+                handoff_workspace = body.workspace
+            else:
+                inherited_repos = read_managed_repo_workspaces(source.labels)
+                if len(inherited_repos) == 1:
+                    handoff_workspace = inherited_repos[0]
+                elif len(inherited_repos) > 1:
+                    handoff_workspaces = inherited_repos
+
+        initial_input = (
+            SessionStartupInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": prompt_result.prompt}],
+                },
+            )
+            if body.host_type == "managed" and body.send_immediately
+            else None
+        )
+
+        model_override = body.model_override
+        if (
+            isinstance(model_override, str)
+            and model_override.strip().lower() in EFFORT_CLEAR_VALUES
+        ):
+            model_override = None
+        reasoning_effort = body.reasoning_effort
+        if (
+            isinstance(reasoning_effort, str)
+            and reasoning_effort.strip().lower() in EFFORT_CLEAR_VALUES
+        ):
+            reasoning_effort = None
+
+        handoff_title = body.title
+        if handoff_title is None and source.title:
+            handoff_title = f"Handoff from {source.title}"[:USER_SESSION_TITLE_MAX_CHARS]
+
+        create_kwargs: dict[str, Any] = {
+            "agent_id": target_agent.id,
+            "title": handoff_title,
+            "labels": client_labels,
+            "parent_session_id": None,
+            "host_type": body.host_type,
+            "sandbox_provider": body.sandbox_provider,
+            "requested_host_id": body.host_id if body.host_type == "managed" else None,
+            "workspace": handoff_workspace,
+            "workspaces": handoff_workspaces,
+            "model_override": model_override,
+            "reasoning_effort": reasoning_effort,
+            "terminal_launch_args": body.terminal_launch_args,
+            "initial_input": initial_input,
+            "sandbox_profile_id": body.sandbox_profile_id,
+            "sandbox_profile_revision": body.sandbox_profile_revision,
+        }
+        if handoff_project_id is not None:
+            create_body: SessionCreateInput = ProjectSessionCreateRequest(
+                project_id=handoff_project_id,
+                **create_kwargs,
+            )
+            create_body.model_fields_set.discard("project_id")
+        else:
+            create_body = SessionCreateRequest(**create_kwargs)
+
+        await _check_initial_input(request, create_body.initial_input)
+        if create_body.requested_host_id is not None:
+            await _check_requested_host_id(request, create_body.requested_host_id, user_id)
+
+        session = await _finish_despite_cancellation(
+            _create_validated_session(
+                request,
+                user_id,
+                create_body,
+                source=None,
+                orchestration_source=None,
+                launching_task=None,
+                extra_labels=server_labels,
+                force_approval_required=approval_required,
+            ),
+            name="handoff-session",
+        )
+        return SessionHandoffResponse(
+            session=session,
+            handoff_prompt=prompt_result.prompt,
+            truncated=prompt_result.truncated,
+            omitted_items=prompt_result.omitted_items,
+            source_item_count=prompt_result.source_item_count,
+            mode=body.mode,
+        )
 
     # ── POST /sessions/{session_id}/managed-host ────────────────
 
