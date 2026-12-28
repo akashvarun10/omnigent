@@ -11,6 +11,7 @@ import {
   FileText,
   FileType,
   FileVideo,
+  PencilLineIcon,
   Presentation,
   XIcon,
   type LucideIcon,
@@ -19,6 +20,10 @@ import {
 import { attachmentFilename, attachmentKey } from "@/lib/attachments";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { ComposerChipRow } from "@/components/composer/ChatComposer";
+import {
+  ImageAnnotatorDialog,
+  type ImageAnnotatorResult,
+} from "@/components/composer/ImageAnnotatorDialog";
 
 /**
  * Pending (pre-send) attachments shown under the composer textarea. A supported
@@ -30,19 +35,45 @@ import { ComposerChipRow } from "@/components/composer/ChatComposer";
 export function ComposerAttachments({
   files,
   onRemove,
+  onAnnotate,
   className,
 }: {
   files: File[];
   onRemove: (index: number) => void;
+  onAnnotate?: (index: number, result: ImageAnnotatorResult) => void;
   className?: string;
 }) {
+  const [annotatingIndex, setAnnotatingIndex] = useState<number | null>(null);
   if (files.length === 0) return null;
+  const annotatingFile = annotatingIndex !== null ? (files[annotatingIndex] ?? null) : null;
   return (
-    <ComposerChipRow className={className}>
-      {files.map((file, i) => (
-        <AttachmentTile key={attachmentKey(file)} file={file} onRemove={() => onRemove(i)} />
-      ))}
-    </ComposerChipRow>
+    <>
+      <ComposerChipRow className={className}>
+        {files.map((file, i) => (
+          <AttachmentTile
+            key={attachmentKey(file)}
+            file={file}
+            onRemove={() => onRemove(i)}
+            onAnnotateClick={onAnnotate ? () => setAnnotatingIndex(i) : undefined}
+          />
+        ))}
+      </ComposerChipRow>
+      {onAnnotate && (
+        <ImageAnnotatorDialog
+          open={annotatingFile !== null}
+          file={annotatingFile}
+          onOpenChange={(open) => {
+            if (!open) setAnnotatingIndex(null);
+          }}
+          onSubmit={(result) => {
+            if (annotatingIndex !== null) {
+              onAnnotate(annotatingIndex, result);
+            }
+            setAnnotatingIndex(null);
+          }}
+        />
+      )}
+    </>
   );
 }
 
@@ -131,7 +162,15 @@ function useObjectUrl(file: File | null): string | undefined {
   return url;
 }
 
-function AttachmentTile({ file, onRemove }: { file: File; onRemove: () => void }) {
+function AttachmentTile({
+  file,
+  onRemove,
+  onAnnotateClick,
+}: {
+  file: File;
+  onRemove: () => void;
+  onAnnotateClick?: () => void;
+}) {
   // An image whose blob can't decode falls back to the file card (spec rule 4).
   const [thumbFailed, setThumbFailed] = useState(false);
   const showThumb = file.type.startsWith("image/") && !thumbFailed;
@@ -149,6 +188,7 @@ function AttachmentTile({ file, onRemove }: { file: File; onRemove: () => void }
             onError={() => setThumbFailed(true)}
           />
         </div>
+        {onAnnotateClick && <AnnotateButton onClick={onAnnotateClick} />}
         <RemoveButton name={name} onRemove={onRemove} />
       </div>
     );
@@ -171,6 +211,21 @@ function AttachmentTile({ file, onRemove }: { file: File; onRemove: () => void }
       </div>
       <RemoveButton name={name} onRemove={onRemove} />
     </div>
+  );
+}
+
+/** The 24px circular annotate control, overlapping the thumbnail's bottom-left corner. */
+function AnnotateButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="Annotate image"
+      data-testid="annotate-image-button"
+      className="absolute -bottom-1 -left-1 grid size-6 cursor-pointer place-items-center rounded-full border border-border bg-background text-muted-foreground shadow-sm hover:text-foreground"
+    >
+      <PencilLineIcon className="size-3.5" />
+    </button>
   );
 }
 

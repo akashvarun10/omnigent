@@ -146,6 +146,7 @@ import {
   SmilePlusIcon,
   SquareIcon,
   SquareCheckIcon,
+  SwordsIcon,
   Trash2Icon,
   UserRoundIcon,
   UsersIcon,
@@ -315,6 +316,7 @@ import {
 } from "./sessionCommands/useBulkSessionPaletteCommands";
 import { nestDestinations, nestLabel } from "./nestDestinations";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
+import { RaceHarnessesDialog } from "./RaceHarnessesDialog";
 import { consumeProjectRename, useProjectActionStore } from "./projectCommands/projectActionStore";
 import { ProjectRowIcon } from "./ProjectPicker";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
@@ -1078,6 +1080,7 @@ function SidebarImpl({
   // (from the Sessions header or the Projects header kebab, respectively).
   const [selectionScope, setSelectionScope] = useState<SelectionScope>("sessions");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [raceDialogOpen, setRaceDialogOpen] = useState(false);
   // Sharing follows backend configuration: a localhost frontend may proxy it.
   // Read before validating a saved Others-only preference.
   const multiUser = sidebarData.sharedAvailable;
@@ -2096,6 +2099,20 @@ function SidebarImpl({
                     </Button>
                   </PromotedNavItemMenu>
                 )}
+                <Button
+                  type="button"
+                  className={cn(
+                    SIDEBAR_ROW,
+                    "w-full justify-start border-0 font-normal mobile-touch-target",
+                    SIDEBAR_HOVER_HIGHLIGHT,
+                  )}
+                  variant="ghost"
+                  data-testid="sidebar-race-agents"
+                  onClick={() => setRaceDialogOpen(true)}
+                >
+                  <SwordsIcon className="ui-icon text-muted-foreground" />
+                  Race agents
+                </Button>
                 {/* Keep Scheduled in the primary nav group with the same row treatment as New session. */}
                 {automationsEnabled && isNavItemShown("automations") && (
                   <PromotedNavItemMenu id="automations" to="/tasks">
@@ -2309,6 +2326,9 @@ function SidebarImpl({
             shells add their existing server-switching actions to its menu. */}
         <SidebarServerPicker />
       </aside>
+      {raceDialogOpen && (
+        <RaceHarnessesDialog open={raceDialogOpen} onOpenChange={setRaceDialogOpen} />
+      )}
     </>
   );
 }

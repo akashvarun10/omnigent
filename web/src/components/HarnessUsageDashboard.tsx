@@ -6,6 +6,7 @@ import {
   ClockIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
+  TimerResetIcon,
 } from "lucide-react";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
@@ -18,6 +19,16 @@ import {
   type RollingWindowUsage,
 } from "@/lib/harnessUsageApi";
 import { formatSessionCostUsd } from "@/lib/formatCost";
+import {
+  cancelAutoContinue,
+  computeDefaultResumeAtMs,
+  DEFAULT_AUTO_CONTINUE_PROMPT,
+  formatCountdown,
+  loadAutoContinueSchedules,
+  scheduleAutoContinue,
+  type QuotaAutoContinueEntry,
+  type QuotaAutoContinueMap,
+} from "@/lib/quotaAutoContinue";
 import { cn } from "@/lib/utils";
 import type { SettingsEntry } from "@/pages/settings/search/catalog/types";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
@@ -150,7 +161,21 @@ function WindowMeter({
   );
 }
 
-function HarnessCard({ entry, nowSec }: { entry: HarnessUsageEntry; nowSec: number }) {
+function HarnessCard({
+  entry,
+  nowSec,
+  nowMs,
+  scheduled,
+  onScheduleAutoContinue,
+  onCancelAutoContinue,
+}: {
+  entry: HarnessUsageEntry;
+  nowSec: number;
+  nowMs: number;
+  scheduled?: QuotaAutoContinueEntry;
+  onScheduleAutoContinue: (harness: HarnessId, resumeAtMs: number) => void;
+  onCancelAutoContinue: (harness: HarnessId) => void;
+}) {
   const statusMeta = STATUS_META[entry.rate_limit_status];
   const concurrencyLabel =
     entry.concurrency_limit !== null
@@ -230,6 +255,54 @@ function HarnessCard({ entry, nowSec }: { entry: HarnessUsageEntry; nowSec: numb
         </div>
       </div>
 
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2 text-xs"
+        data-testid={`quota-autocontinue-row-${entry.harness}`}
+      >
+        <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+          <TimerResetIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span className="truncate font-medium text-foreground">Auto-continue on quota reset</span>
+        </div>
+
+        {scheduled ? (
+          <div className="flex items-center gap-2">
+            <span
+              data-testid={`quota-autocontinue-countdown-${entry.harness}`}
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium tabular-nums text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+            >
+              <ClockIcon className="size-3" aria-hidden="true" />
+              {formatCountdown(scheduled.resumeAtMs, nowMs)}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+              onClick={() => onCancelAutoContinue(entry.harness)}
+              data-testid={`quota-autocontinue-cancel-${entry.harness}`}
+            >
+              Cancel
+            </Button>
+          </div>
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-6 px-2.5 text-[11px]"
+            onClick={() =>
+              onScheduleAutoContinue(
+                entry.harness,
+                computeDefaultResumeAtMs(entry.window_5h.resets_at, Date.now()),
+              )
+            }
+            data-testid={`quota-autocontinue-schedule-${entry.harness}`}
+          >
+            Schedule auto-continue
+          </Button>
+        )}
+      </div>
+
       <div className="flex flex-col gap-1.5 border-t border-border/70 pt-3 text-[11px] leading-relaxed text-muted-foreground">
         <p className="text-foreground/85">{entry.plan_tiers_summary}</p>
         <p>{entry.rate_limit_mechanism}</p>
@@ -285,6 +358,10 @@ export function HarnessUsageDashboard({ entry }: { entry?: SettingsEntry }) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [schedules, setSchedules] = useState<QuotaAutoContinueMap>(() =>
+    loadAutoContinueSchedules(),
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -292,6 +369,34 @@ export function HarnessUsageDashboard({ entry }: { entry?: SettingsEntry }) {
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  const hasActiveSchedules = Object.keys(schedules).length > 0;
+  useEffect(() => {
+    if (!hasActiveSchedules) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveSchedules]);
+
+  const handleScheduleAutoContinue = useCallback((harness: HarnessId, resumeAtMs: number) => {
+    const now = Date.now();
+    const saved = scheduleAutoContinue(
+      {
+        harness,
+        resumeAtMs,
+        prompt: DEFAULT_AUTO_CONTINUE_PROMPT,
+      },
+      now,
+    );
+    setSchedules((prev) => ({ ...prev, [harness]: saved }));
+    setNowMs(now);
+  }, []);
+
+  const handleCancelAutoContinue = useCallback((harness: HarnessId) => {
+    const updated = cancelAutoContinue(harness);
+    setSchedules(updated);
   }, []);
 
   const load = useCallback(async (isManualRefresh: boolean) => {
@@ -412,7 +517,15 @@ export function HarnessUsageDashboard({ entry }: { entry?: SettingsEntry }) {
           )}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {harnesses.map((item) => (
-              <HarnessCard key={item.harness} entry={item} nowSec={nowSec} />
+              <HarnessCard
+                key={item.harness}
+                entry={item}
+                nowSec={nowSec}
+                nowMs={nowMs}
+                scheduled={schedules[item.harness]}
+                onScheduleAutoContinue={handleScheduleAutoContinue}
+                onCancelAutoContinue={handleCancelAutoContinue}
+              />
             ))}
           </div>
         </>

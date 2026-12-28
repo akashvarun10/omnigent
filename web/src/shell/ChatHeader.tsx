@@ -50,6 +50,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { AgentInfoButton } from "@/components/AgentInfo";
+import { WorktreeCheckpointButton } from "@/components/composer/WorktreeCheckpointButton";
 import { ConversationBreadcrumb } from "./ConversationBreadcrumb";
 import { HeaderConversationMenu } from "./HeaderConversationMenu";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
@@ -820,6 +821,7 @@ export function ChatHeader({
             permissionLevel={permissionLevel}
           />
         )}
+        {!pending && conversationId && <WorktreeCheckpointButton sessionId={conversationId} />}
         {/* The classic Terminal view's split controls; null elsewhere, the panes view included. */}
         {!pending && conversationId && (
           <TerminalSplitControls
