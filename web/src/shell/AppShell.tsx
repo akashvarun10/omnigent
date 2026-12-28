@@ -1060,6 +1060,7 @@ function AppShellImpl() {
   const [forkHostSessionId, setForkHostSessionId] = useState<string | null>(null);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [handoffSourceSessionId, setHandoffSourceSessionId] = useState<string | null>(null);
+  const [handoffInitialAgentName, setHandoffInitialAgentName] = useState<string | null>(null);
   // Truncation point for a "fork from here" opened from a message's
   // actions (ChatPage, via ForkDialogContext). `null` = full clone —
   // the mobile menu Clone entry's behavior. Cleared whenever the dialog
@@ -3601,6 +3602,16 @@ function AppShellImpl() {
         setForkWorkspaceRecovery(opts?.workspaceRecovery ?? false);
         setForkOpen(true);
       },
+      openHandoffDialog: (opts) => {
+        const sourceSessionId =
+          opts?.sourceSessionId && opts.sourceSessionId !== serverConversationId
+            ? opts.sourceSessionId
+            : null;
+        if (forkDisabledReason && !sourceSessionId) return;
+        setHandoffSourceSessionId(sourceSessionId);
+        setHandoffInitialAgentName(opts?.initialAgentName ?? null);
+        setHandoffOpen(true);
+      },
     }),
     [canClone, forkDisabledReason, queryClient, serverConversationId],
   );
@@ -3926,6 +3937,7 @@ function AppShellImpl() {
                     onHandoff={() => {
                       if (header.forkDisabledReason) return;
                       setHandoffSourceSessionId(header.serverConversationId ?? null);
+                      setHandoffInitialAgentName(null);
                       setHandoffOpen(true);
                     }}
                     hasAgentInfo={header.hasAgentInfo}
@@ -4287,14 +4299,18 @@ function AppShellImpl() {
           )}
           {effectiveHandoffSourceSessionId && handoffOpen && (
             <HandoffSessionDialog
-              key={`handoff-session-dialog-${effectiveHandoffSourceSessionId}`}
+              key={`handoff-session-dialog-${effectiveHandoffSourceSessionId}-${handoffInitialAgentName ?? ""}`}
               sourceSessionId={effectiveHandoffSourceSessionId}
               sourceTitle={handoffSourceSession?.title}
               sourceWorkspace={handoffSourceSession?.workspace}
               sourceHostId={handoffSourceSession?.hostId}
               sourceGitBranch={handoffSourceSession?.gitBranch}
+              initialAgentName={handoffInitialAgentName}
               open={handoffOpen}
-              onOpenChange={setHandoffOpen}
+              onOpenChange={(open) => {
+                setHandoffOpen(open);
+                if (!open) setHandoffInitialAgentName(null);
+              }}
             />
           )}
           <CloseShellDialog

@@ -4,10 +4,14 @@ import {
   HarnessPickerConfigPage,
 } from "@/components/composer/HarnessPicker";
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { WandSparklesIcon } from "lucide-react";
+import { ArrowRightLeftIcon, WandSparklesIcon } from "lucide-react";
 import { CompactShortcutKeys } from "@/components/KeyboardShortcut";
 import { ComposerConfigTooltipRows } from "@/components/composer/ComposerControls";
-import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
+import {
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
 import { SMART_ROUTING_LABEL } from "@/lib/agentLabels";
 import type { NativeModelOption } from "@/lib/types";
 import { useSessionModelLabel } from "@/hooks/useSessionModelLabel";
@@ -15,7 +19,14 @@ import { MODEL_PICKER_KEYS } from "@/hooks/useModelPickerHotkey";
 import { codexEffortLevelsForModel, findNativeModelOption } from "@/lib/codexNativeModels";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
 import { useChatStore } from "@/store/chatStore";
-import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
+import {
+  nativeCodingAgentForAvailableAgent,
+  nativeCodingAgentForHarness,
+} from "@/lib/nativeCodingAgents";
+import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { selectableSessionAgents } from "@/lib/agentGrouping";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { useForkDialog } from "@/shell/ForkDialogContext";
 import { nativeModelLabel } from "@/components/HarnessConfigControls";
 import {
   ComposerConfigSections,
@@ -61,6 +72,58 @@ function hasSessionConfig({
   showEffort: boolean;
 }): boolean {
   return showModels || showEffort;
+}
+
+function ComposerHandoffSection({
+  currentAgentName,
+  currentHarness,
+  onSelectAgent,
+}: {
+  currentAgentName: string;
+  currentHarness: string | null | undefined;
+  onSelectAgent: (agentName: string) => void;
+}) {
+  const { data: agents } = useAvailableAgents({ enabled: true });
+  const otherAgents = selectableSessionAgents(agents ?? []).filter((agent) => {
+    if (currentAgentName && agent.name === currentAgentName) return false;
+    if (currentHarness && agent.harness === currentHarness) return false;
+    return true;
+  });
+
+  if (otherAgents.length === 0) return null;
+
+  return (
+    <>
+      <DropdownMenuSeparator />
+      <DropdownMenuLabel className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+        Hand off to agent
+      </DropdownMenuLabel>
+      {otherAgents.map((agent) => {
+        const displayLabel =
+          nativeCodingAgentForAvailableAgent(agent)?.displayName ??
+          agent.display_name ??
+          agent.name;
+        return (
+          <DropdownMenuItem
+            key={agent.id}
+            data-testid={`composer-handoff-${agent.name}`}
+            className="flex items-center gap-2 text-13"
+            onSelect={() => onSelectAgent(agent.name)}
+          >
+            <ComposerAgentIcon
+              agent={{ name: agent.name, harness: agent.harness }}
+              className="size-4 shrink-0"
+            />
+            <span className="min-w-0 flex-1 truncate">{displayLabel}</span>
+            <ArrowRightLeftIcon
+              aria-hidden
+              className="ml-auto size-3.5 shrink-0 text-muted-foreground"
+            />
+          </DropdownMenuItem>
+        );
+      })}
+    </>
+  );
 }
 
 export const SessionHarnessPicker = memo(function SessionHarnessPicker({
@@ -122,6 +185,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   paletteSettingsSource?: string;
 }) {
   const isMobile = useIsMobileViewport();
+  const forkDialog = useForkDialog();
   const [menuOpen, setMenuOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [startingSession, setStartingSession] = useState(false);
@@ -580,19 +644,39 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
           {configContent}
         </HarnessPickerConfigPage>
       ) : (
-        <HarnessPickerConfigRow
-          label={nativeAgent?.displayName ?? harnessLabel ?? "Session"}
-          value={routingOn ? SMART_ROUTING_LABEL : (modelSummary ?? "Default")}
-          open={configOpen}
-          onOpenChange={setConfigOpen}
-          isMobile={isMobile}
-          disabled={busy || pendingModelChange !== null}
-          valueTestId="composer-agent-model-summary"
-          testId="composer-agent-edit"
-          configTestId="composer-agent-config-menu"
-        >
-          {configContent}
-        </HarnessPickerConfigRow>
+        <>
+          <HarnessPickerConfigRow
+            label={nativeAgent?.displayName ?? harnessLabel ?? "Session"}
+            value={routingOn ? SMART_ROUTING_LABEL : (modelSummary ?? "Default")}
+            open={configOpen}
+            onOpenChange={setConfigOpen}
+            isMobile={isMobile}
+            disabled={busy || pendingModelChange !== null}
+            valueTestId="composer-agent-model-summary"
+            testId="composer-agent-edit"
+            configTestId="composer-agent-config-menu"
+          >
+            {configContent}
+          </HarnessPickerConfigRow>
+          {forkDialog?.openHandoffDialog &&
+            forkDialog.canFork &&
+            !forkDialog.disabledReason &&
+            conversationId &&
+            !isTempConvId(conversationId) && (
+              <ComposerHandoffSection
+                currentAgentName={iconAgent.name}
+                currentHarness={iconAgent.harness}
+                onSelectAgent={(targetAgentName) => {
+                  setMenuOpen(false);
+                  setConfigOpen(false);
+                  forkDialog.openHandoffDialog?.({
+                    sourceSessionId: conversationId,
+                    initialAgentName: targetAgentName,
+                  });
+                }}
+              />
+            )}
+        </>
       )}
     </HarnessPicker>
   );
