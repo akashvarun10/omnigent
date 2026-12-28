@@ -659,10 +659,12 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
             {configContent}
           </HarnessPickerConfigRow>
           {forkDialog?.openHandoffDialog &&
-            forkDialog.canFork &&
-            !forkDialog.disabledReason &&
             conversationId &&
-            !isTempConvId(conversationId) && (
+            !isTempConvId(conversationId) &&
+            (forkDialog.currentSessionId == null ||
+              forkDialog.currentSessionId === conversationId) &&
+            forkDialog.canFork &&
+            !forkDialog.disabledReason && (
               <ComposerHandoffSection
                 currentAgentName={iconAgent.name}
                 currentHarness={iconAgent.harness}

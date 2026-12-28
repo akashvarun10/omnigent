@@ -40,7 +40,12 @@ import {
   postEvent,
 } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
+import { toast } from "sonner";
 import { HandoffSessionDialog } from "./HandoffSessionDialog";
+
+vi.mock("sonner", () => ({
+  toast: { error: vi.fn() },
+}));
 
 const navigateMock = vi.fn();
 vi.mock("react-router-dom", async (importOriginal) => {
@@ -199,6 +204,7 @@ beforeEach(() => {
   launchRunnerMock.mockReset().mockResolvedValue({ runnerId: "run_1" });
   postEventMock.mockReset().mockResolvedValue({ queued: true });
   navigateMock.mockReset();
+  vi.mocked(toast.error).mockReset();
   checkHostDirectoryMock.mockReset().mockResolvedValue(null);
   hostDirectoryMissingMock.mockReset().mockResolvedValue(false);
   prefetchAvailableAgentDetailsMock.mockReset();
@@ -370,15 +376,14 @@ describe("HandoffSessionDialog", () => {
     fireEvent.click(screen.getByTestId("handoff-session-submit"));
 
     await waitFor(() => expect(handoffSessionMock).toHaveBeenCalledOnce());
-    expect(handoffSessionMock).toHaveBeenCalledWith(
-      "conv_src",
+    const [handoffSourceId, handoffBody] = handoffSessionMock.mock.calls[0]!;
+    expect(handoffSourceId).toBe("conv_src");
+    expect(handoffBody).toEqual(
       expect.objectContaining({
         mode: "transcript",
         agentId: "ag_codex_native",
         title: "Handoff to Codex",
         hostType: "external",
-        hostId: "host_1",
-        workspace: "/Users/a/repo",
         labels: {
           "omnigent.execution": "remote",
           "omnigent.offload_reason": "user_cloud",
@@ -386,6 +391,8 @@ describe("HandoffSessionDialog", () => {
         sendImmediately: true,
       }),
     );
+    expect(handoffBody).not.toHaveProperty("hostId");
+    expect(handoffBody).not.toHaveProperty("workspace");
 
     expect(launchRunnerMock).toHaveBeenCalledWith("host_1", "conv_handoff_1", "/Users/a/repo");
     expect(postEventMock).toHaveBeenCalledWith(
@@ -475,5 +482,53 @@ describe("HandoffSessionDialog", () => {
     );
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
     expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("surfaces toast.error when background launchRunner or postEvent fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const createdSession: Session = {
+        id: "conv_handoff_bg_fail",
+        agentId: "ag_codex_native",
+        agentName: "codex-native-ui",
+        status: "idle",
+        createdAt: 400,
+        title: "Handoff: Fix auth flow",
+        workspace: "/Users/a/repo",
+        hostId: "host_1",
+        items: [],
+        pendingElicitations: [],
+      };
+      handoffSessionMock.mockResolvedValue({
+        session: createdSession,
+        handoffPrompt: "Recap prompt",
+        truncated: false,
+        omittedItems: 0,
+        sourceItemCount: 2,
+        mode: "status",
+      });
+      launchRunnerMock.mockRejectedValue(new Error("Runner crashed"));
+      postEventMock.mockRejectedValue(new Error("Prompt rejected"));
+
+      renderDialog({
+        sourceWorkspace: "/Users/a/repo",
+        sourceHostId: "host_1",
+      });
+
+      fireEvent.click(screen.getByTestId("handoff-session-submit"));
+
+      await waitFor(() => {
+        expect(toast.error).toHaveBeenCalledWith(
+          "Couldn't start the runner for the handed-off session.",
+          { description: "Runner crashed" },
+        );
+        expect(toast.error).toHaveBeenCalledWith(
+          "Couldn't send the handoff prompt automatically.",
+          { description: "Prompt rejected" },
+        );
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

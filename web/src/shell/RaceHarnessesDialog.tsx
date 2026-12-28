@@ -15,9 +15,11 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
+import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
-import { useNavigate } from "@/lib/routing";
+import { Link, useNavigate } from "@/lib/routing";
 import { conversationRowFromSession, insertCreatedRowIntoCaches } from "@/lib/sessionListCache";
+import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { createSession, postEvent } from "@/lib/sessionsApi";
 import type { Session, SessionEventInput } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -85,7 +87,10 @@ function createRaceGroupId(): string {
 function raceSessionTitle(prompt: string, agentLabel: string): string {
   const compact = prompt.replace(/\s+/g, " ").trim();
   const snippet = compact.length > 48 ? `${compact.slice(0, 47).trimEnd()}…` : compact;
-  return `${snippet} · ${agentLabel}`;
+  const title = `${snippet} · ${agentLabel}`;
+  return title.length > USER_SESSION_TITLE_MAX_CHARS
+    ? `${title.slice(0, USER_SESSION_TITLE_MAX_CHARS - 1).trimEnd()}…`
+    : title;
 }
 
 interface RaceFailure {
@@ -103,20 +108,24 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const {
-    data: availableAgents = [],
+    data: rawAvailableAgents = [],
     isLoading,
     isError,
     refetch,
   } = useAvailableAgents({
     enabled: open,
   });
+  const availableAgents = useMemo(
+    () => selectableSessionAgents(rawAvailableAgents),
+    [rawAvailableAgents],
+  );
 
   const [prompt, setPrompt] = useState("");
   const [workspace, setWorkspace] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [failures, setFailures] = useState<RaceFailure[]>([]);
-  const [createdCount, setCreatedCount] = useState(0);
+  const [createdSessions, setCreatedSessions] = useState<Session[]>([]);
   const didInitSelectionRef = useRef(false);
 
   // Reset form state when the dialog closes.
@@ -127,7 +136,7 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
       setWorkspace("");
       setSelectedIds([]);
       setFailures([]);
-      setCreatedCount(0);
+      setCreatedSessions([]);
       setSubmitting(false);
     }
   }, [open]);
@@ -160,7 +169,7 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
 
     setSubmitting(true);
     setFailures([]);
-    setCreatedCount(0);
+    setCreatedSessions([]);
 
     const raceGroupId = createRaceGroupId();
     const trimmedWorkspace = workspace.trim();
@@ -187,13 +196,13 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
       }),
     );
 
-    const createdSessions: Session[] = [];
+    const nextCreatedSessions: Session[] = [];
     const nextFailures: RaceFailure[] = [];
 
     results.forEach((result, index) => {
       const agent = selectedAgents[index]!;
       if (result.status === "fulfilled") {
-        createdSessions.push(result.value);
+        nextCreatedSessions.push(result.value);
       } else {
         const reason =
           result.reason instanceof Error
@@ -208,20 +217,20 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
     });
 
     setSubmitting(false);
-    setCreatedCount(createdSessions.length);
+    setCreatedSessions(nextCreatedSessions);
 
-    if (createdSessions.length > 0) {
+    if (nextCreatedSessions.length > 0) {
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-    }
-
-    const firstCreated = createdSessions[0];
-    if (firstCreated) {
-      navigate(`/c/${firstCreated.id}`);
     }
 
     if (nextFailures.length > 0) {
       setFailures(nextFailures);
       return;
+    }
+
+    const firstCreated = nextCreatedSessions[0];
+    if (firstCreated) {
+      navigate(`/c/${firstCreated.id}`);
     }
 
     onOpenChange(false);
@@ -242,8 +251,8 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
               Race agents
             </DialogTitle>
             <DialogDescription>
-              Run the same prompt in parallel across multiple harnesses and compare results on your
-              Kanban board.
+              Run the same prompt in parallel across multiple harnesses. Sessions open as top-level
+              runs labeled with a shared race group.
             </DialogDescription>
           </DialogHeader>
 
@@ -351,13 +360,13 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
             <div
               role="alert"
               data-testid="race-failures"
-              className="flex flex-col gap-1 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2.5 text-ui text-destructive"
+              className="flex flex-col gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2.5 text-ui text-destructive"
             >
               <div className="flex items-center gap-1.5 font-medium">
                 <CircleAlertIcon className="size-4 shrink-0" aria-hidden="true" />
                 <span>
-                  {createdCount > 0
-                    ? `Started ${createdCount} session${createdCount === 1 ? "" : "s"}, but ${failures.length} failed:`
+                  {createdSessions.length > 0
+                    ? `Started ${createdSessions.length} session${createdSessions.length === 1 ? "" : "s"}, but ${failures.length} failed:`
                     : `Couldn't start ${failures.length} selected harness${failures.length === 1 ? "" : "es"}:`}
                 </span>
               </div>
@@ -368,6 +377,24 @@ export function RaceHarnessesDialog({ open, onOpenChange }: RaceHarnessesDialogP
                   </li>
                 ))}
               </ul>
+              {createdSessions.length > 0 && (
+                <div className="flex flex-col gap-1 border-t border-destructive/20 pt-2 text-xs text-foreground">
+                  <span className="font-medium">Open started sessions:</span>
+                  <ul className="ml-5 list-disc space-y-0.5">
+                    {createdSessions.map((session) => (
+                      <li key={session.id}>
+                        <Link
+                          to={`/c/${session.id}`}
+                          onClick={() => onOpenChange(false)}
+                          className="underline underline-offset-2 hover:text-primary"
+                        >
+                          {session.title || session.id}
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
 

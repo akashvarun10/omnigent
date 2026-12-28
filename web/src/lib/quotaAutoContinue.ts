@@ -1,5 +1,5 @@
 import type { HarnessId } from "./harnessUsageApi";
-import { setSessionTimer, type SessionTimer } from "./sessionTimersApi";
+import { cancelSessionTimer, setSessionTimer, type SessionTimer } from "./sessionTimersApi";
 
 export const QUOTA_AUTO_CONTINUE_STORAGE_KEY = "omnigent.quotaAutoContinue.v1";
 export const MAX_AUTO_CONTINUE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -15,6 +15,7 @@ export interface QuotaAutoContinueEntry {
   resumeAtMs: number;
   prompt: string;
   sessionId?: string;
+  timerId?: string;
   createdAtMs: number;
 }
 
@@ -83,6 +84,9 @@ export function loadAutoContinueSchedules(): QuotaAutoContinueMap {
       if (typeof candidate.sessionId === "string" && candidate.sessionId.trim()) {
         entry.sessionId = candidate.sessionId.trim();
       }
+      if (typeof candidate.timerId === "string" && candidate.timerId.trim()) {
+        entry.timerId = candidate.timerId.trim();
+      }
       result[key] = entry;
     }
     return result;
@@ -122,6 +126,10 @@ export function scheduleAutoContinue(
   if (trimmedSessionId) {
     entry.sessionId = trimmedSessionId;
   }
+  const trimmedTimerId = input.timerId?.trim();
+  if (trimmedTimerId) {
+    entry.timerId = trimmedTimerId;
+  }
   const current = loadAutoContinueSchedules();
   current[entry.harness] = entry;
   saveAutoContinueSchedules(current);
@@ -143,9 +151,11 @@ export function cancelAutoContinue(harness: HarnessId): QuotaAutoContinueMap {
   return next;
 }
 
+export const WINDOW_ELAPSED_LABEL = "Window elapsed — refresh to check quota";
+
 export function formatCountdown(resumeAtMs: number, nowMs = Date.now()): string {
   const deltaMs = resumeAtMs - nowMs;
-  if (!Number.isFinite(deltaMs) || deltaMs <= 0) return "Resuming soon";
+  if (!Number.isFinite(deltaMs) || deltaMs <= 0) return WINDOW_ELAPSED_LABEL;
   const totalMinutes = Math.ceil(deltaMs / 60_000);
   if (totalMinutes < 60) return `Resumes in ${totalMinutes}m`;
   const hours = Math.floor(totalMinutes / 60);
@@ -172,5 +182,19 @@ export async function tryCreateSessionTimer(
     });
   } catch {
     return null;
+  }
+}
+
+export async function tryCancelSessionTimer(
+  sessionId: string | undefined,
+  timerId: string | undefined,
+): Promise<boolean> {
+  const trimmedSessionId = sessionId?.trim();
+  const trimmedTimerId = timerId?.trim();
+  if (!trimmedSessionId || !trimmedTimerId) return false;
+  try {
+    return await cancelSessionTimer(trimmedSessionId, trimmedTimerId);
+  } catch {
+    return false;
   }
 }

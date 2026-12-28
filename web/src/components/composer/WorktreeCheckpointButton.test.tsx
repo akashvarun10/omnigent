@@ -35,17 +35,42 @@ describe("WorktreeCheckpointButton", () => {
     fetchMock.mockReset();
   });
 
-  it("shows empty state when no checkpoints are saved", async () => {
+  it("shows empty state and accurate subtitle when no checkpoints are saved", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ checkpoints: [] }));
     render(<WorktreeCheckpointButton sessionId="sess-1" />);
 
     fireEvent.click(screen.getByTestId("worktree-checkpoints-trigger"));
 
     expect(await screen.findByText("No checkpoints saved yet.")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith("/v1/sessions/sess-1/checkpoints");
+    expect(
+      screen.getByText(
+        "Restores modified/deleted files from hidden Git refs; newly created files are kept.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/sessions/sess-1/checkpoints",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
-  it("lists saved checkpoints and restores one on click", async () => {
+  it("aborts in-flight checkpoint fetch on unmount", () => {
+    let capturedSignal: AbortSignal | undefined;
+    fetchMock.mockImplementationOnce((_input, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise(() => {});
+    });
+
+    const { unmount } = render(<WorktreeCheckpointButton sessionId="sess-1" />);
+    fireEvent.click(screen.getByTestId("worktree-checkpoints-trigger"));
+
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    unmount();
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("lists saved checkpoints, restores one on click, and shows confirmation", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ checkpoints: [SAMPLE_CHECKPOINT] }))
       .mockResolvedValueOnce(jsonResponse(SAMPLE_CHECKPOINT));
@@ -64,6 +89,7 @@ describe("WorktreeCheckpointButton", () => {
         { method: "POST" },
       );
     });
+    expect(await screen.findByText("Restored deadbee")).toBeInTheDocument();
   });
 
   it("saves a new checkpoint with a label and displays it", async () => {

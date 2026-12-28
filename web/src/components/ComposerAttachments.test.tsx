@@ -125,6 +125,139 @@ describe("ComposerAttachments", () => {
     expect(new Set(created).size).toBe(created.length);
     expect(revoke).toHaveBeenLastCalledWith(committedSrc);
   });
+
+  it("tracks the annotating attachment by File identity when another file is removed mid-render", async () => {
+    const fileA = new File([new Uint8Array(4)], "a.png", { type: "image/png" });
+    const fileB = new File([new Uint8Array(4)], "b.png", { type: "image/png" });
+    const onAnnotate = vi.fn();
+
+    let resolveBlob: ((blob: Blob | null) => void) | null = null;
+    const fakeCtx = {
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillText: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+      fakeCtx as unknown as CanvasRenderingContext2D,
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      resolveBlob = cb;
+    });
+    const OrigImage = globalThis.Image;
+    class MockImage {
+      naturalWidth = 100;
+      naturalHeight = 100;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", MockImage);
+
+    try {
+      const { rerender } = render(
+        <ImageLightboxProvider>
+          <ComposerAttachments files={[fileA, fileB]} onRemove={vi.fn()} onAnnotate={onAnnotate} />
+        </ImageLightboxProvider>,
+      );
+
+      // Start annotating fileB (originally index 1).
+      fireEvent.click(screen.getAllByTestId("annotate-image-button")[1]!);
+      fireEvent.click(screen.getByTestId("image-annotator-stage"), { clientX: 20, clientY: 20 });
+      fireEvent.click(screen.getByTestId("image-annotator-submit"));
+
+      await vi.waitFor(() => expect(resolveBlob).not.toBeNull());
+
+      // Remove fileA while renderAnnotatedImage is still in flight; fileB shifts to index 0.
+      rerender(
+        <ImageLightboxProvider>
+          <ComposerAttachments files={[fileB]} onRemove={vi.fn()} onAnnotate={onAnnotate} />
+        </ImageLightboxProvider>,
+      );
+
+      const renderedBlob = new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" });
+      resolveBlob!(renderedBlob);
+
+      await vi.waitFor(() => expect(onAnnotate).toHaveBeenCalledTimes(1));
+      expect(onAnnotate.mock.calls[0]![0]).toBe(0);
+    } finally {
+      vi.stubGlobal("Image", OrigImage);
+    }
+  });
+
+  it("ignores async annotation results if the annotating File was removed", async () => {
+    const fileA = new File([new Uint8Array(4)], "a.png", { type: "image/png" });
+    const fileB = new File([new Uint8Array(4)], "b.png", { type: "image/png" });
+    const onAnnotate = vi.fn();
+
+    let resolveBlob: ((blob: Blob | null) => void) | null = null;
+    const fakeCtx = {
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillText: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+      fakeCtx as unknown as CanvasRenderingContext2D,
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      resolveBlob = cb;
+    });
+    const OrigImage = globalThis.Image;
+    class MockImage {
+      naturalWidth = 100;
+      naturalHeight = 100;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", MockImage);
+
+    try {
+      const { rerender } = render(
+        <ImageLightboxProvider>
+          <ComposerAttachments files={[fileA, fileB]} onRemove={vi.fn()} onAnnotate={onAnnotate} />
+        </ImageLightboxProvider>,
+      );
+
+      fireEvent.click(screen.getAllByTestId("annotate-image-button")[0]!);
+      fireEvent.click(screen.getByTestId("image-annotator-stage"), { clientX: 20, clientY: 20 });
+      fireEvent.click(screen.getByTestId("image-annotator-submit"));
+
+      await vi.waitFor(() => expect(resolveBlob).not.toBeNull());
+
+      // Remove fileA while renderAnnotatedImage is still in flight.
+      rerender(
+        <ImageLightboxProvider>
+          <ComposerAttachments files={[fileB]} onRemove={vi.fn()} onAnnotate={onAnnotate} />
+        </ImageLightboxProvider>,
+      );
+
+      resolveBlob!(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(onAnnotate).not.toHaveBeenCalled();
+    } finally {
+      vi.stubGlobal("Image", OrigImage);
+    }
+  });
 });
 
 describe("formatFileSize", () => {

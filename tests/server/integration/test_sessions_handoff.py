@@ -551,3 +551,35 @@ async def test_handoff_preserves_factory_approval_safety(
     )
     assert ok_resp.status_code == 201, ok_resp.text
     assert ok_resp.json()["session"]["labels"].get(ROLE_APPROVAL_REQUIRED_LABEL_KEY) == "1"
+
+
+async def test_handoff_external_rejects_host_id_and_workspace(
+    client: httpx.AsyncClient,
+) -> None:
+    """Passing host_id or workspace with host_type='external' is rejected with 422."""
+    agent = await create_test_agent(
+        client,
+        name="ext-agent",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    source = await _create_session(client, agent["id"], title="Source")
+
+    resp_host = await client.post(
+        f"/v1/sessions/{source['id']}/handoff",
+        json={
+            "agent_id": agent["id"],
+            "host_type": "external",
+            "host_id": "host_123",
+        },
+    )
+    assert resp_host.status_code == 422, resp_host.text
+
+    resp_ws = await client.post(
+        f"/v1/sessions/{source['id']}/handoff",
+        json={
+            "agent_id": agent["id"],
+            "host_type": "external",
+            "workspace": "/tmp/ws",
+        },
+    )
+    assert resp_ws.status_code == 422, resp_ws.text

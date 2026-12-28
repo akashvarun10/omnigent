@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
@@ -29,7 +29,7 @@ from omnigent.stores.permission_store import PermissionStore
 class CreateCheckpointRequest(BaseModel):
     """Request body for ``POST /sessions/{session_id}/checkpoints``."""
 
-    label: str | None = None
+    label: str | None = Field(default=None, max_length=200)
 
 
 def _raise_checkpoint_error(exc: CheckpointError) -> None:
@@ -58,7 +58,7 @@ def create_checkpoints_router(
 
     async def _resolve_workspace(request: Request, session_id: str, level: int) -> Path:
         if permission_store is not None:
-            user_id = await get_user_id(request, auth_provider)
+            user_id = get_user_id(request, auth_provider)
             await require_access(user_id, session_id, level, permission_store, conversation_store)
 
         conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -76,6 +76,8 @@ def create_checkpoints_router(
             checkpoints = await asyncio.to_thread(list_checkpoints, workspace, session_id)
         except CheckpointError as exc:
             _raise_checkpoint_error(exc)
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         return {"checkpoints": [item.to_dict() for item in checkpoints]}
 
     @router.post("/sessions/{session_id}/checkpoints", status_code=201)
@@ -91,6 +93,8 @@ def create_checkpoints_router(
             checkpoint = await asyncio.to_thread(create_checkpoint, workspace, session_id, label)
         except CheckpointError as exc:
             _raise_checkpoint_error(exc)
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         return checkpoint.to_dict()
 
     @router.post("/sessions/{session_id}/checkpoints/{checkpoint_id}/restore")
@@ -107,6 +111,8 @@ def create_checkpoints_router(
             )
         except CheckpointError as exc:
             _raise_checkpoint_error(exc)
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         return checkpoint.to_dict()
 
     return router

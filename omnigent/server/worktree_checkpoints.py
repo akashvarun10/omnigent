@@ -7,6 +7,7 @@ without touching user branches, ``HEAD``, ``git stash``, or the real Git index.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import secrets
@@ -20,6 +21,8 @@ from typing import Any
 CHECKPOINT_REF_PREFIX = "refs/omnigent/checkpoints"
 _CHECKPOINT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_LABEL_LENGTH = 200
 _DEFAULT_LABEL = "Checkpoint"
 
 
@@ -83,6 +86,10 @@ def validate_checkpoint_id(checkpoint_id: str) -> str:
 def _safe_session_id(session_id: str) -> str:
     """Convert *session_id* into a single safe Git ref path component.
 
+    Appends a short SHA-256 digest of the raw *session_id* so distinct IDs
+    that sanitize to the same prefix (e.g. ``sess/1`` vs ``sess_1``) never
+    share a checkpoint namespace.
+
     :param session_id: Raw session identifier.
     :returns: Sanitized ref segment containing only ``[A-Za-z0-9_-]``.
     :raises CheckpointValidationError: If *session_id* has no usable characters.
@@ -90,7 +97,8 @@ def _safe_session_id(session_id: str) -> str:
     safe = _SAFE_SESSION_RE.sub("_", session_id).strip("_")
     if not safe:
         raise CheckpointValidationError("Invalid session id for checkpoint namespace")
-    return safe
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:8]
+    return f"{safe}-{digest}"
 
 
 def _session_ref_prefix(session_id: str) -> str:
@@ -131,10 +139,11 @@ def _require_git_repo(workspace: Path) -> Path:
 
 
 def _normalize_label(label: str | None) -> str:
-    """Normalize a checkpoint label to a clean single line."""
+    """Normalize a checkpoint label to a clean, bounded single line."""
     if label is None:
         return _DEFAULT_LABEL
-    collapsed = " ".join(label.splitlines()).strip()
+    cleaned = _CONTROL_CHARS_RE.sub(" ", label)
+    collapsed = " ".join(cleaned.split()).strip()[:_MAX_LABEL_LENGTH].strip()
     return collapsed or _DEFAULT_LABEL
 
 
@@ -266,7 +275,9 @@ def restore_checkpoint(
     Validates *checkpoint_id* and ensures the ref lives inside *session_id*'s
     hidden namespace. Uses a temporary ``GIT_INDEX_FILE`` with
     ``git checkout <sha> -- .`` so ``HEAD`` and the user's real staged index
-    are left untouched.
+    are left untouched. Modified and deleted files present in the snapshot are
+    restored; newly created/untracked files added after the checkpoint are left
+    untouched.
 
     :param workspace: Path inside the target Git working tree.
     :param session_id: Session identifier scoping the hidden ref namespace.

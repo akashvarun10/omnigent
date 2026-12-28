@@ -5810,7 +5810,8 @@ function ComposerImpl(
                     filesRef.current.map((existing, i) => (i === index ? file : existing)),
                   );
                   if (notesMarkdown) {
-                    const next = value ? `${value}\n\n${notesMarkdown}` : notesMarkdown;
+                    const base = replyDocument ?? value;
+                    const next = base ? `${base}\n\n${notesMarkdown}` : notesMarkdown;
                     if (replyDocument === null) setValue(next);
                     else setReplyDocument(settleQuoteLines(next));
                     dirtyRef.current = true;

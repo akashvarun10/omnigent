@@ -150,7 +150,7 @@ def _extract_tool_hints(items: list[ConversationItem]) -> list[str]:
             seen.add(capped)
             hints.append(capped)
 
-    for item in recent_calls:
+    for item in reversed(recent_calls):
         if len(hints) >= _MAX_TOUCHED_HINTS:
             break
         if isinstance(item.data, TerminalCommandData):
@@ -189,7 +189,9 @@ def _extract_tool_hints(items: list[ConversationItem]) -> list[str]:
             raw_args = _collapse_one_line(item.data.arguments)
             _add(f"{item.data.name}: {raw_args}" if raw_args else item.data.name)
 
-    return hints[:_MAX_TOUCHED_HINTS]
+    hints = hints[:_MAX_TOUCHED_HINTS]
+    hints.reverse()
+    return hints
 
 
 def _render_transcript_entry(item: ConversationItem) -> str | None:
@@ -200,7 +202,17 @@ def _render_transcript_entry(item: ConversationItem) -> str | None:
         text = extract_item_text(item.data.content)
         if not text:
             return None
-        speaker = "User" if item.data.role == "user" else "Assistant"
+        role = item.data.role
+        if role == "user":
+            speaker = "User"
+        elif role == "system":
+            speaker = "System"
+        elif role == "developer":
+            speaker = "Developer"
+        elif role == "assistant":
+            speaker = "Assistant"
+        else:
+            speaker = str(role).capitalize()
         return f"{speaker}: {_defang_fences(text)}"
 
     if isinstance(item.data, FunctionCallData):

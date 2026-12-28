@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   Database,
   File as FileIcon,
@@ -43,9 +43,12 @@ export function ComposerAttachments({
   onAnnotate?: (index: number, result: ImageAnnotatorResult) => void;
   className?: string;
 }) {
-  const [annotatingIndex, setAnnotatingIndex] = useState<number | null>(null);
+  const [annotatingFile, setAnnotatingFile] = useState<File | null>(null);
+  const filesRef = useRef(files);
+  useLayoutEffect(() => {
+    filesRef.current = files;
+  }, [files]);
   if (files.length === 0) return null;
-  const annotatingFile = annotatingIndex !== null ? (files[annotatingIndex] ?? null) : null;
   return (
     <>
       <ComposerChipRow className={className}>
@@ -54,7 +57,7 @@ export function ComposerAttachments({
             key={attachmentKey(file)}
             file={file}
             onRemove={() => onRemove(i)}
-            onAnnotateClick={onAnnotate ? () => setAnnotatingIndex(i) : undefined}
+            onAnnotateClick={onAnnotate ? () => setAnnotatingFile(file) : undefined}
           />
         ))}
       </ComposerChipRow>
@@ -63,13 +66,16 @@ export function ComposerAttachments({
           open={annotatingFile !== null}
           file={annotatingFile}
           onOpenChange={(open) => {
-            if (!open) setAnnotatingIndex(null);
+            if (!open) setAnnotatingFile(null);
           }}
           onSubmit={(result) => {
-            if (annotatingIndex !== null) {
-              onAnnotate(annotatingIndex, result);
+            if (annotatingFile !== null) {
+              const currentIndex = filesRef.current.indexOf(annotatingFile);
+              if (currentIndex !== -1) {
+                onAnnotate(currentIndex, result);
+              }
             }
-            setAnnotatingIndex(null);
+            setAnnotatingFile(null);
           }}
         />
       )}
