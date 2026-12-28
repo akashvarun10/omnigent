@@ -179,6 +179,7 @@ from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvi
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
+from omnigent.server.routes.checkpoints import create_checkpoints_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
 from omnigent.server.routes.chrome_browser_desktop import create_chrome_browser_desktop_router
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -6169,6 +6170,15 @@ def create_app(
                 prefix="/v1",
                 tags=["proactive_agent"],
             )
+    app.include_router(
+        create_checkpoints_router(
+            conversation_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+        tags=["checkpoints"],
+    )
     if comment_store is not None:
         app.include_router(
             create_comments_router(

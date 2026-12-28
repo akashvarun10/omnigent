@@ -5802,7 +5802,21 @@ function ComposerImpl(
           attachments: (
             <>
               {/* Pending attachments — image thumbnails (click to view) + file rows. */}
-              <ComposerAttachments files={files} onRemove={removeFile} />
+              <ComposerAttachments
+                files={files}
+                onRemove={removeFile}
+                onAnnotate={(index, { file, notesMarkdown }) => {
+                  restoreFiles(
+                    filesRef.current.map((existing, i) => (i === index ? file : existing)),
+                  );
+                  if (notesMarkdown) {
+                    const next = value ? `${value}\n\n${notesMarkdown}` : notesMarkdown;
+                    if (replyDocument === null) setValue(next);
+                    else setReplyDocument(settleQuoteLines(next));
+                    dirtyRef.current = true;
+                  }
+                }}
+              />
               {/* Rejected-attachment feedback: unsupported type or too large */}
               {attachmentError !== null && (
                 <ComposerFeedbackRow tone="error">{attachmentError}</ComposerFeedbackRow>

@@ -193,9 +193,14 @@ const SAMPLE_RESPONSE: HarnessUsageResponse = {
 
 beforeEach(() => {
   mockFetchHarnessUsage.mockReset();
+  window.localStorage.clear();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  vi.useRealTimers();
+});
 
 describe("HarnessUsageDashboard", () => {
   it("renders a loading skeleton while fetching", () => {
@@ -311,5 +316,57 @@ describe("HarnessUsageDashboard", () => {
     fireEvent.click(screen.getByTestId("harness-usage-refresh"));
 
     expect(await screen.findByTestId("harness-usage-empty")).toBeInTheDocument();
+  });
+
+  it("schedules auto-continue on quota reset, shows live countdown, and cancels in one click", async () => {
+    vi.setSystemTime(new Date(1_780_000_000 * 1000));
+    mockFetchHarnessUsage.mockResolvedValueOnce(SAMPLE_RESPONSE);
+    render(<HarnessUsageDashboard />);
+
+    await screen.findByTestId("harness-usage-card-codex");
+
+    // Idle state shows Schedule auto-continue on every harness card
+    for (const harness of ["codex", "claude", "antigravity", "pi"]) {
+      expect(screen.getByTestId(`quota-autocontinue-row-${harness}`)).toHaveTextContent(
+        "Auto-continue on quota reset",
+      );
+      expect(screen.getByTestId(`quota-autocontinue-schedule-${harness}`)).toHaveTextContent(
+        "Schedule auto-continue",
+      );
+    }
+
+    // Claude resets at 1_780_007_200 (+2h from 1_780_000_000)
+    fireEvent.click(screen.getByTestId("quota-autocontinue-schedule-claude"));
+
+    expect(screen.getByTestId("quota-autocontinue-countdown-claude")).toHaveTextContent(
+      "Resumes in 2h",
+    );
+    expect(screen.getByTestId("quota-autocontinue-cancel-claude")).toBeInTheDocument();
+    expect(screen.queryByTestId("quota-autocontinue-schedule-claude")).toBeNull();
+
+    // One-click cancel restores idle state
+    fireEvent.click(screen.getByTestId("quota-autocontinue-cancel-claude"));
+    expect(screen.queryByTestId("quota-autocontinue-countdown-claude")).toBeNull();
+    expect(screen.getByTestId("quota-autocontinue-schedule-claude")).toBeInTheDocument();
+  });
+
+  it("falls back to +1h when window_5h reset timestamp is absent", async () => {
+    vi.setSystemTime(new Date(1_780_000_000 * 1000));
+    mockFetchHarnessUsage.mockResolvedValueOnce({
+      ...SAMPLE_RESPONSE,
+      harnesses: SAMPLE_RESPONSE.harnesses.map((item) =>
+        item.harness === "codex"
+          ? { ...item, window_5h: { ...item.window_5h, resets_at: null } }
+          : item,
+      ),
+    });
+    render(<HarnessUsageDashboard />);
+
+    await screen.findByTestId("harness-usage-card-codex");
+    fireEvent.click(screen.getByTestId("quota-autocontinue-schedule-codex"));
+
+    expect(screen.getByTestId("quota-autocontinue-countdown-codex")).toHaveTextContent(
+      "Resumes in 1h",
+    );
   });
 });
