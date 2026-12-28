@@ -26,6 +26,8 @@ import {
   formatCountdown,
   loadAutoContinueSchedules,
   scheduleAutoContinue,
+  tryCancelSessionTimer,
+  tryCreateSessionTimer,
   type QuotaAutoContinueEntry,
   type QuotaAutoContinueMap,
 } from "@/lib/quotaAutoContinue";
@@ -380,21 +382,61 @@ export function HarnessUsageDashboard({ entry }: { entry?: SettingsEntry }) {
     return () => window.clearInterval(timer);
   }, [hasActiveSchedules]);
 
-  const handleScheduleAutoContinue = useCallback((harness: HarnessId, resumeAtMs: number) => {
-    const now = Date.now();
-    const saved = scheduleAutoContinue(
-      {
-        harness,
-        resumeAtMs,
-        prompt: DEFAULT_AUTO_CONTINUE_PROMPT,
-      },
-      now,
-    );
-    setSchedules((prev) => ({ ...prev, [harness]: saved }));
-    setNowMs(now);
-  }, []);
+  const handleScheduleAutoContinue = useCallback(
+    (harness: HarnessId, resumeAtMs: number, sessionId?: string) => {
+      const now = Date.now();
+      const trimmedSessionId = sessionId?.trim() || undefined;
+      const saved = scheduleAutoContinue(
+        {
+          harness,
+          resumeAtMs,
+          prompt: DEFAULT_AUTO_CONTINUE_PROMPT,
+          ...(trimmedSessionId ? { sessionId: trimmedSessionId } : {}),
+        },
+        now,
+      );
+      setSchedules((prev) => ({ ...prev, [harness]: saved }));
+      setNowMs(now);
+
+      if (trimmedSessionId) {
+        void tryCreateSessionTimer(trimmedSessionId, saved.resumeAtMs, saved.prompt, now).then(
+          (timer) => {
+            if (!timer) return;
+            const current = loadAutoContinueSchedules()[harness];
+            if (
+              !current ||
+              current.createdAtMs !== saved.createdAtMs ||
+              current.sessionId !== trimmedSessionId
+            ) {
+              void tryCancelSessionTimer(trimmedSessionId, timer.timerId);
+              return;
+            }
+            const withTimer = scheduleAutoContinue(
+              {
+                harness,
+                resumeAtMs: current.resumeAtMs,
+                prompt: current.prompt,
+                sessionId: current.sessionId,
+                timerId: timer.timerId,
+                createdAtMs: current.createdAtMs,
+              },
+              now,
+            );
+            if (mountedRef.current) {
+              setSchedules((prev) => ({ ...prev, [harness]: withTimer }));
+            }
+          },
+        );
+      }
+    },
+    [],
+  );
 
   const handleCancelAutoContinue = useCallback((harness: HarnessId) => {
+    const existing = loadAutoContinueSchedules()[harness];
+    if (existing?.sessionId && existing?.timerId) {
+      void tryCancelSessionTimer(existing.sessionId, existing.timerId);
+    }
     const updated = cancelAutoContinue(harness);
     setSchedules(updated);
   }, []);

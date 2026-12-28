@@ -821,7 +821,9 @@ export function ChatHeader({
             permissionLevel={permissionLevel}
           />
         )}
-        {!pending && conversationId && <WorktreeCheckpointButton sessionId={conversationId} />}
+        {!pending && conversationId && (
+          <WorktreeCheckpointButton key={conversationId} sessionId={conversationId} />
+        )}
         {/* The classic Terminal view's split controls; null elsewhere, the panes view included. */}
         {!pending && conversationId && (
           <TerminalSplitControls

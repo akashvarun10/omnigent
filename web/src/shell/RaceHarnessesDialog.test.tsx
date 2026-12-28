@@ -161,6 +161,8 @@ describe("selectDefaultRaceAgentIds", () => {
   });
 });
 
+import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
+
 describe("RaceHarnessesDialog", () => {
   beforeEach(() => {
     navigateMock.mockReset();
@@ -185,7 +187,7 @@ describe("RaceHarnessesDialog", () => {
     expect(screen.getByRole("heading", { name: "Race agents" })).toBeTruthy();
     expect(
       screen.getByText(
-        "Run the same prompt in parallel across multiple harnesses and compare results on your Kanban board.",
+        "Run the same prompt in parallel across multiple harnesses. Sessions open as top-level runs labeled with a shared race group.",
       ),
     ).toBeTruthy();
 
@@ -204,6 +206,75 @@ describe("RaceHarnessesDialog", () => {
     fireEvent.click(screen.getByLabelText("Antigravity"));
     expect(submit.textContent).toContain("Start race (1)");
     expect(submit.disabled).toBe(true);
+  });
+
+  it("filters out hidden agents so they do not appear or get auto-selected", () => {
+    availableAgentsState = {
+      data: [
+        {
+          id: "ag_hidden",
+          name: "nessie",
+          display_name: "Nessie Internal",
+          description: null,
+          harness: "internal",
+          skills: [],
+        },
+        ...MOCK_AGENTS.slice(0, 2),
+      ],
+      isLoading: false,
+      isError: false,
+      refetch: vi.fn(),
+    };
+
+    renderDialog();
+
+    expect(screen.queryByTestId("race-agent-ag_hidden")).toBeNull();
+    expect(screen.getByTestId("race-agent-ag_other")).toBeTruthy();
+    expect(screen.getByTestId("race-agent-ag_claude")).toBeTruthy();
+    expect((screen.getByTestId("race-submit") as HTMLButtonElement).textContent).toContain(
+      "Start race (2)",
+    );
+  });
+
+  it("clamps generated session titles to USER_SESSION_TITLE_MAX_CHARS", async () => {
+    const longDisplayName = `Very Long Harness ${"X".repeat(USER_SESSION_TITLE_MAX_CHARS)}`;
+    availableAgentsState = {
+      data: [
+        {
+          id: "ag_long",
+          name: "long-agent",
+          display_name: longDisplayName,
+          description: null,
+          harness: "custom",
+          skills: [],
+        },
+        MOCK_AGENTS[1]!,
+      ],
+      isLoading: false,
+      isError: false,
+      refetch: vi.fn(),
+    };
+    createSessionMock.mockImplementation(
+      async (agentId: string, _items: unknown[], opts?: { labels?: Record<string, string> }) =>
+        makeSession(`conv_${agentId}`, agentId, opts?.labels ?? {}),
+    );
+    postEventMock.mockResolvedValue({ queued: true });
+
+    renderDialog();
+
+    fireEvent.change(screen.getByTestId("race-prompt-input"), {
+      target: { value: "A".repeat(120) },
+    });
+    fireEvent.click(screen.getByTestId("race-submit"));
+
+    await waitFor(() => {
+      expect(createSessionMock).toHaveBeenCalledTimes(2);
+    });
+
+    for (const call of createSessionMock.mock.calls) {
+      const title = (call[2] as { title?: string })?.title ?? "";
+      expect(title.length).toBeLessThanOrEqual(USER_SESSION_TITLE_MAX_CHARS);
+    }
   });
 
   it("creates sessions sharing omnigent.race_group, posts prompt, updates cache, and navigates", async () => {
@@ -250,11 +321,13 @@ describe("RaceHarnessesDialog", () => {
       });
     }
 
-    // Navigates to the first created session (order matches availableAgents list).
-    expect(navigateMock).toHaveBeenCalledWith("/c/conv_ag_claude");
+    // Navigates to the first created session (order matches sorted selectable agents).
+    expect(navigateMock).toHaveBeenCalledTimes(1);
+    const createdFirst = createSessionMock.mock.calls[0]![0] as string;
+    expect(navigateMock).toHaveBeenCalledWith(`/c/conv_${createdFirst}`);
   });
 
-  it("reports partial failures inline while navigating to the first created session", async () => {
+  it("keeps dialog open with clickable links and does not auto-navigate on partial failure", async () => {
     createSessionMock.mockImplementation(
       async (agentId: string, _items: unknown[], opts?: { labels?: Record<string, string> }) => {
         if (agentId === "ag_codex") {
@@ -279,7 +352,12 @@ describe("RaceHarnessesDialog", () => {
 
     expect(insertCreatedRowIntoCachesMock).toHaveBeenCalledTimes(2);
     expect(postEventMock).toHaveBeenCalledTimes(2);
-    expect(navigateMock).toHaveBeenCalledWith("/c/conv_ag_claude");
+    expect(navigateMock).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+    const claudeLink = screen.getByRole("link", { name: "Race · ag_claude" });
+    expect(claudeLink).toHaveAttribute("href", "/c/conv_ag_claude");
+    const antigravityLink = screen.getByRole("link", { name: "Race · ag_antigravity" });
+    expect(antigravityLink).toHaveAttribute("href", "/c/conv_ag_antigravity");
   });
 });

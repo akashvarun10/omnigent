@@ -10,18 +10,23 @@ import {
   QUOTA_AUTO_CONTINUE_ORIGIN,
   QUOTA_AUTO_CONTINUE_STORAGE_KEY,
   scheduleAutoContinue,
+  tryCancelSessionTimer,
   tryCreateSessionTimer,
+  WINDOW_ELAPSED_LABEL,
 } from "./quotaAutoContinue";
 
 const mockSetSessionTimer = vi.fn();
+const mockCancelSessionTimer = vi.fn();
 
 vi.mock("./sessionTimersApi", () => ({
   setSessionTimer: (...args: unknown[]) => mockSetSessionTimer(...args),
+  cancelSessionTimer: (...args: unknown[]) => mockCancelSessionTimer(...args),
 }));
 
 beforeEach(() => {
   window.localStorage.clear();
   mockSetSessionTimer.mockReset();
+  mockCancelSessionTimer.mockReset();
 });
 
 afterEach(() => {
@@ -60,6 +65,7 @@ describe("quotaAutoContinue", () => {
         resumeAtMs: NOW + 40 * 60 * 60 * 1000, // exceeds 24h -> clamped
         prompt: "Continue codex work",
         sessionId: "sess-123",
+        timerId: "timer-abc",
       },
       NOW,
     );
@@ -69,6 +75,7 @@ describe("quotaAutoContinue", () => {
       resumeAtMs: NOW + MAX_AUTO_CONTINUE_WINDOW_MS,
       prompt: "Continue codex work",
       sessionId: "sess-123",
+      timerId: "timer-abc",
       createdAtMs: NOW,
     });
 
@@ -105,8 +112,8 @@ describe("quotaAutoContinue", () => {
   });
 
   it("formats countdown strings cleanly", () => {
-    expect(formatCountdown(NOW - 1000, NOW)).toBe("Resuming soon");
-    expect(formatCountdown(NOW, NOW)).toBe("Resuming soon");
+    expect(formatCountdown(NOW - 1000, NOW)).toBe(WINDOW_ELAPSED_LABEL);
+    expect(formatCountdown(NOW, NOW)).toBe(WINDOW_ELAPSED_LABEL);
     expect(formatCountdown(NOW + 45_000, NOW)).toBe("Resumes in 1m");
     expect(formatCountdown(NOW + 14 * 60_000, NOW)).toBe("Resumes in 14m");
     expect(formatCountdown(NOW + 2 * 60 * 60_000, NOW)).toBe("Resumes in 2h");
@@ -137,5 +144,18 @@ describe("quotaAutoContinue", () => {
 
     mockSetSessionTimer.mockRejectedValueOnce(new Error("Offline"));
     expect(await tryCreateSessionTimer("sess-42", NOW + 3600_000, "Resume", NOW)).toBeNull();
+  });
+
+  it("cancels a server session timer when sessionId and timerId are supplied and gracefully handles errors", async () => {
+    expect(await tryCancelSessionTimer(undefined, "t-1")).toBe(false);
+    expect(await tryCancelSessionTimer("sess-42", "   ")).toBe(false);
+    expect(mockCancelSessionTimer).not.toHaveBeenCalled();
+
+    mockCancelSessionTimer.mockResolvedValueOnce(true);
+    expect(await tryCancelSessionTimer("sess-42", "t-1")).toBe(true);
+    expect(mockCancelSessionTimer).toHaveBeenCalledWith("sess-42", "t-1");
+
+    mockCancelSessionTimer.mockRejectedValueOnce(new Error("Offline"));
+    expect(await tryCancelSessionTimer("sess-42", "t-1")).toBe(false);
   });
 });

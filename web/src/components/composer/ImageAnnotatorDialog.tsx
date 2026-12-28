@@ -196,7 +196,13 @@ export async function renderAnnotatedImage(
     const blob = await canvasToBlob(canvas, outputType);
     if (!blob) return file;
 
-    const outputName = file.name.startsWith("annotated-") ? file.name : `annotated-${file.name}`;
+    const baseName = file.name.startsWith("annotated-") ? file.name : `annotated-${file.name}`;
+    const outputName =
+      outputType === "image/png" && !baseName.toLowerCase().endsWith(".png")
+        ? baseName.includes(".")
+          ? baseName.replace(/\.[^./\\]+$/, ".png")
+          : `${baseName}.png`
+        : baseName;
     return new File([blob], outputName, { type: outputType, lastModified: Date.now() });
   } catch {
     return file;
@@ -287,7 +293,7 @@ export function ImageAnnotatorDialog({
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (mode !== "box") return;
+    if (mode !== "box" || event.button !== 0) return;
     const stage = stageRef.current;
     if (!stage) return;
     const point = normalizedPoint(stage, event.clientX, event.clientY);
@@ -326,6 +332,10 @@ export function ImageAnnotatorDialog({
         height: bounds.height,
       });
     }
+  };
+
+  const handlePointerCancel = () => {
+    setDraftBox(null);
   };
 
   const updateNote = (id: string, note: string) => {
@@ -423,6 +433,7 @@ export function ImageAnnotatorDialog({
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerCancel}
               className={cn(
                 "relative inline-block max-h-[50vh] max-w-full select-none overflow-hidden rounded-lg bg-background",
                 mode === "pin" ? "cursor-crosshair" : "cursor-cell touch-none",

@@ -8,6 +8,7 @@ import { ImageLightboxProvider } from "@/components/ImageLightbox";
 import {
   formatAnnotationsMarkdown,
   ImageAnnotatorDialog,
+  renderAnnotatedImage,
   type ImageAnnotation,
 } from "./ImageAnnotatorDialog";
 
@@ -199,5 +200,94 @@ describe("ImageAnnotatorDialog", () => {
         notesMarkdown: "Annotations:\n1. Tighten spacing",
       });
     });
+  });
+
+  it("ignores non-primary mouse buttons when starting a box drag", () => {
+    const file = makeImageFile();
+    render(
+      <ImageAnnotatorDialog open={true} onOpenChange={vi.fn()} file={file} onSubmit={vi.fn()} />,
+    );
+
+    fireEvent.click(screen.getByTestId("image-annotator-mode-box"));
+    const stage = screen.getByTestId("image-annotator-stage");
+    stubStageRect(stage);
+
+    fireEvent.pointerDown(stage, { button: 2, clientX: 40, clientY: 20, pointerId: 1 });
+    fireEvent.pointerMove(stage, { clientX: 160, clientY: 100, pointerId: 1 });
+    fireEvent.pointerUp(stage, { clientX: 160, clientY: 100, pointerId: 1 });
+
+    expect(screen.queryByTestId("annotation-marker-1")).toBeNull();
+  });
+
+  it("clears draft box on pointerCancel without creating an annotation", () => {
+    const file = makeImageFile();
+    render(
+      <ImageAnnotatorDialog open={true} onOpenChange={vi.fn()} file={file} onSubmit={vi.fn()} />,
+    );
+
+    fireEvent.click(screen.getByTestId("image-annotator-mode-box"));
+    const stage = screen.getByTestId("image-annotator-stage");
+    stubStageRect(stage);
+
+    fireEvent.pointerDown(stage, { button: 0, clientX: 40, clientY: 20, pointerId: 1 });
+    fireEvent.pointerMove(stage, { clientX: 160, clientY: 100, pointerId: 1 });
+    fireEvent.pointerCancel(stage, { pointerId: 1 });
+    fireEvent.pointerUp(stage, { clientX: 160, clientY: 100, pointerId: 1 });
+
+    expect(screen.queryByTestId("annotation-marker-1")).toBeNull();
+  });
+});
+
+describe("renderAnnotatedImage", () => {
+  it("replaces non-PNG extension with .png when re-encoding non-JPEG/WebP inputs", async () => {
+    const fakeCtx = {
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillText: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+      fakeCtx as unknown as CanvasRenderingContext2D,
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb, type) => {
+      cb(new Blob([new Uint8Array([1, 2, 3])], { type: type ?? "image/png" }));
+    });
+    const OrigImage = globalThis.Image;
+    class MockImage {
+      naturalWidth = 100;
+      naturalHeight = 100;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", MockImage);
+
+    try {
+      const gifFile = new File([new Uint8Array([71, 73, 70])], "diagram.gif", {
+        type: "image/gif",
+      });
+      const svgFile = new File([new Uint8Array([60, 115, 118, 103])], "icon.svg", {
+        type: "image/svg+xml",
+      });
+      const pin: ImageAnnotation[] = [{ id: "1", mode: "pin", x: 0.5, y: 0.5, note: "Fix" }];
+
+      const outGif = await renderAnnotatedImage(gifFile, pin);
+      expect(outGif.type).toBe("image/png");
+      expect(outGif.name).toBe("annotated-diagram.png");
+
+      const outSvg = await renderAnnotatedImage(svgFile, pin);
+      expect(outSvg.type).toBe("image/png");
+      expect(outSvg.name).toBe("annotated-icon.png");
+    } finally {
+      vi.stubGlobal("Image", OrigImage);
+    }
   });
 });

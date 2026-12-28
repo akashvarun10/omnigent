@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   AlertTriangleIcon,
   ArrowRightLeftIcon,
@@ -837,18 +838,8 @@ function HandoffSessionForm({
         ...(sandboxSelected && handoffEffectiveProvider !== null
           ? { sandboxProvider: handoffEffectiveProvider }
           : {}),
-        ...(sandboxSelected
-          ? sandboxHostId
-            ? { hostId: sandboxHostId }
-            : {}
-          : isCodingSource && selectedHostId
-            ? { hostId: selectedHostId }
-            : {}),
-        ...(sandboxSelected
-          ? sandboxWorkspaceFields
-          : isCodingSource && effectiveWorkspace
-            ? { workspace: effectiveWorkspace }
-            : {}),
+        ...(sandboxSelected && sandboxHostId ? { hostId: sandboxHostId } : {}),
+        ...(sandboxSelected ? sandboxWorkspaceFields : {}),
         ...(runConfig.modelOverride !== undefined
           ? { modelOverride: runConfig.modelOverride }
           : {}),
@@ -900,10 +891,16 @@ function HandoffSessionForm({
                 },
           ).catch((e) => {
             console.warn(`Handoff ${result.session.id}: background runner launch failed`, e);
+            toast.error("Couldn't start the runner for the handed-off session.", {
+              description: e instanceof Error ? e.message : undefined,
+            });
           });
         } else {
           void launchRunner(selectedHostId, result.session.id, launchPath).catch((e) => {
             console.warn(`Handoff ${result.session.id}: background runner launch failed`, e);
+            toast.error("Couldn't start the runner for the handed-off session.", {
+              description: e instanceof Error ? e.message : undefined,
+            });
           });
         }
       }
@@ -918,6 +915,9 @@ function HandoffSessionForm({
           { holdWhenHostOffline: true },
         ).catch((e) => {
           console.warn(`Handoff ${result.session.id}: initial prompt postEvent failed`, e);
+          toast.error("Couldn't send the handoff prompt automatically.", {
+            description: e instanceof Error ? e.message : undefined,
+          });
         });
       }
 

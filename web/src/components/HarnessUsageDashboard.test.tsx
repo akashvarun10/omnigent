@@ -4,9 +4,16 @@ import { HarnessUsageDashboard } from "./HarnessUsageDashboard";
 import type { HarnessUsageResponse } from "@/lib/harnessUsageApi";
 
 const mockFetchHarnessUsage = vi.fn<() => Promise<HarnessUsageResponse>>();
+const mockSetSessionTimer = vi.fn();
+const mockCancelSessionTimer = vi.fn();
 
 vi.mock("@/lib/harnessUsageApi", () => ({
   fetchHarnessUsage: () => mockFetchHarnessUsage(),
+}));
+
+vi.mock("@/lib/sessionTimersApi", () => ({
+  setSessionTimer: (...args: unknown[]) => mockSetSessionTimer(...args),
+  cancelSessionTimer: (...args: unknown[]) => mockCancelSessionTimer(...args),
 }));
 
 const SAMPLE_RESPONSE: HarnessUsageResponse = {
@@ -193,6 +200,8 @@ const SAMPLE_RESPONSE: HarnessUsageResponse = {
 
 beforeEach(() => {
   mockFetchHarnessUsage.mockReset();
+  mockSetSessionTimer.mockReset();
+  mockCancelSessionTimer.mockReset();
   window.localStorage.clear();
 });
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BookmarkIcon, RotateCcwIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -52,16 +52,37 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
   const [saving, setSaving] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadCheckpoints = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
     setHint(null);
     try {
       const res = await authenticatedFetch(
         `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) return;
       if (!res.ok) {
         const message = await readErrorMessage(res);
+        if (controller.signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) {
+          return;
+        }
         setCheckpoints([]);
         setHint(
           res.status === 400
@@ -73,12 +94,16 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
         return;
       }
       const data = (await res.json()) as { checkpoints?: WorktreeCheckpoint[] };
+      if (controller.signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) return;
       setCheckpoints(Array.isArray(data.checkpoints) ? data.checkpoints : []);
     } catch {
+      if (controller.signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) return;
       setCheckpoints([]);
       setHint("Checkpoints are currently unavailable.");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && mountedRef.current && seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [sessionId]);
 
@@ -89,6 +114,7 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
 
   const handleSave = async () => {
     if (saving) return;
+    const seq = ++requestSeqRef.current;
     setSaving(true);
     setHint(null);
     try {
@@ -100,37 +126,54 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
           body: JSON.stringify({ label: label.trim() || undefined }),
         },
       );
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       if (!res.ok) {
-        setHint(await readErrorMessage(res));
+        const message = await readErrorMessage(res);
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        setHint(message);
         return;
       }
       const created = (await res.json()) as WorktreeCheckpoint;
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setCheckpoints((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
       setLabel("");
     } catch {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setHint("Could not save checkpoint.");
     } finally {
-      setSaving(false);
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setSaving(false);
+      }
     }
   };
 
-  const handleRestore = async (checkpointId: string) => {
+  const handleRestore = async (checkpoint: WorktreeCheckpoint) => {
     if (restoringId) return;
-    setRestoringId(checkpointId);
+    const seq = ++requestSeqRef.current;
+    setRestoringId(checkpoint.id);
     setHint(null);
     try {
       const res = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+        `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpoint.id)}/restore`,
         { method: "POST" },
       );
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       if (!res.ok) {
-        setHint(await readErrorMessage(res));
+        const message = await readErrorMessage(res);
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        setHint(message);
         return;
       }
+      const restored = (await res.json().catch(() => null)) as WorktreeCheckpoint | null;
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      setHint(`Restored ${restored?.short_sha || checkpoint.short_sha}`);
     } catch {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setHint("Could not restore checkpoint.");
     } finally {
-      setRestoringId(null);
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setRestoringId(null);
+      }
     }
   };
 
@@ -155,7 +198,7 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
         <div className="space-y-1">
           <div className="text-xs font-medium text-foreground">Worktree checkpoints</div>
           <p className="text-[11px] text-muted-foreground">
-            Saved to hidden Git refs without touching branches or stash.
+            Restores modified/deleted files from hidden Git refs; newly created files are kept.
           </p>
         </div>
 
@@ -227,7 +270,7 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
                   variant="outline"
                   size="xs"
                   disabled={restoringId !== null}
-                  onClick={() => void handleRestore(checkpoint.id)}
+                  onClick={() => void handleRestore(checkpoint)}
                   className="h-6 shrink-0 gap-1 px-2 text-[11px]"
                 >
                   <RotateCcwIcon aria-hidden className="size-3" />
