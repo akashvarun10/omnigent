@@ -35,6 +35,7 @@ export interface BotRecord {
   linked_project_ids: string[];
   allowed_peer_bot_ids: string[] | null;
   max_hop_depth: number;
+  use_shared_profile?: boolean;
   created_by_bot_id: string | null;
   created_at: number;
   updated_at: number;
@@ -74,6 +75,32 @@ export interface BotMemoryEntry {
   description: string;
   content: string;
   updated_at: number;
+}
+
+export interface BotCuratedMemoryState {
+  entries: string[];
+  char_count: number;
+  char_limit: number;
+  usage_percent: number;
+  updated_at: number;
+  bot_id?: string;
+}
+
+export interface BotSnapshotState {
+  session_id: string | null;
+  frozen_at: number | null;
+  stale: boolean;
+}
+
+export interface PutCuratedMemoryPayload {
+  entries?: string[];
+  content?: string;
+}
+
+export interface RefreshBotSnapshotResult {
+  session_id: string;
+  frozen_at: number;
+  stale: boolean;
 }
 
 export interface BotExchangeRecord {
@@ -130,6 +157,9 @@ export interface BotDetail {
   home_session: BotSessionSummary | null;
   threads: BotSessionSummary[];
   memory: BotMemoryEntry[];
+  core_memory?: BotCuratedMemoryState;
+  shared_profile?: BotCuratedMemoryState;
+  snapshot?: BotSnapshotState;
   linked_projects: BotProjectContextResponse[];
   recent_exchanges: BotExchangeRecord[];
   routines: BotRoutineSummary[];
@@ -164,6 +194,7 @@ export interface CreateBotPayload {
   linked_project_ids?: string[];
   allowed_peer_bot_ids?: string[] | null;
   max_hop_depth?: number;
+  use_shared_profile?: boolean;
 }
 
 export interface UpdateBotPayload {
@@ -184,6 +215,7 @@ export interface UpdateBotPayload {
   linked_project_ids?: string[] | null;
   allowed_peer_bot_ids?: string[] | null;
   max_hop_depth?: number | null;
+  use_shared_profile?: boolean;
   sync_active_session?: boolean;
 }
 
@@ -446,4 +478,61 @@ export async function listBotExchanges(
   );
   const body = await readJsonOrThrow<{ exchanges: BotExchangeRecord[] }>(res);
   return body.exchanges;
+}
+
+export async function getSharedBotProfile(signal?: AbortSignal): Promise<BotCuratedMemoryState> {
+  const res = await authenticatedFetch(
+    "/v1/bots/shared-profile",
+    signal ? { signal } : undefined,
+  );
+  return readJsonOrThrow<BotCuratedMemoryState>(res);
+}
+
+export async function putSharedBotProfile(
+  payload: PutCuratedMemoryPayload,
+): Promise<BotCuratedMemoryState> {
+  const res = await authenticatedFetch("/v1/bots/shared-profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotCuratedMemoryState>(res);
+}
+
+export async function getBotCoreMemory(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<BotCuratedMemoryState> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/core`,
+    signal ? { signal } : undefined,
+  );
+  return readJsonOrThrow<BotCuratedMemoryState>(res);
+}
+
+export async function putBotCoreMemory(
+  botId: string,
+  payload: PutCuratedMemoryPayload,
+): Promise<BotCuratedMemoryState> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/core`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotCuratedMemoryState>(res);
+}
+
+export async function refreshBotSnapshot(
+  botId: string,
+  sessionId?: string | null,
+): Promise<RefreshBotSnapshotResult> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/snapshot/refresh`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
+    },
+  );
+  return readJsonOrThrow<RefreshBotSnapshotResult>(res);
 }

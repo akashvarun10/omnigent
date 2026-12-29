@@ -1,0 +1,223 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import type { BotDetail, BotSummary } from "@/lib/botsApi";
+import { BotInspectorPanel } from "./BotInspectorPanel";
+
+const updateBotMutateMock = vi.fn();
+const putCoreMutateMock = vi.fn();
+const putProfileMutateMock = vi.fn();
+const refreshSnapshotMutateMock = vi.fn();
+const putMemoryMutateMock = vi.fn();
+const deleteMemoryMutateMock = vi.fn();
+
+vi.mock("@/hooks/useBots", () => ({
+  useBots: () => ({ data: [], isLoading: false, error: null }),
+  useUpdateBot: () => ({ mutateAsync: updateBotMutateMock, isPending: false }),
+  useDeleteBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  usePutBotMemory: () => ({ mutateAsync: putMemoryMutateMock, isPending: false }),
+  useDeleteBotMemory: () => ({ mutateAsync: deleteMemoryMutateMock, isPending: false }),
+  usePutBotCoreMemory: () => ({ mutateAsync: putCoreMutateMock, isPending: false }),
+  usePutSharedBotProfile: () => ({ mutateAsync: putProfileMutateMock, isPending: false }),
+  useRefreshBotSnapshot: () => ({ mutateAsync: refreshSnapshotMutateMock, isPending: false }),
+}));
+
+vi.mock("@/hooks/useAvailableAgents", () => ({
+  useAvailableAgents: () => ({ data: [] }),
+}));
+vi.mock("@/hooks/useConversations", () => ({
+  useProjects: () => ({ data: [] }),
+}));
+vi.mock("@/hooks/useHosts", () => ({
+  useHosts: () => ({ data: [] }),
+}));
+
+const baseBot: BotSummary = {
+  id: "bot_jarvis",
+  slug: "jarvis",
+  name: "Jarvis",
+  title: "Chief of Staff",
+  avatar_seed: "otto",
+  instructions: "Coordinate work.",
+  is_primary: true,
+  default_agent_id: null,
+  default_harness: "claude-native",
+  default_model: "claude-sonnet-4",
+  default_reasoning_effort: "medium",
+  execution_mode: "local",
+  default_host_id: null,
+  default_host_type: "external",
+  default_sandbox_provider: null,
+  default_workspace: null,
+  home_session_id: "sess_home_1",
+  thread_session_ids: [],
+  linked_project_ids: [],
+  allowed_peer_bot_ids: null,
+  max_hop_depth: 2,
+  use_shared_profile: true,
+  created_by_bot_id: null,
+  created_at: 1,
+  updated_at: 1,
+  status: "idle",
+  resolved_harness: "claude-native",
+  resolved_model: "claude-sonnet-4",
+  resolved_reasoning_effort: "medium",
+  active_thread_count: 0,
+  last_activity_at: 1,
+  home_session_title: "Jarvis Home",
+};
+
+const baseDetail: BotDetail = {
+  bot: baseBot,
+  home_session: null,
+  threads: [],
+  memory: [
+    {
+      path: "topics/releases.md",
+      description: "Release checklist",
+      content: "Run tests before merging.",
+      updated_at: 10,
+    },
+  ],
+  core_memory: {
+    entries: ["Always verify tests before merging"],
+    char_count: 35,
+    char_limit: 2200,
+    usage_percent: 2,
+    updated_at: 10,
+    bot_id: "bot_jarvis",
+  },
+  shared_profile: {
+    entries: ["Prefer concise answers"],
+    char_count: 22,
+    char_limit: 1400,
+    usage_percent: 2,
+    updated_at: 10,
+  },
+  snapshot: {
+    session_id: "sess_home_1",
+    frozen_at: 100,
+    stale: true,
+  },
+  linked_projects: [],
+  recent_exchanges: [],
+  routines: [],
+};
+
+function renderInspector(detail: BotDetail = baseDetail) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <MemoryRouter>
+          <BotInspectorPanel detail={detail} />
+        </MemoryRouter>
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("BotInspectorPanel Phase 0 Memory UI", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    putCoreMutateMock.mockResolvedValue(baseDetail.core_memory);
+    putProfileMutateMock.mockResolvedValue(baseDetail.shared_profile);
+    refreshSnapshotMutateMock.mockResolvedValue({ session_id: "sess_home_1", frozen_at: 200, stale: false });
+    updateBotMutateMock.mockResolvedValue(baseBot);
+    putMemoryMutateMock.mockResolvedValue(baseDetail.memory[0]);
+    deleteMemoryMutateMock.mockResolvedValue({ deleted: true });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("renders stale snapshot banner, refreshes snapshot, and manages core memory with guard errors", async () => {
+    const user = userEvent.setup();
+    renderInspector();
+
+    await user.click(screen.getByRole("tab", { name: /memory/i }));
+
+    expect(screen.getByText(/memory updated since session start/i)).toBeInTheDocument();
+    expect(screen.getByTestId("bot-core-budget-meter")).toHaveTextContent("2% — 35 / 2,200 chars");
+    expect(screen.getByTestId("bot-core-entry-0")).toHaveTextContent(
+      "Always verify tests before merging",
+    );
+
+    await user.click(screen.getByTestId("bot-snapshot-refresh"));
+    await waitFor(() => {
+      expect(refreshSnapshotMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        sessionId: "sess_home_1",
+      });
+    });
+
+    // Save a new core fact
+    fireEvent.change(screen.getByTestId("bot-core-input"), {
+      target: { value: "Delegate security audits to Security Auditor" },
+    });
+    await user.click(screen.getByTestId("bot-core-save"));
+    await waitFor(() => {
+      expect(putCoreMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        payload: {
+          entries: [
+            "Always verify tests before merging",
+            "Delegate security audits to Security Auditor",
+          ],
+        },
+      });
+    });
+
+    // Surface guard rejection cleanly in role="alert"
+    putCoreMutateMock.mockRejectedValueOnce(
+      new Error("Memory write blocked: credentials and secrets must not be stored in bot memory"),
+    );
+    fireEvent.change(screen.getByTestId("bot-core-input"), {
+      target: { value: "my sk-proj-secret" },
+    });
+    await user.click(screen.getByTestId("bot-core-save"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/credentials and secrets/i);
+  });
+
+  it("toggles shared profile inheritance and preserves Topics memory CRUD", async () => {
+    const user = userEvent.setup();
+    renderInspector();
+
+    await user.click(screen.getByRole("tab", { name: /memory/i }));
+    await user.click(screen.getByTestId("bot-memory-subtab-profile"));
+
+    expect(screen.getByTestId("bot-profile-budget-meter")).toHaveTextContent("2% — 22 / 1,400 chars");
+    await user.click(screen.getByTestId("bot-shared-profile-toggle"));
+    await waitFor(() => {
+      expect(updateBotMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        payload: { use_shared_profile: false },
+      });
+    });
+
+    await user.click(screen.getByTestId("bot-memory-subtab-topics"));
+    expect(screen.getByTestId("bot-memory-path-input")).toBeInTheDocument();
+    expect(screen.getByText("topics/releases.md")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("bot-memory-path-input"), {
+      target: { value: "topics/conventions.md" },
+    });
+    fireEvent.change(screen.getByTestId("bot-memory-content-input"), {
+      target: { value: "Use strict TypeScript." },
+    });
+    await user.click(screen.getByTestId("bot-memory-save"));
+    await waitFor(() => {
+      expect(putMemoryMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        payload: {
+          path: "topics/conventions.md",
+          content: "Use strict TypeScript.",
+          description: "",
+        },
+      });
+    });
+  });
+});

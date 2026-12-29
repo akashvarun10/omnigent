@@ -2,14 +2,34 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
+import json
+import logging
 import re
+import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from omnigent.server.bot_memory_guard import (
+    BOT_CORE_CHAR_LIMIT,
+    CURATED_ENTRY_DELIMITER,
+    SHARED_PROFILE_CHAR_LIMIT,
+    curated_char_count,
+    format_budget_usage,
+)
 from omnigent.server.permissions import session_owner_id
-from omnigent.stores.bot_store import BotExchangeRecord, BotMemoryEntry, BotRecord, BotStore
+from omnigent.stores.bot_store import (
+    BotCuratedMemory,
+    BotExchangeRecord,
+    BotMemoryEntry,
+    BotRecord,
+    BotSessionSnapshot,
+    BotStore,
+)
 from omnigent.stores.conversation_store import BOT_ID_LABEL_KEY, STUCK_LABEL_KEY
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
@@ -333,12 +353,21 @@ def _format_memory_index(memory_entries: Sequence[BotMemoryEntry]) -> str:
     return _truncate("\n".join(lines), _MEMORY_INDEX_MAX_CHARS)
 
 
+def _format_curated_entries(entries: Sequence[str], *, empty_label: str) -> str:
+    cleaned = [_defang(entry.strip()) for entry in entries if entry.strip()]
+    if not cleaned:
+        return empty_label
+    return CURATED_ENTRY_DELIMITER.join(cleaned)
+
+
 def build_bot_system_instructions(
     bot: BotRecord,
     *,
     memory_entries: Sequence[BotMemoryEntry],
     roster: Sequence[BotRecord],
     linked_projects: Sequence[Project],
+    core_memory: BotCuratedMemory | None = None,
+    shared_profile: BotCuratedMemory | None = None,
 ) -> str:
     """Assemble layered system instructions for a bot-bound session."""
     role = "primary" if bot.is_primary else "specialist"
@@ -357,6 +386,39 @@ def build_bot_system_instructions(
     identity_lines.append("</bot_identity>")
 
     sections = ["\n".join(identity_lines)]
+
+    if bot.use_shared_profile:
+        profile_entries = shared_profile.entries if shared_profile is not None else []
+        profile_usage = format_budget_usage(
+            curated_char_count(profile_entries), SHARED_PROFILE_CHAR_LIMIT
+        )
+        sections.append(
+            "\n".join(
+                [
+                    f'<user_profile_snapshot usage="{_attr(profile_usage)}">',
+                    _format_curated_entries(
+                        profile_entries,
+                        empty_label="(no shared user profile entries)",
+                    ),
+                    "</user_profile_snapshot>",
+                ]
+            )
+        )
+
+    core_entries = core_memory.entries if core_memory is not None else []
+    core_usage = format_budget_usage(curated_char_count(core_entries), BOT_CORE_CHAR_LIMIT)
+    sections.append(
+        "\n".join(
+            [
+                f'<bot_core_memory usage="{_attr(core_usage)}">',
+                _format_curated_entries(
+                    core_entries,
+                    empty_label="(no core memory entries)",
+                ),
+                "</bot_core_memory>",
+            ]
+        )
+    )
 
     memory_block = "\n".join(
         [
@@ -407,6 +469,120 @@ def build_bot_system_instructions(
         sections.append("\n".join(roster_lines))
 
     return "\n\n".join(sections)
+
+
+def _latest_memory_updated_at(memory_entries: Sequence[BotMemoryEntry]) -> int:
+    return max((entry.updated_at for entry in memory_entries), default=0)
+
+
+def _memory_snapshot_fingerprint(
+    *,
+    bot: BotRecord,
+    core_memory: BotCuratedMemory,
+    shared_profile: BotCuratedMemory,
+    memory_entries: Sequence[BotMemoryEntry],
+) -> str:
+    """Return a deterministic SHA-256 digest of bot memory inputs bound into a snapshot."""
+    payload = {
+        "bot_id": bot.id,
+        "use_shared_profile": bot.use_shared_profile,
+        "core": list(core_memory.entries),
+        "shared_profile": list(shared_profile.entries) if bot.use_shared_profile else [],
+        "memory": [
+            [
+                entry.path,
+                entry.description,
+                hashlib.sha256(entry.content.encode("utf-8")).hexdigest(),
+            ]
+            for entry in sorted(memory_entries, key=lambda entry: entry.path)
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_snapshot_stale(
+    snapshot: BotSessionSnapshot | None,
+    *,
+    bot: BotRecord,
+    core_memory: BotCuratedMemory,
+    shared_profile: BotCuratedMemory,
+    memory_entries: Sequence[BotMemoryEntry],
+) -> bool:
+    """Return whether a frozen session snapshot lags behind current bot memory state."""
+    if snapshot is None:
+        return False
+    if snapshot.fingerprint:
+        return snapshot.fingerprint != _memory_snapshot_fingerprint(
+            bot=bot,
+            core_memory=core_memory,
+            shared_profile=shared_profile,
+            memory_entries=memory_entries,
+        )
+    if snapshot.bot_id != bot.id:
+        return True
+    if snapshot.use_shared_profile != bot.use_shared_profile:
+        return True
+    if snapshot.core_updated_at != core_memory.updated_at:
+        return True
+    if bot.use_shared_profile and snapshot.shared_profile_updated_at != shared_profile.updated_at:
+        return True
+    if snapshot.memory_updated_at != _latest_memory_updated_at(memory_entries):
+        return True
+    return False
+
+
+def build_and_freeze_bot_snapshot(
+    *,
+    bot_store: BotStore,
+    owner_id: str | None,
+    bot: BotRecord,
+    session_id: str,
+    project_store: ProjectStore | None = None,
+    persist: bool = True,
+) -> BotSessionSnapshot:
+    """Build and optionally persist a frozen resident snapshot for ``session_id``."""
+    core_memory = bot_store.get_core_memory_readonly(owner_id, bot.id)
+    shared_profile = (
+        bot_store.get_shared_profile_readonly(owner_id)
+        if bot.use_shared_profile
+        else BotCuratedMemory()
+    )
+    memory_entries = bot_store.list_memory_readonly(owner_id, bot.id)
+    roster = bot_store.list_bots_readonly(owner_id)
+    linked_projects: list[Project] = []
+    if project_store is not None and bot.linked_project_ids:
+        for project_id in bot.linked_project_ids:
+            project = project_store.get(project_id, user_id=owner_id)
+            if project is not None:
+                linked_projects.append(project)
+    rendered = build_bot_system_instructions(
+        bot,
+        memory_entries=memory_entries,
+        roster=roster,
+        linked_projects=linked_projects,
+        core_memory=core_memory,
+        shared_profile=shared_profile,
+    )
+    snapshot = BotSessionSnapshot(
+        session_id=session_id,
+        bot_id=bot.id,
+        rendered=rendered,
+        core_updated_at=core_memory.updated_at,
+        shared_profile_updated_at=shared_profile.updated_at,
+        memory_updated_at=_latest_memory_updated_at(memory_entries),
+        use_shared_profile=bot.use_shared_profile,
+        frozen_at=int(time.time()),
+        fingerprint=_memory_snapshot_fingerprint(
+            bot=bot,
+            core_memory=core_memory,
+            shared_profile=shared_profile,
+            memory_entries=memory_entries,
+        ),
+    )
+    if persist:
+        return bot_store.save_session_snapshot(owner_id, snapshot)
+    return snapshot
 
 
 def effective_parent_hop_depth(
@@ -475,7 +651,7 @@ def validate_bot_hop(
 
 
 class BotInstructionsProvider:
-    """Read-only :class:`SessionInstructionsProvider` for sessions bound to a bot."""
+    """Session instructions provider serving frozen snapshots for bot-bound sessions."""
 
     def __init__(
         self,
@@ -495,28 +671,34 @@ class BotInstructionsProvider:
         return bool((conversation.labels or {}).get(BOT_ID_LABEL_KEY))
 
     def current_instructions(self, conversation: Conversation) -> str | None:
-        """Load bot identity, memory index, linked projects, and roster read-only."""
+        """Return the frozen snapshot for *conversation*, building & freezing it on first init."""
         bot_id = (conversation.labels or {}).get(BOT_ID_LABEL_KEY)
         if not bot_id:
             return None
         owner_id = session_owner_id(self._conversation_store, self._permission_store, conversation)
+        existing_snap = self._bot_store.get_session_snapshot_readonly(owner_id, conversation.id)
+        if existing_snap is not None and existing_snap.bot_id == bot_id:
+            return existing_snap.rendered
         bot = self._bot_store.get_bot_readonly(owner_id, bot_id)
         if bot is None:
             return None
-        memory_entries = self._bot_store.list_memory_readonly(owner_id, bot.id)
-        roster = self._bot_store.list_bots_readonly(owner_id)
-        linked_projects: list[Project] = []
-        if self._project_store is not None and bot.linked_project_ids:
-            for project_id in bot.linked_project_ids:
-                project = self._project_store.get(project_id, user_id=owner_id)
-                if project is not None:
-                    linked_projects.append(project)
-        return build_bot_system_instructions(
-            bot,
-            memory_entries=memory_entries,
-            roster=roster,
-            linked_projects=linked_projects,
+        snapshot = build_and_freeze_bot_snapshot(
+            bot_store=self._bot_store,
+            owner_id=owner_id,
+            bot=bot,
+            session_id=conversation.id,
+            project_store=self._project_store,
+            persist=False,
         )
+        try:
+            self._bot_store.save_session_snapshot(owner_id, snapshot)
+        except Exception:
+            _logger.debug(
+                "Could not persist frozen bot snapshot for session %s; returning rendered prompt",
+                conversation.id,
+                exc_info=True,
+            )
+        return snapshot.rendered
 
 
 __all__ = [
@@ -524,9 +706,11 @@ __all__ = [
     "MAX_BOT_HOPS_PER_HOUR",
     "MAX_BOT_HOP_DEPTH",
     "BotInstructionsProvider",
+    "build_and_freeze_bot_snapshot",
     "build_bot_delegation_envelope",
     "build_bot_system_instructions",
     "build_project_context_digest",
+    "compute_snapshot_stale",
     "effective_parent_hop_depth",
     "validate_bot_hop",
 ]

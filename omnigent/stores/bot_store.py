@@ -32,6 +32,12 @@ from omnigent.db.utils import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.bot_memory_guard import (
+    BOT_CORE_CHAR_LIMIT,
+    SHARED_PROFILE_CHAR_LIMIT,
+    validate_curated_entries,
+    validate_memory_text,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -51,11 +57,16 @@ _BOT_LOCK_KEY = "bots.v1.lock"
 _BOT_ROSTER_KEY = "bots.v1.roster"
 _BOT_KEY_PREFIX = "bots.v1.bot."
 _BOT_MEMORY_KEY_PREFIX = "bots.v1.memory."
+_BOT_SHARED_PROFILE_KEY = "bots.v1.shared_profile"
+_BOT_CORE_KEY_PREFIX = "bots.v1.core."
+_BOT_SNAPSHOT_KEY_PREFIX = "bots.v1.snapshot."
 _BOT_EXCHANGES_KEY = "bots.v1.exchanges"
 
 _MAX_ROSTER_DECODED_BYTES = 64 * 1024
 _MAX_BOT_DECODED_BYTES = 512 * 1024
 _MAX_MEMORY_DECODED_BYTES = MAX_MEMORY_ENTRIES_PER_BOT * (MAX_MEMORY_CONTENT_BYTES * 2 + 2_048)
+_MAX_CURATED_DECODED_BYTES = 64 * 1024
+_MAX_SNAPSHOT_DECODED_BYTES = 128 * 1024
 _MAX_EXCHANGES_DECODED_BYTES = 8 * 1024 * 1024
 _MAX_BOT_NAME_CHARS = 120
 _MAX_BOT_TITLE_CHARS = 200
@@ -109,6 +120,7 @@ _UPDATABLE_BOT_FIELDS = frozenset(
         "linked_project_ids",
         "allowed_peer_bot_ids",
         "max_hop_depth",
+        "use_shared_profile",
     }
 )
 
@@ -137,6 +149,7 @@ class BotRecord(BaseModel):
     linked_project_ids: list[str] = Field(default_factory=list)
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int = Field(default=2, ge=0, le=10)
+    use_shared_profile: bool = True
     created_by_bot_id: str | None = None
     created_at: int
     updated_at: int
@@ -163,6 +176,27 @@ class BotMemoryEntry(BaseModel):
     description: str = ""
     content: str
     updated_at: int
+
+
+class BotCuratedMemory(BaseModel):
+    """Bounded curated memory entries (per-bot core memory or shared user profile)."""
+
+    entries: list[str] = Field(default_factory=list)
+    updated_at: int = 0
+
+
+class BotSessionSnapshot(BaseModel):
+    """Frozen resident prompt snapshot bound to one bot session for prefix caching."""
+
+    session_id: str
+    bot_id: str
+    rendered: str
+    core_updated_at: int = 0
+    shared_profile_updated_at: int = 0
+    memory_updated_at: int = 0
+    use_shared_profile: bool = True
+    frozen_at: int = 0
+    fingerprint: str = ""
 
 
 class BotExchangeRecord(BaseModel):
@@ -215,6 +249,14 @@ def _bot_key(bot_id: str) -> str:
 
 def _memory_key(bot_id: str) -> str:
     return f"{_BOT_MEMORY_KEY_PREFIX}{bot_id}"
+
+
+def _core_key(bot_id: str) -> str:
+    return f"{_BOT_CORE_KEY_PREFIX}{bot_id}"
+
+
+def _snapshot_key(session_id: str) -> str:
+    return f"{_BOT_SNAPSHOT_KEY_PREFIX}{session_id}"
 
 
 def _dedupe_strings(values: Iterable[str], *, limit: int, label: str) -> list[str]:
@@ -430,6 +472,32 @@ def _decode_exchanges(raw: bytes | str | memoryview | None) -> list[BotExchangeR
         except ValidationError:
             continue
     return exchanges
+
+
+def _decode_curated_memory(raw: bytes | str | memoryview | None) -> BotCuratedMemory:
+    parsed = _decode_json(raw, max_decoded_bytes=_MAX_CURATED_DECODED_BYTES)
+    if not isinstance(parsed, dict):
+        return BotCuratedMemory()
+    try:
+        return BotCuratedMemory.model_validate(parsed)
+    except ValidationError:
+        _logger.warning("Stored curated bot memory is unreadable; ignoring it")
+        return BotCuratedMemory()
+
+
+def _decode_session_snapshot(raw: bytes | str | memoryview | None) -> BotSessionSnapshot | None:
+    parsed = _decode_json(raw, max_decoded_bytes=_MAX_SNAPSHOT_DECODED_BYTES)
+    if not isinstance(parsed, dict):
+        return None
+    try:
+        return BotSessionSnapshot.model_validate(parsed)
+    except ValidationError:
+        _logger.warning("Stored bot session snapshot is unreadable; ignoring it")
+        return None
+
+
+def _encode_curated_memory(curated: BotCuratedMemory) -> str:
+    return json.dumps(curated.model_dump(), separators=(",", ":"))
 
 
 def _read_raw(
@@ -651,6 +719,7 @@ class BotStore:
         linked_project_ids: list[str] | None = None,
         allowed_peer_bot_ids: list[str] | None = None,
         max_hop_depth: int = 2,
+        use_shared_profile: bool = True,
         created_by_bot_id: str | None = None,
     ) -> BotRecord:
         """Create a new specialist bot enforcing slug uniqueness and the per-user cap."""
@@ -706,6 +775,7 @@ class BotStore:
                 linked_project_ids=cleaned_projects,
                 allowed_peer_bot_ids=cleaned_peers,
                 max_hop_depth=cleaned_hop_depth,
+                use_shared_profile=bool(use_shared_profile),
                 created_by_bot_id=created_by_bot_id,
                 created_at=now_ts,
                 updated_at=now_ts,
@@ -853,11 +923,16 @@ class BotStore:
                 raise OmnigentError(
                     "The primary bot cannot be deleted", code=ErrorCode.INVALID_INPUT
                 )
+            keys_to_delete = [_bot_key(target.id), _memory_key(target.id), _core_key(target.id)]
+            if target.home_session_id:
+                keys_to_delete.append(_snapshot_key(target.home_session_id))
+            for sid in target.thread_session_ids:
+                keys_to_delete.append(_snapshot_key(sid))
             session.execute(
                 delete(SqlPreference).where(
                     SqlPreference.workspace_id == current_workspace_id(),
                     SqlPreference.user_id == pref_uid,
-                    SqlPreference.key.in_([_bot_key(target.id), _memory_key(target.id)]),
+                    SqlPreference.key.in_(keys_to_delete),
                 )
             )
             new_order = [bid for bid in order if bid != target.id]
@@ -869,6 +944,161 @@ class BotStore:
             )
 
         run_write_transaction(self._session_immediate, "delete_bot", write)
+
+    def get_shared_profile(self, user_id: str | None) -> BotCuratedMemory:
+        """Return the user's shared cross-bot profile memory."""
+        return self.get_shared_profile_readonly(user_id)
+
+    def get_shared_profile_readonly(self, user_id: str | None) -> BotCuratedMemory:
+        """Return the user's shared cross-bot profile memory without performing any writes."""
+        pref_uid = _pref_user_id(user_id)
+        with self._session("get_bot_shared_profile_readonly") as session:
+            return _decode_curated_memory(_read_raw(session, pref_uid, _BOT_SHARED_PROFILE_KEY))
+
+    def put_shared_profile(self, user_id: str | None, entries: list[str]) -> BotCuratedMemory:
+        """Validate and replace the user's shared cross-bot profile entries."""
+        cleaned = validate_curated_entries(
+            entries,
+            char_limit=SHARED_PROFILE_CHAR_LIMIT,
+            store_label="Shared profile",
+        )
+        pref_uid = _pref_user_id(user_id)
+        updated = BotCuratedMemory(entries=cleaned, updated_at=int(time.time()))
+
+        def write(session: Session) -> BotCuratedMemory:
+            _lock_user(session, user_id, pref_uid)
+            if cleaned:
+                upsert_preference_row(
+                    session,
+                    user_id=pref_uid,
+                    key=_BOT_SHARED_PROFILE_KEY,
+                    value=_encode_curated_memory(updated),
+                )
+            else:
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == pref_uid,
+                        SqlPreference.key == _BOT_SHARED_PROFILE_KEY,
+                    )
+                )
+            return updated
+
+        return run_write_transaction(self._session_immediate, "put_bot_shared_profile", write)
+
+    def get_core_memory(self, user_id: str | None, bot_id: str) -> BotCuratedMemory:
+        """Return curated core memory for ``bot_id``."""
+        bot = self.get_bot(user_id, bot_id)
+        if bot is None:
+            return BotCuratedMemory()
+        return self.get_core_memory_readonly(user_id, bot.id)
+
+    def get_core_memory_readonly(self, user_id: str | None, bot_id: str) -> BotCuratedMemory:
+        """Return curated core memory for ``bot_id`` without performing any writes."""
+        pref_uid = _pref_user_id(user_id)
+        with self._session("get_bot_core_memory_readonly") as session:
+            target = _find_bot_in_session(session, pref_uid, bot_id)
+            resolved_id = target.id if target is not None else bot_id
+            if not BOT_ID_PATTERN.fullmatch(resolved_id):
+                return BotCuratedMemory()
+            return _decode_curated_memory(_read_raw(session, pref_uid, _core_key(resolved_id)))
+
+    def put_core_memory(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        entries: list[str],
+    ) -> BotCuratedMemory:
+        """Validate and replace curated core memory entries for ``bot_id``."""
+        cleaned = validate_curated_entries(
+            entries,
+            char_limit=BOT_CORE_CHAR_LIMIT,
+            store_label="Core memory",
+        )
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+        updated = BotCuratedMemory(entries=cleaned, updated_at=now_ts)
+
+        def write(session: Session) -> BotCuratedMemory:
+            _lock_user(session, user_id, pref_uid)
+            if bot_id in (PRIMARY_BOT_ID, PRIMARY_BOT_SLUG):
+                target, _ = _ensure_jarvis_in_tx(session, pref_uid, now_ts)
+            else:
+                target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            if cleaned:
+                upsert_preference_row(
+                    session,
+                    user_id=pref_uid,
+                    key=_core_key(target.id),
+                    value=_encode_curated_memory(updated),
+                )
+            else:
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == pref_uid,
+                        SqlPreference.key == _core_key(target.id),
+                    )
+                )
+            return updated
+
+        return run_write_transaction(self._session_immediate, "put_bot_core_memory", write)
+
+    def get_session_snapshot_readonly(
+        self, user_id: str | None, session_id: str
+    ) -> BotSessionSnapshot | None:
+        """Return the frozen prompt snapshot for ``session_id``, if any."""
+        if not session_id or not isinstance(session_id, str):
+            return None
+        key = _snapshot_key(session_id.strip())
+        if len(key) > 128:
+            return None
+        pref_uid = _pref_user_id(user_id)
+        with self._session("get_bot_session_snapshot_readonly") as session:
+            return _decode_session_snapshot(_read_raw(session, pref_uid, key))
+
+    def save_session_snapshot(
+        self, user_id: str | None, snapshot: BotSessionSnapshot
+    ) -> BotSessionSnapshot:
+        """Persist or replace the frozen prompt snapshot for ``snapshot.session_id``."""
+        key = _snapshot_key(snapshot.session_id.strip())
+        if len(key) > 128:
+            raise OmnigentError(
+                "Session ID exceeds snapshot key limit", code=ErrorCode.INVALID_INPUT
+            )
+        pref_uid = _pref_user_id(user_id)
+        payload = json.dumps(snapshot.model_dump(), separators=(",", ":"))
+
+        def write(session: Session) -> BotSessionSnapshot:
+            _lock_user(session, user_id, pref_uid)
+            upsert_preference_row(session, user_id=pref_uid, key=key, value=payload)
+            return snapshot
+
+        return run_write_transaction(self._session_immediate, "save_bot_session_snapshot", write)
+
+    def delete_session_snapshot(self, user_id: str | None, session_id: str) -> bool:
+        """Delete the frozen prompt snapshot for ``session_id``; return ``True`` if deleted."""
+        if not session_id or not isinstance(session_id, str):
+            return False
+        key = _snapshot_key(session_id.strip())
+        if len(key) > 128:
+            return False
+        pref_uid = _pref_user_id(user_id)
+
+        def write(session: Session) -> bool:
+            _lock_user(session, user_id, pref_uid)
+            result = session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == pref_uid,
+                    SqlPreference.key == key,
+                )
+            )
+            return bool(result.rowcount)
+
+        return run_write_transaction(self._session_immediate, "delete_bot_session_snapshot", write)
 
     def list_memory(self, user_id: str | None, bot_id: str) -> list[BotMemoryEntry]:
         """Return memory entries for ``bot_id`` sorted by path."""
@@ -904,11 +1134,16 @@ class BotStore:
                 f"Memory content cannot exceed {MAX_MEMORY_CONTENT_BYTES} UTF-8 bytes",
                 code=ErrorCode.INVALID_INPUT,
             )
+        cleaned_content = validate_memory_text(content, field_name="content")
         if not isinstance(description, str):
             raise OmnigentError(
                 "Memory description must be a string", code=ErrorCode.INVALID_INPUT
             )
-        cleaned_desc = description.strip()
+        cleaned_desc = validate_memory_text(
+            description.strip(),
+            field_name="description",
+            allow_empty=True,
+        )
         if len(cleaned_desc) > _MAX_MEMORY_DESCRIPTION_CHARS:
             raise OmnigentError(
                 f"Memory description cannot exceed {_MAX_MEMORY_DESCRIPTION_CHARS} characters",
@@ -920,7 +1155,7 @@ class BotStore:
         new_entry = BotMemoryEntry(
             path=norm_path,
             description=cleaned_desc,
-            content=content,
+            content=cleaned_content,
             updated_at=now_ts,
         )
 
@@ -1126,9 +1361,11 @@ __all__ = [
     "MAX_THREAD_SESSION_IDS",
     "PRIMARY_BOT_ID",
     "PRIMARY_BOT_SLUG",
+    "BotCuratedMemory",
     "BotExchangeRecord",
     "BotMemoryEntry",
     "BotRecord",
+    "BotSessionSnapshot",
     "BotStore",
     "clear_bot_store_cache",
     "open_bot_store",

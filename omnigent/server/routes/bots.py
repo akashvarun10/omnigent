@@ -30,10 +30,19 @@ from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.bot_context import (
     BOT_TEMPLATES,
     MAX_BOT_HOP_DEPTH,
+    build_and_freeze_bot_snapshot,
     build_bot_delegation_envelope,
     build_project_context_digest,
+    compute_snapshot_stale,
     effective_parent_hop_depth,
     validate_bot_hop,
+)
+from omnigent.server.bot_memory_guard import (
+    BOT_CORE_CHAR_LIMIT,
+    SHARED_PROFILE_CHAR_LIMIT,
+    curated_char_count,
+    curated_usage_percent,
+    parse_curated_entries,
 )
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS, reject_proactive_agent_id
 from omnigent.server.routes._auth_helpers import require_access, require_user
@@ -61,6 +70,7 @@ from omnigent.stores.bot_store import (
     MAX_MEMORY_CONTENT_BYTES,
     MAX_THREAD_SESSION_IDS,
     PRIMARY_BOT_ID,
+    BotCuratedMemory,
     BotExchangeRecord,
     BotMemoryEntry,
     BotRecord,
@@ -113,6 +123,7 @@ class BotCreateRequest(BaseModel):
     linked_project_ids: list[str] = Field(default_factory=list, max_length=MAX_LINKED_PROJECT_IDS)
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int = Field(default=MAX_BOT_HOP_DEPTH, ge=0, le=10)
+    use_shared_profile: bool | None = None
 
 
 class BotUpdateRequest(BaseModel):
@@ -137,6 +148,7 @@ class BotUpdateRequest(BaseModel):
     linked_project_ids: list[str] | None = Field(default=None, max_length=MAX_LINKED_PROJECT_IDS)
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int | None = Field(default=None, ge=0, le=10)
+    use_shared_profile: bool | None = None
     sync_active_session: bool = True
 
 
@@ -221,6 +233,42 @@ class BotMemoryWriteRequest(BaseModel):
     path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
     content: str = Field(max_length=MAX_MEMORY_CONTENT_BYTES)
     description: str | None = Field(default="", max_length=_MAX_MEMORY_DESC_INPUT_CHARS)
+
+
+class BotCuratedMemoryWriteRequest(BaseModel):
+    """Body of ``PUT /v1/bots/shared-profile`` and ``PUT /v1/bots/{bot_id}/core``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    entries: list[str] | None = None
+    content: str | None = Field(default=None, max_length=MAX_MEMORY_CONTENT_BYTES)
+
+
+class BotSnapshotRefreshRequest(BaseModel):
+    """Optional body of ``POST /v1/bots/{bot_id}/snapshot/refresh``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: str | None = None
+
+
+def _serialize_curated_memory(
+    curated: BotCuratedMemory,
+    *,
+    char_limit: int,
+    bot_id: str | None = None,
+) -> dict[str, Any]:
+    used = curated_char_count(curated.entries)
+    payload: dict[str, Any] = {
+        "entries": list(curated.entries),
+        "char_count": used,
+        "char_limit": char_limit,
+        "usage_percent": curated_usage_percent(used, char_limit),
+        "updated_at": curated.updated_at,
+    }
+    if bot_id is not None:
+        payload["bot_id"] = bot_id
+    return payload
 
 
 def _derive_slug(name: str) -> str:
@@ -901,6 +949,24 @@ def create_bots_router(
         await asyncio.to_thread(require_user, request, auth_provider)
         return {"templates": BOT_TEMPLATES}
 
+    # ── 2b. GET / PUT /bots/shared-profile (before /bots/{bot_id}) ─
+
+    @router.get("/bots/shared-profile")
+    async def get_shared_profile(request: Request) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        profile = await asyncio.to_thread(bot_store.get_shared_profile, user_id)
+        return _serialize_curated_memory(profile, char_limit=SHARED_PROFILE_CHAR_LIMIT)
+
+    @router.put("/bots/shared-profile")
+    async def put_shared_profile(
+        request: Request,
+        body: BotCuratedMemoryWriteRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        entries = parse_curated_entries(entries=body.entries, content=body.content)
+        profile = await asyncio.to_thread(bot_store.put_shared_profile, user_id, entries)
+        return _serialize_curated_memory(profile, char_limit=SHARED_PROFILE_CHAR_LIMIT)
+
     # ── 3. POST /bots ────────────────────────────────────────────
 
     @router.post("/bots", status_code=201)
@@ -962,6 +1028,9 @@ def create_bots_router(
             linked_project_ids=linked_projects,
             allowed_peer_bot_ids=body.allowed_peer_bot_ids,
             max_hop_depth=body.max_hop_depth,
+            use_shared_profile=(
+                True if body.use_shared_profile is None else body.use_shared_profile
+            ),
             created_by_bot_id=created_by_bot_id,
         )
         return _serialize_bot_summary(bot, None, [])
@@ -974,6 +1043,15 @@ def create_bots_router(
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
         home_conv, active_sessions = await asyncio.to_thread(_collect_bot_sessions, user_id, bot)
         memory_entries = await asyncio.to_thread(bot_store.list_memory, user_id, bot.id)
+        core_memory = await asyncio.to_thread(bot_store.get_core_memory_readonly, user_id, bot.id)
+        shared_profile = await asyncio.to_thread(bot_store.get_shared_profile_readonly, user_id)
+        home_snapshot = (
+            await asyncio.to_thread(
+                bot_store.get_session_snapshot_readonly, user_id, bot.home_session_id
+            )
+            if bot.home_session_id
+            else None
+        )
         exchanges = await asyncio.to_thread(bot_store.list_exchanges, user_id, bot_id=bot.id)
         linked_projects: list[dict[str, Any]] = []
         if project_store is not None and bot.linked_project_ids:
@@ -1034,9 +1112,85 @@ def create_bots_router(
             ),
             "threads": threads,
             "memory": [entry.model_dump() for entry in memory_entries],
+            "core_memory": _serialize_curated_memory(
+                core_memory, char_limit=BOT_CORE_CHAR_LIMIT, bot_id=bot.id
+            ),
+            "shared_profile": _serialize_curated_memory(
+                shared_profile, char_limit=SHARED_PROFILE_CHAR_LIMIT
+            ),
+            "snapshot": {
+                "session_id": bot.home_session_id,
+                "frozen_at": home_snapshot.frozen_at if home_snapshot is not None else None,
+                "stale": compute_snapshot_stale(
+                    home_snapshot,
+                    bot=bot,
+                    core_memory=core_memory,
+                    shared_profile=shared_profile,
+                    memory_entries=memory_entries,
+                ),
+            },
             "linked_projects": linked_projects,
             "recent_exchanges": [ex.model_dump() for ex in exchanges],
             "routines": routines,
+        }
+
+    # ── 4b. GET / PUT /bots/{bot_id}/core & POST /snapshot/refresh ─
+
+    @router.get("/bots/{bot_id}/core")
+    async def get_bot_core(request: Request, bot_id: str) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        core = await asyncio.to_thread(bot_store.get_core_memory_readonly, user_id, bot.id)
+        return _serialize_curated_memory(core, char_limit=BOT_CORE_CHAR_LIMIT, bot_id=bot.id)
+
+    @router.put("/bots/{bot_id}/core")
+    async def put_bot_core(
+        request: Request,
+        bot_id: str,
+        body: BotCuratedMemoryWriteRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        entries = parse_curated_entries(entries=body.entries, content=body.content)
+        core = await asyncio.to_thread(bot_store.put_core_memory, user_id, bot.id, entries)
+        return _serialize_curated_memory(core, char_limit=BOT_CORE_CHAR_LIMIT, bot_id=bot.id)
+
+    @router.post("/bots/{bot_id}/snapshot/refresh")
+    async def refresh_bot_snapshot(
+        request: Request,
+        bot_id: str,
+        body: BotSnapshotRefreshRequest | None = None,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        requested_sid = body.session_id.strip() if body and body.session_id else None
+        target_sid = requested_sid or bot.home_session_id
+        if not target_sid:
+            raise OmnigentError(
+                "Bot has no active session to refresh snapshot for",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        known_sids = set(bot.thread_session_ids)
+        if bot.home_session_id:
+            known_sids.add(bot.home_session_id)
+        if target_sid not in known_sids:
+            raise OmnigentError(
+                f"Session {target_sid!r} does not belong to bot {bot.name!r}",
+                code=ErrorCode.NOT_FOUND,
+            )
+        snap = await asyncio.to_thread(
+            build_and_freeze_bot_snapshot,
+            bot_store=bot_store,
+            owner_id=user_id,
+            bot=bot,
+            session_id=target_sid,
+            project_store=project_store,
+            persist=True,
+        )
+        return {
+            "session_id": snap.session_id,
+            "frozen_at": snap.frozen_at,
+            "stale": False,
         }
 
     # ── 5. PATCH /bots/{bot_id} ──────────────────────────────────
@@ -1060,6 +1214,7 @@ def create_bots_router(
             "execution_mode",
             "default_host_type",
             "max_hop_depth",
+            "use_shared_profile",
         ):
             if non_null_field in fields_set:
                 value = getattr(body, non_null_field)
