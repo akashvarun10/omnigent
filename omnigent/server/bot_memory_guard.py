@@ -221,10 +221,36 @@ def validate_curated_entries(
     return cleaned
 
 
+PLAYBOOK_REQUIRED_SECTIONS: tuple[str, ...] = (
+    "when to use",
+    "procedure",
+    "pitfalls",
+    "verification",
+)
+
+
+def validate_playbook_template(content: str) -> str:
+    """Validate that a procedural playbook includes all 4 required markdown sections."""
+    cleaned = validate_memory_text(content, field_name="content")
+    headings = {
+        match.group(1).strip().casefold()
+        for match in re.finditer(r"(?m)^\s{0,3}#{1,4}\s+(.+?)\s*$", cleaned)
+    }
+    missing = [sec for sec in PLAYBOOK_REQUIRED_SECTIONS if sec not in headings]
+    if missing:
+        formatted = ", ".join(f"## {m.title()}" for m in missing)
+        raise OmnigentError(
+            f"Playbook is missing required section heading(s): {formatted}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return cleaned
+
+
 __all__ = [
     "BOT_CORE_CHAR_LIMIT",
     "CURATED_ENTRY_DELIMITER",
     "MAX_CURATED_ENTRIES",
+    "PLAYBOOK_REQUIRED_SECTIONS",
     "SHARED_PROFILE_CHAR_LIMIT",
     "curated_char_count",
     "curated_usage_percent",
@@ -232,4 +258,5 @@ __all__ = [
     "parse_curated_entries",
     "validate_curated_entries",
     "validate_memory_text",
+    "validate_playbook_template",
 ]

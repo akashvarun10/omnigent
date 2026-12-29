@@ -125,6 +125,7 @@ class BotCreateRequest(BaseModel):
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int = Field(default=MAX_BOT_HOP_DEPTH, ge=0, le=10)
     use_shared_profile: bool | None = None
+    playbook_write_approval: bool | None = None
 
 
 class BotUpdateRequest(BaseModel):
@@ -150,6 +151,7 @@ class BotUpdateRequest(BaseModel):
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int | None = Field(default=None, ge=0, le=10)
     use_shared_profile: bool | None = None
+    playbook_write_approval: bool | None = None
     sync_active_session: bool = True
 
 
@@ -234,6 +236,9 @@ class BotMemoryWriteRequest(BaseModel):
     path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
     content: str = Field(max_length=MAX_MEMORY_CONTENT_BYTES)
     description: str | None = Field(default="", max_length=_MAX_MEMORY_DESC_INPUT_CHARS)
+    kind: Literal["topic", "fact", "playbook", "working"] | None = None
+    status: Literal["active", "staged", "archived"] | None = None
+    pinned: bool | None = None
 
 
 class BotCuratedMemoryWriteRequest(BaseModel):
@@ -282,6 +287,32 @@ class BotSessionNoMemoryRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     enabled: bool
+
+
+class BotPlaybookReviewRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/playbooks/review``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
+    decision: Literal["approve", "reject", "restore"]
+
+
+class BotMemoryPinRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/memory/pin``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
+    pinned: bool
+
+
+class BotMemoryUndoRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/memory/undo``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
 
 
 def _serialize_curated_memory(
@@ -1064,6 +1095,9 @@ def create_bots_router(
             use_shared_profile=(
                 True if body.use_shared_profile is None else body.use_shared_profile
             ),
+            playbook_write_approval=(
+                True if body.playbook_write_approval is None else body.playbook_write_approval
+            ),
             created_by_bot_id=created_by_bot_id,
         )
         return _serialize_bot_summary(bot, None, [])
@@ -1248,6 +1282,7 @@ def create_bots_router(
             "default_host_type",
             "max_hop_depth",
             "use_shared_profile",
+            "playbook_write_approval",
         ):
             if non_null_field in fields_set:
                 value = getattr(body, non_null_field)
@@ -2094,9 +2129,19 @@ def create_bots_router(
         bot_id: str,
         body: BotMemoryWriteRequest,
     ) -> dict[str, Any]:
-        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
         clamped_desc = (body.description or "").strip()[:_MAX_MEMORY_DESC_STORE_CHARS]
+        is_bot_caller = source_session is not None
+        norm_prefix = body.path.strip().lstrip("/")
+        inferred_kind = (
+            body.kind
+            if body.kind is not None
+            else ("playbook" if norm_prefix.startswith("playbooks/") else "topic")
+        )
+        effective_status = body.status
+        if inferred_kind == "playbook" and is_bot_caller and bot.playbook_write_approval:
+            effective_status = "staged"
         entry = await asyncio.to_thread(
             bot_store.put_memory,
             user_id,
@@ -2104,6 +2149,11 @@ def create_bots_router(
             body.path,
             body.content,
             clamped_desc,
+            kind=inferred_kind,
+            status=effective_status,
+            source_kind="bot" if is_bot_caller else "user",
+            source_session_id=source_session.id if source_session is not None else None,
+            pinned=body.pinned,
         )
         return entry.model_dump()
 
@@ -2118,13 +2168,53 @@ def create_bots_router(
         deleted = await asyncio.to_thread(bot_store.delete_memory, user_id, bot.id, path)
         return {"deleted": deleted}
 
+    @router.post("/bots/{bot_id}/playbooks/review")
+    async def review_bot_playbook(
+        request: Request,
+        bot_id: str,
+        body: BotPlaybookReviewRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        next_status: Literal["active", "archived"] = (
+            "archived" if body.decision == "reject" else "active"
+        )
+        entry = await asyncio.to_thread(
+            bot_store.set_memory_status, user_id, bot.id, body.path, next_status
+        )
+        return entry.model_dump()
+
+    @router.post("/bots/{bot_id}/memory/pin")
+    async def pin_bot_memory(
+        request: Request,
+        bot_id: str,
+        body: BotMemoryPinRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        entry = await asyncio.to_thread(
+            bot_store.set_memory_pinned, user_id, bot.id, body.path, body.pinned
+        )
+        return entry.model_dump()
+
+    @router.post("/bots/{bot_id}/memory/undo")
+    async def undo_bot_memory(
+        request: Request,
+        bot_id: str,
+        body: BotMemoryUndoRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        entry = await asyncio.to_thread(bot_store.undo_memory_entry, user_id, bot.id, body.path)
+        return entry.model_dump()
+
     @router.post("/bots/{bot_id}/memory/patch")
     async def patch_bot_memory(
         request: Request,
         bot_id: str,
         body: BotMemoryPatchRequest,
     ) -> dict[str, Any]:
-        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
         if body.target == "core":
             updated = await asyncio.to_thread(
@@ -2159,6 +2249,15 @@ def create_bots_router(
             if body.description is not None
             else None
         )
+        is_bot_caller = source_session is not None
+        target_kind: Literal["topic", "playbook"] = (
+            "playbook" if body.target == "playbook" else "topic"
+        )
+        effective_status: Literal["active", "staged", "archived"] | None = (
+            "staged"
+            if target_kind == "playbook" and is_bot_caller and bot.playbook_write_approval
+            else None
+        )
         entry = await asyncio.to_thread(
             bot_store.patch_memory,
             user_id,
@@ -2168,6 +2267,10 @@ def create_bots_router(
             content=body.content,
             old_text=body.old_text,
             description=clamped_desc,
+            kind=target_kind,
+            status=effective_status,
+            source_kind="bot" if is_bot_caller else "user",
+            source_session_id=source_session.id if source_session is not None else None,
         )
         return {
             "target": body.target,

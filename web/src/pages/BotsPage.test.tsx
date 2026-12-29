@@ -82,6 +82,9 @@ vi.mock("@/hooks/useBots", () => ({
   useRefreshBotSnapshot: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useRecallBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useSetBotSessionNoMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useReviewBotPlaybook: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  usePinBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useUndoBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({

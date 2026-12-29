@@ -36,6 +36,7 @@ export interface BotRecord {
   allowed_peer_bot_ids: string[] | null;
   max_hop_depth: number;
   use_shared_profile?: boolean;
+  playbook_write_approval?: boolean;
   created_by_bot_id: string | null;
   created_at: number;
   updated_at: number;
@@ -76,6 +77,15 @@ export interface BotMemoryEntry {
   description: string;
   content: string;
   updated_at: number;
+  kind?: "topic" | "fact" | "playbook" | "working";
+  status?: "active" | "staged" | "archived";
+  source_kind?: "user" | "bot" | "capture" | "dream";
+  source_session_id?: string | null;
+  confidence?: number;
+  pinned?: boolean;
+  last_verified_at?: number | null;
+  expires_at?: number | null;
+  prev_content?: string | null;
 }
 
 export interface BotCuratedMemoryState {
@@ -217,6 +227,7 @@ export interface UpdateBotPayload {
   allowed_peer_bot_ids?: string[] | null;
   max_hop_depth?: number | null;
   use_shared_profile?: boolean;
+  playbook_write_approval?: boolean;
   sync_active_session?: boolean;
 }
 
@@ -313,6 +324,9 @@ export interface PutBotMemoryPayload {
   path: string;
   content: string;
   description?: string | null;
+  kind?: "topic" | "fact" | "playbook" | "working";
+  status?: "active" | "staged" | "archived";
+  pinned?: boolean;
 }
 
 export interface BotsListResponse {
@@ -602,4 +616,37 @@ export async function setBotSessionNoMemory(
     },
   );
   return readJsonOrThrow<{ session_id: string; no_memory: boolean }>(res);
+}
+
+export async function reviewBotPlaybook(
+  botId: string,
+  payload: { path: string; decision: "approve" | "reject" | "restore" },
+): Promise<BotMemoryEntry> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/playbooks/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotMemoryEntry>(res);
+}
+
+export async function pinBotMemory(
+  botId: string,
+  payload: { path: string; pinned: boolean },
+): Promise<BotMemoryEntry> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/pin`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotMemoryEntry>(res);
+}
+
+export async function undoBotMemory(botId: string, path: string): Promise<BotMemoryEntry> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/undo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  return readJsonOrThrow<BotMemoryEntry>(res);
 }

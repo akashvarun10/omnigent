@@ -37,6 +37,7 @@ from omnigent.server.bot_memory_guard import (
     SHARED_PROFILE_CHAR_LIMIT,
     validate_curated_entries,
     validate_memory_text,
+    validate_playbook_template,
 )
 
 _logger = logging.getLogger(__name__)
@@ -121,6 +122,7 @@ _UPDATABLE_BOT_FIELDS = frozenset(
         "allowed_peer_bot_ids",
         "max_hop_depth",
         "use_shared_profile",
+        "playbook_write_approval",
     }
 )
 
@@ -150,6 +152,7 @@ class BotRecord(BaseModel):
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int = Field(default=2, ge=0, le=10)
     use_shared_profile: bool = True
+    playbook_write_approval: bool = True
     created_by_bot_id: str | None = None
     created_at: int
     updated_at: int
@@ -170,12 +173,21 @@ class BotRecord(BaseModel):
 
 
 class BotMemoryEntry(BaseModel):
-    """One named markdown/text memory entry belonging to a bot."""
+    """One named markdown/text memory entry or procedural playbook belonging to a bot."""
 
     path: str
     description: str = ""
     content: str
     updated_at: int
+    kind: Literal["topic", "fact", "playbook", "working"] = "topic"
+    status: Literal["active", "staged", "archived"] = "active"
+    source_kind: Literal["user", "bot", "capture", "dream"] = "bot"
+    source_session_id: str | None = None
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    pinned: bool = False
+    last_verified_at: int | None = None
+    expires_at: int | None = None
+    prev_content: str | None = None
 
 
 class BotCuratedMemory(BaseModel):
@@ -774,6 +786,7 @@ class BotStore:
         allowed_peer_bot_ids: list[str] | None = None,
         max_hop_depth: int = 2,
         use_shared_profile: bool = True,
+        playbook_write_approval: bool = True,
         created_by_bot_id: str | None = None,
     ) -> BotRecord:
         """Create a new specialist bot enforcing slug uniqueness and the per-user cap."""
@@ -830,6 +843,7 @@ class BotStore:
                 allowed_peer_bot_ids=cleaned_peers,
                 max_hop_depth=cleaned_hop_depth,
                 use_shared_profile=bool(use_shared_profile),
+                playbook_write_approval=bool(playbook_write_approval),
                 created_by_bot_id=created_by_bot_id,
                 created_at=now_ts,
                 updated_at=now_ts,
@@ -1178,8 +1192,17 @@ class BotStore:
         path: str,
         content: str,
         description: str = "",
+        *,
+        kind: Literal["topic", "fact", "playbook", "working"] | None = None,
+        status: Literal["active", "staged", "archived"] | None = None,
+        source_kind: Literal["user", "bot", "capture", "dream"] | None = None,
+        source_session_id: str | None = None,
+        confidence: float | None = None,
+        pinned: bool | None = None,
+        last_verified_at: int | None = None,
+        expires_at: int | None = None,
     ) -> BotMemoryEntry:
-        """Create or replace one memory entry for ``bot_id``."""
+        """Create or replace one memory entry or playbook for ``bot_id``."""
         norm_path = _normalize_memory_path(path)
         if not isinstance(content, str):
             raise OmnigentError("Memory content must be a string", code=ErrorCode.INVALID_INPUT)
@@ -1188,7 +1211,16 @@ class BotStore:
                 f"Memory content cannot exceed {MAX_MEMORY_CONTENT_BYTES} UTF-8 bytes",
                 code=ErrorCode.INVALID_INPUT,
             )
-        cleaned_content = validate_memory_text(content, field_name="content")
+        inferred_kind: Literal["topic", "fact", "playbook", "working"] = (
+            kind
+            if kind is not None
+            else ("playbook" if norm_path.startswith("playbooks/") else "topic")
+        )
+        cleaned_content = (
+            validate_playbook_template(content)
+            if inferred_kind == "playbook"
+            else validate_memory_text(content, field_name="content")
+        )
         if not isinstance(description, str):
             raise OmnigentError(
                 "Memory description must be a string", code=ErrorCode.INVALID_INPUT
@@ -1206,12 +1238,6 @@ class BotStore:
 
         pref_uid = _pref_user_id(user_id)
         now_ts = int(time.time())
-        new_entry = BotMemoryEntry(
-            path=norm_path,
-            description=cleaned_desc,
-            content=cleaned_content,
-            updated_at=now_ts,
-        )
 
         def write(session: Session) -> BotMemoryEntry:
             _lock_user(session, user_id, pref_uid)
@@ -1225,11 +1251,59 @@ class BotStore:
                 _read_raw(session, pref_uid, _memory_key(target.id), for_update=True)
             )
             by_path = {entry.path: entry for entry in entries}
-            if norm_path not in by_path and len(by_path) >= MAX_MEMORY_ENTRIES_PER_BOT:
+            existing = by_path.get(norm_path)
+            if existing is None and len(by_path) >= MAX_MEMORY_ENTRIES_PER_BOT:
                 raise OmnigentError(
                     f"Bot memory cannot exceed {MAX_MEMORY_ENTRIES_PER_BOT} entries",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            resolved_kind = kind if kind is not None else (
+                existing.kind if existing is not None else inferred_kind
+            )
+            if resolved_kind == "playbook":
+                validate_playbook_template(cleaned_content)
+            prev_content = (
+                existing.content
+                if existing is not None and existing.content != cleaned_content
+                else (existing.prev_content if existing is not None else None)
+            )
+            new_entry = BotMemoryEntry(
+                path=norm_path,
+                description=cleaned_desc,
+                content=cleaned_content,
+                updated_at=now_ts,
+                kind=resolved_kind,
+                status=(
+                    status if status is not None else (existing.status if existing else "active")
+                ),
+                source_kind=(
+                    source_kind
+                    if source_kind is not None
+                    else (existing.source_kind if existing else "bot")
+                ),
+                source_session_id=(
+                    source_session_id
+                    if source_session_id is not None
+                    else (existing.source_session_id if existing else None)
+                ),
+                confidence=(
+                    confidence
+                    if confidence is not None
+                    else (existing.confidence if existing else 1.0)
+                ),
+                pinned=pinned if pinned is not None else (existing.pinned if existing else False),
+                last_verified_at=(
+                    last_verified_at
+                    if last_verified_at is not None
+                    else (existing.last_verified_at if existing else None)
+                ),
+                expires_at=(
+                    expires_at
+                    if expires_at is not None
+                    else (existing.expires_at if existing else None)
+                ),
+                prev_content=prev_content,
+            )
             by_path[norm_path] = new_entry
             ordered = [by_path[p] for p in sorted(by_path)]
             payload = json.dumps(
@@ -1353,6 +1427,10 @@ class BotStore:
         content: str | None = None,
         old_text: str | None = None,
         description: str | None = None,
+        kind: Literal["topic", "fact", "playbook", "working"] | None = None,
+        status: Literal["active", "staged", "archived"] | None = None,
+        source_kind: Literal["user", "bot", "capture", "dream"] | None = None,
+        source_session_id: str | None = None,
     ) -> BotMemoryEntry | None:
         """Atomically patch one topic/playbook memory entry by path (returns None if removed)."""
         norm_path = _normalize_memory_path(path)
@@ -1482,11 +1560,46 @@ class BotStore:
                     f"Bot memory cannot exceed {MAX_MEMORY_ENTRIES_PER_BOT} entries",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            resolved_kind: Literal["topic", "fact", "playbook", "working"] = (
+                kind
+                if kind is not None
+                else (
+                    existing.kind
+                    if existing is not None
+                    else ("playbook" if norm_path.startswith("playbooks/") else "topic")
+                )
+            )
+            if resolved_kind == "playbook":
+                validate_playbook_template(cleaned_content)
+            prev_content = (
+                existing.content
+                if existing is not None and existing.content != cleaned_content
+                else (existing.prev_content if existing is not None else None)
+            )
             updated_entry = BotMemoryEntry(
                 path=norm_path,
                 description=cleaned_desc,
                 content=cleaned_content,
                 updated_at=now_ts,
+                kind=resolved_kind,
+                status=(
+                    status if status is not None else (existing.status if existing else "active")
+                ),
+                source_kind=(
+                    source_kind
+                    if source_kind is not None
+                    else (existing.source_kind if existing else "bot")
+                ),
+                source_session_id=(
+                    source_session_id
+                    if source_session_id is not None
+                    else (existing.source_session_id if existing else None)
+                ),
+                confidence=existing.confidence if existing else 1.0,
+                pinned=existing.pinned if existing else False,
+                last_verified_at=existing.last_verified_at if existing else None,
+                expires_at=existing.expires_at if existing else None,
+                prev_content=prev_content,
             )
             by_path[norm_path] = updated_entry
             ordered = [by_path[p] for p in sorted(by_path)]
@@ -1499,6 +1612,134 @@ class BotStore:
             return updated_entry
 
         return run_write_transaction(self._session_immediate, "patch_bot_memory", write)
+
+    def set_memory_status(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        path: str,
+        status: Literal["active", "staged", "archived"],
+    ) -> BotMemoryEntry:
+        """Transition a memory entry or playbook between active, staged, and archived."""
+        norm_path = _normalize_memory_path(path)
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+
+        def write(session: Session) -> BotMemoryEntry:
+            _lock_user(session, user_id, pref_uid)
+            target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            entries = _decode_memory_entries(
+                _read_raw(session, pref_uid, _memory_key(target.id), for_update=True)
+            )
+            by_path = {entry.path: entry for entry in entries}
+            existing = by_path.get(norm_path)
+            if existing is None:
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            updated = existing.model_copy(update={"status": status, "updated_at": now_ts})
+            by_path[norm_path] = updated
+            ordered = [by_path[p] for p in sorted(by_path)]
+            upsert_preference_row(
+                session,
+                user_id=pref_uid,
+                key=_memory_key(target.id),
+                value=json.dumps([entry.model_dump() for entry in ordered], separators=(",", ":")),
+            )
+            return updated
+
+        return run_write_transaction(self._session_immediate, "set_bot_memory_status", write)
+
+    def set_memory_pinned(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        path: str,
+        pinned: bool,
+    ) -> BotMemoryEntry:
+        """Pin or unpin a bot memory entry (pinned entries are immune to dream pruning)."""
+        norm_path = _normalize_memory_path(path)
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+
+        def write(session: Session) -> BotMemoryEntry:
+            _lock_user(session, user_id, pref_uid)
+            target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            entries = _decode_memory_entries(
+                _read_raw(session, pref_uid, _memory_key(target.id), for_update=True)
+            )
+            by_path = {entry.path: entry for entry in entries}
+            existing = by_path.get(norm_path)
+            if existing is None:
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            updated = existing.model_copy(update={"pinned": bool(pinned), "updated_at": now_ts})
+            by_path[norm_path] = updated
+            ordered = [by_path[p] for p in sorted(by_path)]
+            upsert_preference_row(
+                session,
+                user_id=pref_uid,
+                key=_memory_key(target.id),
+                value=json.dumps([entry.model_dump() for entry in ordered], separators=(",", ":")),
+            )
+            return updated
+
+        return run_write_transaction(self._session_immediate, "set_bot_memory_pinned", write)
+
+    def undo_memory_entry(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        path: str,
+    ) -> BotMemoryEntry:
+        """Restore a memory entry's ``prev_content`` snapshot (1-click Undo)."""
+        norm_path = _normalize_memory_path(path)
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+
+        def write(session: Session) -> BotMemoryEntry:
+            _lock_user(session, user_id, pref_uid)
+            target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            entries = _decode_memory_entries(
+                _read_raw(session, pref_uid, _memory_key(target.id), for_update=True)
+            )
+            by_path = {entry.path: entry for entry in entries}
+            existing = by_path.get(norm_path)
+            if existing is None:
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            if existing.prev_content is None:
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} has no previous snapshot to undo",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            updated = existing.model_copy(
+                update={
+                    "content": existing.prev_content,
+                    "prev_content": existing.content,
+                    "status": "active",
+                    "updated_at": now_ts,
+                }
+            )
+            by_path[norm_path] = updated
+            ordered = [by_path[p] for p in sorted(by_path)]
+            upsert_preference_row(
+                session,
+                user_id=pref_uid,
+                key=_memory_key(target.id),
+                value=json.dumps([entry.model_dump() for entry in ordered], separators=(",", ":")),
+            )
+            return updated
+
+        return run_write_transaction(self._session_immediate, "undo_bot_memory_entry", write)
 
     def delete_memory(self, user_id: str | None, bot_id: str, path: str) -> bool:
         """Delete one memory entry for ``bot_id``; return ``True`` when it existed."""
