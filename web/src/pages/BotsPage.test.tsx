@@ -1,0 +1,205 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import type * as RoutingModule from "@/lib/routing";
+import type * as SessionsApiModule from "@/lib/sessionsApi";
+import type { BotDetail, BotSummary } from "@/lib/botsApi";
+import { BotsPage } from "./BotsPage";
+
+const navigateMock = vi.fn();
+vi.mock("@/lib/routing", async (importOriginal) => {
+  const actual = await importOriginal<typeof RoutingModule>();
+  return { ...actual, useNavigate: () => navigateMock };
+});
+
+const jarvisBot: BotSummary = {
+  id: "bot_jarvis",
+  slug: "jarvis",
+  name: "Jarvis",
+  title: "Chief of Staff",
+  avatar_seed: "otto",
+  instructions: "Coordinate bots and projects.",
+  is_primary: true,
+  default_agent_id: null,
+  default_harness: "claude-native",
+  default_model: "claude-sonnet-4",
+  default_reasoning_effort: "medium",
+  execution_mode: "local",
+  default_host_id: null,
+  default_host_type: "external",
+  default_sandbox_provider: null,
+  default_workspace: null,
+  home_session_id: null,
+  thread_session_ids: [],
+  linked_project_ids: [],
+  allowed_peer_bot_ids: null,
+  max_hop_depth: 2,
+  created_by_bot_id: null,
+  created_at: 1,
+  updated_at: 1,
+  status: "idle",
+  resolved_harness: "claude-native",
+  resolved_model: "claude-sonnet-4",
+  resolved_reasoning_effort: "medium",
+  active_thread_count: 0,
+  last_activity_at: 1,
+  home_session_title: null,
+};
+
+const jarvisDetail: BotDetail = {
+  bot: jarvisBot,
+  home_session: null,
+  threads: [],
+  memory: [],
+  linked_projects: [],
+  recent_exchanges: [],
+  routines: [],
+};
+
+const ensureSessionMock = vi.fn();
+const postEventMock = vi.fn();
+
+vi.mock("@/hooks/useBots", () => ({
+  useBotsEnabled: () => true,
+  useBots: () => ({ data: [jarvisBot], isLoading: false, error: null }),
+  useBot: () => ({ data: jarvisDetail, isLoading: false, error: null }),
+  useBotTemplates: () => ({ data: [], isLoading: false }),
+  useEnsureBotSession: () => ({ mutateAsync: ensureSessionMock, isPending: false }),
+  useCreateBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useUpdateBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useDeleteBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useSwitchBotRuntime: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useMessageBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useHandoffBotSession: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  usePutBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useDeleteBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+}));
+
+vi.mock("@/hooks/useAvailableAgents", () => ({
+  useAvailableAgents: () => ({ data: [] }),
+}));
+vi.mock("@/hooks/useHosts", () => ({
+  useHosts: () => ({ data: [] }),
+}));
+vi.mock("@/hooks/useProjects", () => ({
+  useProjects: () => ({ data: [] }),
+}));
+vi.mock("@/hooks/usePermissions", () => ({
+  useCanEdit: () => true,
+}));
+vi.mock("@/hooks/RunnerHealthProvider", () => ({
+  useSessionRunnerOnline: () => true,
+}));
+vi.mock("@/hooks/useSession", () => ({
+  useSession: () => ({ session: null, isLoading: false, error: null }),
+}));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApiModule>()),
+  launchRunner: vi.fn().mockResolvedValue(undefined),
+  postEvent: (...args: unknown[]) => postEventMock(...args),
+}));
+vi.mock("@/components/chat/FullSessionChat", () => ({
+  FullSessionChat: ({ sessionId }: { sessionId: string }) => (
+    <div data-testid="mock-full-session-chat">Session {sessionId}</div>
+  ),
+}));
+
+function renderPage(initialEntry = "/bots") {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, bots: true }}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[initialEntry]}>
+            <Routes>
+              <Route path="/bots" element={<BotsPage />} />
+              <Route path="/bots/:botId" element={<BotsPage />} />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  navigateMock.mockReset();
+  ensureSessionMock.mockReset();
+  postEventMock.mockReset();
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("BotsPage", () => {
+  it("selects Jarvis by default and shows Chief of Staff badge, runtime pill, and welcome canvas", () => {
+    renderPage("/bots");
+
+    expect(screen.getByTestId("bots-page")).toBeInTheDocument();
+    expect(screen.getByTestId("bot-chief-of-staff-badge")).toBeInTheDocument();
+    expect(screen.getByTestId("bot-header-create-bot")).toBeInTheDocument();
+    expect(screen.getByTestId("bot-runtime-pill")).toHaveTextContent("claude-native");
+    expect(screen.getByTestId("bot-welcome-canvas")).toBeInTheDocument();
+  });
+
+  it("ensures a session and sends the opening prompt from the welcome composer", async () => {
+    ensureSessionMock.mockResolvedValue({
+      bot: jarvisBot,
+      session: { id: "conv_jarvis_1", host_id: null },
+      session_id: "conv_jarvis_1",
+      created: true,
+    });
+    postEventMock.mockResolvedValue({});
+
+    renderPage("/bots");
+
+    fireEvent.change(screen.getByTestId("bot-welcome-composer"), {
+      target: { value: "Summarize my active projects" },
+    });
+    fireEvent.click(screen.getByTestId("bot-welcome-send"));
+
+    await waitFor(() => {
+      expect(ensureSessionMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        payload: { create_topic_thread: false },
+      });
+    });
+    await waitFor(() => {
+      expect(postEventMock).toHaveBeenCalledWith(
+        "conv_jarvis_1",
+        {
+          type: "message",
+          data: {
+            role: "user",
+            content: [{ type: "input_text", text: "Summarize my active projects" }],
+          },
+        },
+        { holdWhenHostOffline: true },
+      );
+    });
+  });
+
+  it("opens create bot, runtime switch, delegate, and inspector controls", () => {
+    renderPage("/bots");
+
+    fireEvent.click(screen.getByTestId("bot-header-create-bot"));
+    expect(screen.getByTestId("create-bot-dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(screen.getByTestId("bot-switch-runtime-button"));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(screen.getByTestId("bot-delegate-button"));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(screen.getByTestId("bot-inspector-toggle"));
+    expect(screen.getByTestId("bot-inspector-toggle")).toHaveAttribute("aria-pressed", "true");
+  });
+});

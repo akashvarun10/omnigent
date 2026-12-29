@@ -12650,6 +12650,7 @@ def _reject_server_reserved_label_seed(
         return
     from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
     from omnigent.stores.conversation_store import (
+        BOT_LABEL_PREFIX,
         CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
         STUCK_LABEL_KEY,
         STUCK_NOTIFIED_LABEL_KEY,
@@ -12673,6 +12674,14 @@ def _reject_server_reserved_label_seed(
                     code=ErrorCode.INVALID_INPUT,
                 )
             # A /clear copies the source's labels; the server sets these on a new session.
+            del labels[key]
+        elif normalized_key.startswith(BOT_LABEL_PREFIX):
+            if not at_creation:
+                raise OmnigentError(
+                    f"label {key!r} is server-internal and cannot be set by clients",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # Native /clear copies snapshot labels into POST /v1/sessions.
             del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(

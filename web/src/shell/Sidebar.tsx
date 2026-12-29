@@ -270,6 +270,9 @@ import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useBranding } from "@/lib/branding";
 import { MainSessionStatusBadge } from "@/shell/MainSessionStatusBadge";
 import { useMainSessionLink } from "@/shell/useMainSessionLink";
+import { BotAvatar, BOT_STATUS_VISUALS } from "@/components/bots/BotAvatar";
+import { CreateBotDialog } from "@/components/bots/CreateBotDialog";
+import { useBots, useBotsEnabled } from "@/hooks/useBots";
 import { relativeTime } from "@/lib/relativeTime";
 import { showToast } from "@/components/ui/toast";
 import { getShareableAppLink, getShareableSessionLink } from "@/lib/shareLink";
@@ -800,6 +803,8 @@ function useActiveNavItem(): {
   isWorkflowsPage: boolean;
   isSpacePage: boolean;
   isUsagePage: boolean;
+  isBotsPage: boolean;
+  activeBotRouteId: string | null;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
   projectHomeName: string | null;
@@ -827,6 +832,8 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  const isBotsPage = !isExtensionRoute && (leaf === "bots" || segments.at(-2) === "bots");
+  const activeBotRouteId = !isExtensionRoute && segments.at(-2) === "bots" && leaf ? leaf : null;
   // The Main page isn't New session, though it has no conversation id either.
   const isMainSessionPage = location.pathname === rebasePath("/main");
   const activeExtensionPageId =
@@ -847,6 +854,7 @@ function useActiveNavItem(): {
     !isWorkflowsPage &&
     !isSpacePage &&
     !isUsagePage &&
+    !isBotsPage &&
     !isMainSessionPage &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
@@ -866,6 +874,8 @@ function useActiveNavItem(): {
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isBotsPage,
+    activeBotRouteId,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
@@ -1081,6 +1091,8 @@ function SidebarImpl({
   const [selectionScope, setSelectionScope] = useState<SelectionScope>("sessions");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [raceDialogOpen, setRaceDialogOpen] = useState(false);
+  const botsEnabled = useBotsEnabled();
+  const [createBotOpen, setCreateBotOpen] = useState(false);
   // Sharing follows backend configuration: a localhost frontend may proxy it.
   // Read before validating a saved Others-only preference.
   const multiUser = sidebarData.sharedAvailable;
@@ -1331,6 +1343,8 @@ function SidebarImpl({
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isBotsPage,
+    activeBotRouteId,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
@@ -2282,6 +2296,14 @@ function SidebarImpl({
                 )}
               >
                 <GridSidebar onNavigate={onNavClick} onOpenSidebar={open ? undefined : onOpen} />
+                {botsEnabled && (
+                  <BotsSidebarRoster
+                    isBotsPage={isBotsPage}
+                    activeBotRouteId={activeBotRouteId}
+                    onNavClick={onNavClick}
+                    onCreateBot={() => setCreateBotOpen(true)}
+                  />
+                )}
                 {sidebarData.identityReady ? (
                   <NarrowSessionActionsContext.Provider value={narrowSessionActions}>
                     <ConversationList
@@ -2329,7 +2351,124 @@ function SidebarImpl({
       {raceDialogOpen && (
         <RaceHarnessesDialog open={raceDialogOpen} onOpenChange={setRaceDialogOpen} />
       )}
+      {botsEnabled && createBotOpen && (
+        <CreateBotDialog open={createBotOpen} onOpenChange={setCreateBotOpen} />
+      )}
     </>
+  );
+}
+
+function BotsSidebarRoster({
+  isBotsPage,
+  activeBotRouteId,
+  onNavClick,
+  onCreateBot,
+}: {
+  isBotsPage: boolean;
+  activeBotRouteId: string | null;
+  onNavClick: () => void;
+  onCreateBot: () => void;
+}) {
+  const [expanded, setExpanded] = useState(true);
+  const { data: bots } = useBots();
+  const sortedBots = useMemo(() => {
+    const list = bots ?? [];
+    return [...list].sort((a, b) => {
+      if (a.is_primary !== b.is_primary) return a.is_primary ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [bots]);
+
+  return (
+    <section
+      aria-label="Bots"
+      data-testid="sidebar-bots-section"
+      className="mb-3 flex flex-col gap-0.5"
+    >
+      <div className="flex items-center justify-between px-2 py-1">
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+          data-testid="sidebar-bots-toggle"
+          className="flex min-w-0 cursor-pointer items-center gap-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase transition-colors hover:text-foreground"
+        >
+          <ChevronRightIcon
+            aria-hidden="true"
+            className={cn("size-3 shrink-0 transition-transform", expanded && "rotate-90")}
+          />
+          <span>Bots</span>
+        </button>
+        <button
+          type="button"
+          onClick={onCreateBot}
+          aria-label="Create bot"
+          title="Create bot"
+          data-testid="sidebar-create-bot"
+          className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <PlusIcon aria-hidden="true" className="size-3.5" />
+        </button>
+      </div>
+      {expanded && (
+        <div className="flex flex-col gap-px">
+          {sortedBots.map((bot) => {
+            const isActive =
+              isBotsPage &&
+              (activeBotRouteId === null
+                ? bot.is_primary
+                : activeBotRouteId === bot.slug || activeBotRouteId === bot.id);
+            const subtitle =
+              bot.status !== "idle"
+                ? BOT_STATUS_VISUALS[bot.status].label
+                : bot.is_primary
+                  ? "Chief of Staff"
+                  : (bot.resolved_harness ?? bot.default_harness ?? bot.title);
+            return (
+              <Link
+                key={bot.id}
+                to={`/bots/${encodeURIComponent(bot.slug)}`}
+                onClick={onNavClick}
+                data-testid={`sidebar-bot-${bot.slug}`}
+                className={cn(
+                  SIDEBAR_ROW,
+                  "flex items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors mobile-touch-target",
+                  SIDEBAR_HOVER_HIGHLIGHT,
+                  isActive && SIDEBAR_ACTIVE_HIGHLIGHT,
+                )}
+              >
+                <BotAvatar
+                  seed={bot.avatar_seed}
+                  name={bot.name}
+                  status={bot.status}
+                  harness={bot.resolved_harness ?? bot.default_harness}
+                  agentName={bot.default_agent_id}
+                  size={20}
+                  showHarnessBadge={false}
+                />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span
+                    className={cn(
+                      "truncate text-[13px] leading-tight",
+                      isActive
+                        ? "font-medium text-[var(--sidebar-active-foreground)]"
+                        : "text-foreground",
+                    )}
+                  >
+                    {bot.name}
+                  </span>
+                  {subtitle && (
+                    <span className="truncate text-[10px] leading-tight text-muted-foreground">
+                      {subtitle}
+                    </span>
+                  )}
+                </span>
+              </Link>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }
 

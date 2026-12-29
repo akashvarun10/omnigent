@@ -28,6 +28,7 @@ from omnigent.spec.types import (
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
+from omnigent.tools.builtins.bots import BOT_TOOL_NAMES
 from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 from omnigent.tools.client_specified import ClientSideTool, ClientSideToolSpec
 from omnigent.tools.manager import _UCFunctionSchemaTool
@@ -139,6 +140,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
     # The space tools register unless ``tool_groups.spaces: false``; the runner
     # drops them unless the server enables spaces. Runner-dispatched.
     | SPACE_TOOL_NAMES
+    # The seven sys_bot_* tools are auto-registered for Omnigent Bots.
+    | BOT_TOOL_NAMES
 )
 
 

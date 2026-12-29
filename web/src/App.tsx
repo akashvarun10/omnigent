@@ -117,6 +117,10 @@ const UsagePage = withPageView(
   "usage",
   withPaneLoading(lazy(() => import("@/pages/UsagePage").then((m) => ({ default: m.UsagePage })))),
 );
+const BotsPage = withPageView(
+  "bots",
+  withPaneLoading(lazy(() => import("@/pages/BotsPage").then((m) => ({ default: m.BotsPage })))),
+);
 const TaskDetailPage = withPageView(
   "tasks.detail",
   withPaneLoading(
@@ -333,6 +337,30 @@ function AppRoutes({ basename }: AppProps) {
               <FeatureGatedPage feature="main_session">
                 <MainSessionPage />
               </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/bots`}
+            element={
+              info === "loading" ? (
+                <PaneLoading />
+              ) : info.bots !== true ? (
+                <NotFoundPage />
+              ) : (
+                <BotsPage />
+              )
+            }
+          />
+          <Route
+            path={`${prefix}/bots/:botId`}
+            element={
+              info === "loading" ? (
+                <PaneLoading />
+              ) : info.bots !== true ? (
+                <NotFoundPage />
+              ) : (
+                <BotsPage />
+              )
             }
           />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />

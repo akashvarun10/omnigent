@@ -54,6 +54,9 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_space_action_list",
     "sys_space_comment_list",
     "sys_space_revision_get",
+    "sys_bot_list",
+    "sys_bot_project_context",
+    "sys_bot_memory_read",
     # Changes to the session's own work and the user's own listings and Inbox.
     "sys_session_rename",
     "sys_session_link_pr",

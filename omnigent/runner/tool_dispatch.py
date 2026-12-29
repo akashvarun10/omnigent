@@ -103,6 +103,15 @@ from omnigent.tools.builtins.async_inbox import (
     SysCancelTaskTool,
     SysReadInboxTool,
 )
+from omnigent.tools.builtins.bots import (
+    SysBotCreateTool,
+    SysBotListTool,
+    SysBotMemoryReadTool,
+    SysBotMemoryWriteTool,
+    SysBotMessageTool,
+    SysBotProjectContextTool,
+    SysBotUpdateTool,
+)
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.list_comments import ListCommentsTool
@@ -420,6 +429,18 @@ _PROJECT_TOOLS = frozenset(
         SysProjectUpdateTool.name(),
     }
 )
+# Bot management, delegation, context, and scoped memory proxy /v1/bots endpoints.
+_BOT_TOOLS = frozenset(
+    {
+        SysBotListTool.name(),
+        SysBotCreateTool.name(),
+        SysBotUpdateTool.name(),
+        SysBotMessageTool.name(),
+        SysBotProjectContextTool.name(),
+        SysBotMemoryReadTool.name(),
+        SysBotMemoryWriteTool.name(),
+    }
+)
 _UI_TOOLS = frozenset({UiOpenFileTool.name()})
 
 # The title bound the rename tool advertises to the LLM — read once from the
@@ -644,6 +665,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     # Session file tools reach only this session's file store, and uploads
     # only read files inside the session workspace.
     | _FILE_TOOLS
+    | _BOT_TOOLS
 )
 
 
@@ -812,6 +834,9 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysAgentDownloadTool,
             SysAddPolicyTool,
             SysPolicyRegistryTool,
+            SysBotListTool,
+            SysBotProjectContextTool,
+            SysBotMemoryReadTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
                 continue
@@ -1227,6 +1252,7 @@ _ALL_LOCAL_TOOLS = (
     | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
+    | _BOT_TOOLS
 )
 _PLACEHOLDER_CWDS = (None, "", ".", "./")
 
@@ -9547,6 +9573,27 @@ async def execute_tool(
                 SysProjectListTool.name(): execute_project_list,
                 SysSessionUpdateTool.name(): execute_session_update,
                 SysProjectUpdateTool.name(): execute_project_update,
+            }[tool_name]
+            output = await execute(args, server_client, conversation_id)
+        elif tool_name in _BOT_TOOLS:
+            from omnigent.runner.bots import (
+                execute_bot_create,
+                execute_bot_list,
+                execute_bot_memory_read,
+                execute_bot_memory_write,
+                execute_bot_message,
+                execute_bot_project_context,
+                execute_bot_update,
+            )
+
+            execute = {
+                SysBotListTool.name(): execute_bot_list,
+                SysBotCreateTool.name(): execute_bot_create,
+                SysBotUpdateTool.name(): execute_bot_update,
+                SysBotMessageTool.name(): execute_bot_message,
+                SysBotProjectContextTool.name(): execute_bot_project_context,
+                SysBotMemoryReadTool.name(): execute_bot_memory_read,
+                SysBotMemoryWriteTool.name(): execute_bot_memory_write,
             }[tool_name]
             output = await execute(args, server_client, conversation_id)
         elif tool_name in _SESSION_CREATE_TOOLS:

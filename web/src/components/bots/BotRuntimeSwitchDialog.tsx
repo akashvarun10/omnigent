@@ -1,0 +1,419 @@
+import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowRightLeftIcon } from "lucide-react";
+import { toast } from "sonner";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { CLAUDE_NATIVE_EFFORTS, PI_NATIVE_EFFORTS } from "@/components/HarnessConfigControls";
+import { BotAvatar } from "@/components/bots/BotAvatar";
+import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
+import { BOTS_QUERY_KEY, botQueryKey, useSwitchBotRuntime } from "@/hooks/useBots";
+import { useHosts } from "@/hooks/useHosts";
+import { selectableSessionAgents } from "@/lib/agentGrouping";
+import type { BotExecutionMode, BotSummary, SwitchBotRuntimeResult } from "@/lib/botsApi";
+import { harnessFamily } from "@/lib/forkHarness";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import {
+  getOnDemandExecutionEligibility,
+  type OnDemandExecutionMode,
+} from "@/lib/onDemandExecution";
+import { launchRunner, postEvent } from "@/lib/sessionsApi";
+
+const DEFAULT_EFFORT_SENTINEL = "__default__";
+
+function effortOptionsForHarness(harness: string | null | undefined) {
+  if (harness === "pi-native" || harness === "pi") return PI_NATIVE_EFFORTS;
+  return CLAUDE_NATIVE_EFFORTS;
+}
+
+export interface BotRuntimeSwitchDialogProps {
+  bot: BotSummary;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSwitched?: (result: SwitchBotRuntimeResult) => void;
+}
+
+export function BotRuntimeSwitchDialog({
+  bot,
+  open,
+  onOpenChange,
+  onSwitched,
+}: BotRuntimeSwitchDialogProps) {
+  const queryClient = useQueryClient();
+  const switchMutation = useSwitchBotRuntime();
+  const { data: agents } = useAvailableAgents({ enabled: open });
+  const { data: hosts } = useHosts({ enabled: open });
+
+  const selectableAgents = useMemo(() => selectableSessionAgents(agents ?? []), [agents]);
+
+  const currentHarness = bot.resolved_harness ?? bot.default_harness;
+  const currentModel = bot.resolved_model ?? bot.default_model ?? "";
+  const currentEffort =
+    bot.resolved_reasoning_effort ?? bot.default_reasoning_effort ?? DEFAULT_EFFORT_SENTINEL;
+
+  const [pickedAgentId, setPickedAgentId] = useState<string>("");
+  const [modelOverride, setModelOverride] = useState<string>(currentModel);
+  const [reasoningEffort, setReasoningEffort] = useState<string>(currentEffort);
+  const [contextMode, setContextMode] = useState<"status" | "transcript">("status");
+  const [executionMode, setExecutionMode] = useState<OnDemandExecutionMode>(bot.execution_mode);
+  const [hostId, setHostId] = useState<string>(bot.default_host_id ?? "");
+  const [workspace, setWorkspace] = useState<string>(bot.default_workspace ?? "");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setModelOverride(bot.resolved_model ?? bot.default_model ?? "");
+    setReasoningEffort(
+      bot.resolved_reasoning_effort ?? bot.default_reasoning_effort ?? DEFAULT_EFFORT_SENTINEL,
+    );
+    setContextMode("status");
+    setExecutionMode(bot.execution_mode);
+    setHostId(bot.default_host_id ?? "");
+    setWorkspace(bot.default_workspace ?? "");
+    const matching = selectableAgents.find(
+      (agent) =>
+        agent.id === bot.default_agent_id ||
+        agent.harness === (bot.resolved_harness ?? bot.default_harness) ||
+        nativeCodingAgentForAvailableAgent(agent)?.harness ===
+          (bot.resolved_harness ?? bot.default_harness),
+    );
+    setPickedAgentId(matching?.id ?? selectableAgents[0]?.id ?? "");
+  }, [open, bot, selectableAgents]);
+
+  const resolvedAgentId = pickedAgentId || bot.default_agent_id || selectableAgents[0]?.id || "";
+  const targetAgent = useMemo<AvailableAgent | null>(
+    () => selectableAgents.find((agent) => agent.id === resolvedAgentId) ?? null,
+    [selectableAgents, resolvedAgentId],
+  );
+  const targetHarness = useMemo(
+    () =>
+      nativeCodingAgentForAvailableAgent(targetAgent)?.harness ??
+      targetAgent?.harness ??
+      currentHarness,
+    [targetAgent, currentHarness],
+  );
+  const currentFamily = harnessFamily(currentHarness);
+  const targetFamily = harnessFamily(targetHarness);
+  const isCrossHarness = Boolean(currentHarness && targetHarness && currentFamily !== targetFamily);
+
+  const eligibility = useMemo(
+    () =>
+      getOnDemandExecutionEligibility({
+        harness: targetHarness,
+        agentName: targetAgent?.name,
+      }),
+    [targetHarness, targetAgent?.name],
+  );
+  const effectiveExecutionMode: BotExecutionMode = eligibility.eligible ? executionMode : "local";
+  const effortOptions = useMemo(() => effortOptionsForHarness(targetHarness), [targetHarness]);
+  const onlineHosts = useMemo(() => (hosts ?? []).filter((h) => h.status === "online"), [hosts]);
+
+  async function handleSubmit(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    setError(null);
+    const nextHostType: "external" | "managed" =
+      effectiveExecutionMode === "cloud" ? "managed" : "external";
+    const trimmedHostId = hostId.trim();
+    const trimmedWorkspace = workspace.trim();
+    // Omit host_id/workspace unless changing host or switching cross-harness so
+    // the backend keeps same-harness model/effort updates strictly in place.
+    const includeHostOverrides = isCrossHarness && nextHostType === "external";
+    const resolvedHostId =
+      trimmedHostId || bot.default_host_id || onlineHosts[0]?.host_id || undefined;
+    const resolvedWorkspace = trimmedWorkspace || bot.default_workspace || undefined;
+
+    try {
+      const result = await switchMutation.mutateAsync({
+        botId: bot.id,
+        payload: {
+          agent_id: targetAgent?.id ?? bot.default_agent_id ?? null,
+          model_override: modelOverride.trim() || null,
+          reasoning_effort: reasoningEffort !== DEFAULT_EFFORT_SENTINEL ? reasoningEffort : null,
+          context_mode: contextMode,
+          execution_mode: effectiveExecutionMode,
+          ...(nextHostType !== bot.default_host_type || isCrossHarness
+            ? { host_type: nextHostType }
+            : {}),
+          ...(includeHostOverrides && resolvedHostId ? { host_id: resolvedHostId } : {}),
+          ...(includeHostOverrides && resolvedWorkspace ? { workspace: resolvedWorkspace } : {}),
+          send_immediately: nextHostType === "managed",
+        },
+      });
+
+      if (!result.switched_in_place && nextHostType !== "managed" && result.handoff_prompt) {
+        const launchHostId = result.session.host_id ?? resolvedHostId ?? bot.default_host_id;
+        const launchWorkspace =
+          result.session.workspace ?? resolvedWorkspace ?? bot.default_workspace;
+        if (launchHostId && launchWorkspace) {
+          void launchRunner(launchHostId, result.session_id, launchWorkspace).catch((e) => {
+            toast.error("Couldn't start the runner for the switched bot session.", {
+              description: e instanceof Error ? e.message : undefined,
+            });
+          });
+        }
+        void postEvent(
+          result.session_id,
+          {
+            type: "message",
+            data: { role: "user", content: [{ type: "input_text", text: result.handoff_prompt }] },
+          },
+          { holdWhenHostOffline: true },
+        ).catch((e) => {
+          toast.error("Couldn't deliver the handoff context to the new runtime.", {
+            description: e instanceof Error ? e.message : undefined,
+          });
+        });
+      }
+
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(bot.id) });
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+
+      toast.success(
+        result.switched_in_place
+          ? `Updated ${bot.name} runtime`
+          : `Switched ${bot.name} to ${targetAgent?.display_name ?? targetHarness ?? "new runtime"}`,
+      );
+      onSwitched?.(result);
+      onOpenChange(false);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not switch runtime.";
+      setError(message);
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) setError(null);
+        onOpenChange(nextOpen);
+      }}
+    >
+      <DialogContent data-testid="bot-runtime-switch-dialog" className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <ArrowRightLeftIcon aria-hidden="true" className="size-4 text-muted-foreground" />
+            Switch runtime
+          </DialogTitle>
+          <DialogDescription>
+            Update {bot.name}&apos;s model or reasoning effort live, or migrate to another harness
+            while keeping its identity and memory.
+          </DialogDescription>
+        </DialogHeader>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
+          {/* Current runtime summary */}
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card/60 px-3 py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <BotAvatar
+                seed={bot.avatar_seed}
+                name={bot.name}
+                status={bot.status}
+                harness={currentHarness}
+                size={32}
+              />
+              <div className="min-w-0">
+                <div className="truncate text-sm font-medium text-foreground">{bot.name}</div>
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  {currentHarness && (
+                    <ComposerAgentIcon
+                      agent={{ name: currentHarness, harness: currentHarness }}
+                      className="size-3"
+                    />
+                  )}
+                  <span className="truncate">
+                    {currentHarness ?? "Default harness"}
+                    {currentModel ? ` · ${currentModel}` : ""}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <Badge variant={isCrossHarness ? "default" : "secondary"} className="text-[11px]">
+              {isCrossHarness ? "Cross-harness" : "In place"}
+            </Badge>
+          </div>
+
+          {/* Target harness & execution mode */}
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Target harness</span>
+              <OnDemandExecutionPicker
+                value={effectiveExecutionMode}
+                onChange={setExecutionMode}
+                eligibility={eligibility}
+                testIdPrefix="bot-runtime-switch"
+              />
+            </div>
+
+            <Select
+              value={resolvedAgentId || undefined}
+              onValueChange={(value) => {
+                setPickedAgentId(value);
+                setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
+              }}
+            >
+              <SelectTrigger className="w-full" data-testid="bot-runtime-switch-harness-select">
+                <SelectValue placeholder="Choose harness" />
+              </SelectTrigger>
+              <SelectContent>
+                {selectableAgents.map((agent) => (
+                  <SelectItem key={agent.id} value={agent.id}>
+                    <span className="inline-flex items-center gap-2">
+                      <ComposerAgentIcon agent={agent} className="size-3.5" />
+                      <span>{agent.display_name}</span>
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-muted-foreground">Model override</span>
+              <Input
+                value={modelOverride}
+                onChange={(e) => setModelOverride(e.target.value)}
+                placeholder="Harness default"
+                data-testid="bot-runtime-switch-model-input"
+              />
+            </label>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-muted-foreground">Reasoning effort</span>
+              <Select value={reasoningEffort} onValueChange={setReasoningEffort}>
+                <SelectTrigger className="w-full" data-testid="bot-runtime-switch-effort-select">
+                  <SelectValue placeholder="Default" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={DEFAULT_EFFORT_SENTINEL}>Default</SelectItem>
+                  {effortOptions.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {/* Context transfer mode */}
+          <div className="flex flex-col gap-2">
+            <span className="text-xs font-medium text-muted-foreground">
+              Context transfer{" "}
+              {isCrossHarness ? "(recommended for harness switch)" : "(if relaunched)"}
+            </span>
+            <RadioGroup
+              value={contextMode}
+              onValueChange={(value) => setContextMode(value as "status" | "transcript")}
+              className="grid gap-2"
+            >
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-card/50 p-2.5 transition-colors hover:bg-muted/40">
+                <RadioGroupItem value="status" id="bot-switch-context-status" className="mt-0.5" />
+                <span className="flex flex-col gap-0.5">
+                  <span className="text-xs font-medium text-foreground">Latest status</span>
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    Compact recap of current goal, decisions, and next steps. Fast and low token
+                    usage.
+                  </span>
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-card/50 p-2.5 transition-colors hover:bg-muted/40">
+                <RadioGroupItem
+                  value="transcript"
+                  id="bot-switch-context-transcript"
+                  className="mt-0.5"
+                />
+                <span className="flex flex-col gap-0.5">
+                  <span className="text-xs font-medium text-foreground">
+                    Full transcript context
+                  </span>
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    Carries bounded recent conversation history into the new runtime.
+                  </span>
+                </span>
+              </label>
+            </RadioGroup>
+          </div>
+
+          {isCrossHarness && effectiveExecutionMode !== "cloud" && onlineHosts.length > 0 && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs font-medium text-muted-foreground">Host</span>
+                <Select value={hostId || undefined} onValueChange={setHostId}>
+                  <SelectTrigger className="w-full" data-testid="bot-runtime-switch-host-select">
+                    <SelectValue placeholder="Default host" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {onlineHosts.map((host) => (
+                      <SelectItem key={host.host_id} value={host.host_id}>
+                        {host.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-xs font-medium text-muted-foreground">Workspace</span>
+                <Input
+                  value={workspace}
+                  onChange={(e) => setWorkspace(e.target.value)}
+                  placeholder="/path/to/repo"
+                  data-testid="bot-runtime-switch-workspace-input"
+                />
+              </label>
+            </div>
+          )}
+
+          {error && (
+            <p
+              role="alert"
+              data-testid="bot-runtime-switch-error"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {error}
+            </p>
+          )}
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => onOpenChange(false)}
+              disabled={switchMutation.isPending}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              loading={switchMutation.isPending}
+              data-testid="bot-runtime-switch-submit"
+            >
+              {isCrossHarness ? "Switch harness" : "Apply runtime"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

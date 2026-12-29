@@ -1,0 +1,234 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  createBot,
+  deleteBot,
+  deleteBotMemory,
+  ensureBotSession,
+  getBot,
+  getBotProjectContext,
+  handoffBotSession,
+  listBotExchanges,
+  listBotMemory,
+  listBots,
+  listBotTemplates,
+  messageBot,
+  putBotMemory,
+  switchBotRuntime,
+  updateBot,
+  type BotDetail,
+  type BotExchangeRecord,
+  type BotMemoryEntry,
+  type BotProjectContextResponse,
+  type BotSummary,
+  type BotTemplate,
+  type CreateBotPayload,
+  type EnsureBotSessionPayload,
+  type HandoffBotSessionPayload,
+  type MessageBotPayload,
+  type PutBotMemoryPayload,
+  type SwitchBotRuntimePayload,
+  type UpdateBotPayload,
+} from "@/lib/botsApi";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isRetryableRequestError } from "@/lib/queryRetry";
+
+export const BOTS_QUERY_KEY = ["bots"] as const;
+export const BOT_TEMPLATES_QUERY_KEY = ["bot-templates"] as const;
+
+export function botQueryKey(botId: string): readonly [string, string] {
+  return ["bot", botId];
+}
+
+export function useBotsEnabled(): boolean {
+  const info = useServerInfo();
+  return info !== "loading" && info.bots === true;
+}
+
+export function useBots(options?: { enabled?: boolean }) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotSummary[]>({
+    queryKey: BOTS_QUERY_KEY,
+    queryFn: ({ signal }) => listBots(signal),
+    enabled: botsEnabled && (options?.enabled ?? true),
+    retry: isRetryableRequestError,
+    staleTime: 15_000,
+  });
+}
+
+export function useBot(botId: string | null | undefined) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotDetail>({
+    queryKey: ["bot", botId ?? ""],
+    queryFn: ({ signal }) => getBot(botId!, signal),
+    enabled: botsEnabled && Boolean(botId),
+    retry: isRetryableRequestError,
+    staleTime: 10_000,
+  });
+}
+
+export function useBotTemplates(enabled = true) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotTemplate[]>({
+    queryKey: BOT_TEMPLATES_QUERY_KEY,
+    queryFn: ({ signal }) => listBotTemplates(signal),
+    enabled: botsEnabled && enabled,
+    retry: isRetryableRequestError,
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useBotExchanges(botId: string | null | undefined, scope?: string, limit?: number) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotExchangeRecord[]>({
+    queryKey: ["bot", botId ?? "", "exchanges", scope ?? "self", limit ?? 50],
+    queryFn: ({ signal }) => listBotExchanges(botId!, scope, limit, signal),
+    enabled: botsEnabled && Boolean(botId),
+    retry: isRetryableRequestError,
+    staleTime: 10_000,
+  });
+}
+
+export function useBotMemory(botId: string | null | undefined, enabled = true) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotMemoryEntry[]>({
+    queryKey: ["bot", botId ?? "", "memory"],
+    queryFn: ({ signal }) => listBotMemory(botId!, signal),
+    enabled: botsEnabled && Boolean(botId) && enabled,
+    retry: isRetryableRequestError,
+    staleTime: 15_000,
+  });
+}
+
+export function useBotProjectContext(
+  botId: string | null | undefined,
+  projectId: string | null | undefined,
+  enabled = true,
+) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotProjectContextResponse>({
+    queryKey: ["bot", botId ?? "", "project-context", projectId ?? ""],
+    queryFn: ({ signal }) => getBotProjectContext(botId!, projectId!, signal),
+    enabled: botsEnabled && Boolean(botId) && Boolean(projectId) && enabled,
+    retry: isRetryableRequestError,
+    staleTime: 30_000,
+  });
+}
+
+export function useCreateBot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: CreateBotPayload) => createBot(payload),
+    onSuccess: (created) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(created.id) });
+    },
+  });
+}
+
+export function useUpdateBot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, payload }: { botId: string; payload: UpdateBotPayload }) =>
+      updateBot(botId, payload),
+    onSuccess: (_updated, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function useDeleteBot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (botId: string) => deleteBot(botId),
+    onSuccess: (_data, botId) => {
+      queryClient.removeQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+    },
+  });
+}
+
+export function useEnsureBotSession() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, payload }: { botId: string; payload?: EnsureBotSessionPayload }) =>
+      ensureBotSession(botId, payload),
+    onSuccess: (_result, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    },
+  });
+}
+
+export function useSwitchBotRuntime() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, payload }: { botId: string; payload: SwitchBotRuntimePayload }) =>
+      switchBotRuntime(botId, payload),
+    onSuccess: (_result, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    },
+  });
+}
+
+export function useMessageBot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      targetBotId,
+      payload,
+    }: {
+      targetBotId: string;
+      payload: MessageBotPayload;
+      sourceBotId?: string;
+    }) => messageBot(targetBotId, payload),
+    onSuccess: (_result, { targetBotId, sourceBotId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(targetBotId) });
+      if (sourceBotId) {
+        void queryClient.invalidateQueries({ queryKey: botQueryKey(sourceBotId) });
+      }
+    },
+  });
+}
+
+export function useHandoffBotSession() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, payload }: { botId: string; payload: HandoffBotSessionPayload }) =>
+      handoffBotSession(botId, payload),
+    onSuccess: (_result, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    },
+  });
+}
+
+export function usePutBotMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, payload }: { botId: string; payload: PutBotMemoryPayload }) =>
+      putBotMemory(botId, payload),
+    onSuccess: (_entry, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: ["bot", botId, "memory"] });
+    },
+  });
+}
+
+export function useDeleteBotMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, path }: { botId: string; path: string }) => deleteBotMemory(botId, path),
+    onSuccess: (_data, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: ["bot", botId, "memory"] });
+    },
+  });
+}

@@ -11,6 +11,7 @@ import {
   MonitorCloudIcon,
 } from "lucide-react";
 import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
+import { BotAvatar } from "@/components/bots/BotAvatar";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -30,6 +31,7 @@ import {
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSessionAgent } from "@/hooks/useAgents";
+import { useBots, useBotsEnabled, useHandoffBotSession } from "@/hooks/useBots";
 import {
   prefetchAvailableAgentDetails,
   useAvailableAgents,
@@ -228,6 +230,9 @@ function HandoffSessionForm({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const info = useServerInfo();
+  const botsEnabled = useBotsEnabled();
+  const { data: bots } = useBots({ enabled: botsEnabled && visible });
+  const handoffBotMutation = useHandoffBotSession();
 
   const { data: agents } = useAvailableAgents({ enabled: true });
   const { data: sourceAgent } = useSessionAgent(sourceSessionId);
@@ -239,6 +244,9 @@ function HandoffSessionForm({
   const effectiveSourceGitBranch = sourceGitBranch ?? sourceSession?.gitBranch ?? null;
   const isCodingSource = Boolean(effectiveSourceWorkspace);
 
+  const [targetKind, setTargetKind] = useState<"session" | "bot">("session");
+  const [pickedBotId, setPickedBotId] = useState<string>("");
+  const [botTask, setBotTask] = useState<string>("");
   const [pickedAgentId, setPickedAgentId] = useState<string>("");
   const [mode, setMode] = useState<HandoffContextMode>("status");
   const [title, setTitle] = useState("");
@@ -791,7 +799,59 @@ function HandoffSessionForm({
     setBrowsing(false);
   }
 
+  const sortedBots = useMemo(() => {
+    const list = bots ?? [];
+    return [...list].sort((a, b) => {
+      if (a.is_primary !== b.is_primary) return a.is_primary ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [bots]);
+  const selectedBotId = pickedBotId || sortedBots[0]?.id || "";
+  const selectedBot = useMemo(
+    () => sortedBots.find((b) => b.id === selectedBotId) ?? null,
+    [sortedBots, selectedBotId],
+  );
+  const isBotTarget = botsEnabled && targetKind === "bot";
+
+  async function handleBotHandoff(): Promise<void> {
+    if (submitting) return;
+    if (!selectedBot) {
+      setError("Pick a bot to hand off to.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const trimmedTask = botTask.trim();
+      const trimmedTitle = title.trim();
+      const result = await handoffBotMutation.mutateAsync({
+        botId: selectedBot.id,
+        payload: {
+          direction: "session_to_bot",
+          source_session_id: sourceSessionId,
+          context_mode: mode,
+          ...(trimmedTask ? { task: trimmedTask } : {}),
+          ...(trimmedTitle ? { title: trimmedTitle } : {}),
+          send_immediately: sendImmediately,
+        },
+      });
+      if (result.status === "runner_unavailable") {
+        toast.info(`Handed off to ${selectedBot.name}. Connect its runner to deliver the turn.`);
+      }
+      onClose();
+      navigate(`/bots/${encodeURIComponent(selectedBot.slug)}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't hand off to the selected bot.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleHandoff(): Promise<void> {
+    if (isBotTarget) {
+      await handleBotHandoff();
+      return;
+    }
     if (submitPending || submitting) return;
     if (submitBlocker !== null) {
       setShowErrors(true);
@@ -1019,75 +1079,209 @@ function HandoffSessionForm({
   return (
     <>
       <div className="-mr-4 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pr-4 [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-track]:bg-transparent">
-        {/* Target agent/harness picker */}
-        <div className="flex flex-col gap-1.5">
-          <label
-            htmlFor={HANDOFF_FIELD_IDS.agent}
-            className="text-sm font-medium text-muted-foreground"
-          >
-            Target agent
-          </label>
-          <Select value={selectedAgentId} onValueChange={setPickedAgentId}>
-            <SelectTrigger
-              id={HANDOFF_FIELD_IDS.agent}
-              data-testid="handoff-session-agent-select"
-              className="w-full text-sm"
+        {/* Target kind toggle when Bots are enabled */}
+        {botsEnabled && (
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium text-muted-foreground">Destination</span>
+            <div
+              role="group"
+              aria-label="Handoff destination"
+              data-testid="handoff-target-mode"
+              className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/40 p-1"
             >
-              <SelectValue placeholder="Select an agent">
-                {targetAgent ? (
-                  <span className="flex items-center gap-2">
-                    <span className="truncate">{targetAgent.display_name}</span>
-                    {targetAgent.id === currentAgentId && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                        Current
-                      </span>
-                    )}
-                  </span>
-                ) : null}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent position="popper" align="start">
-              {builtinAgents.map((agent) => (
-                <SelectItem
-                  key={agent.id}
-                  value={agent.id}
-                  textValue={agent.display_name}
-                  data-testid={`handoff-session-agent-option-${agent.id}`}
-                  className="text-sm"
+              <button
+                type="button"
+                aria-pressed={targetKind === "session"}
+                data-testid="handoff-target-session"
+                onClick={() => {
+                  setTargetKind("session");
+                  setError(null);
+                }}
+                className={cn(
+                  "cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                  targetKind === "session"
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                Agent session
+              </button>
+              <button
+                type="button"
+                aria-pressed={targetKind === "bot"}
+                data-testid="handoff-target-bot"
+                onClick={() => {
+                  setTargetKind("bot");
+                  setError(null);
+                }}
+                className={cn(
+                  "cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                  targetKind === "bot"
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                Bot
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Target bot picker vs Target agent/harness picker */}
+        {isBotTarget ? (
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="handoff-session-bot"
+                className="text-sm font-medium text-muted-foreground"
+              >
+                Target bot
+              </label>
+              <Select value={selectedBotId} onValueChange={setPickedBotId}>
+                <SelectTrigger
+                  id="handoff-session-bot"
+                  data-testid="handoff-session-bot-select"
+                  className="w-full text-sm"
                 >
-                  <span className="flex w-full items-center justify-between gap-2">
-                    <span className="truncate">{agent.display_name}</span>
-                    {agent.id === currentAgentId && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                        Current
+                  <SelectValue placeholder="Select a bot">
+                    {selectedBot ? (
+                      <span className="flex items-center gap-2">
+                        <BotAvatar
+                          seed={selectedBot.avatar_seed}
+                          name={selectedBot.name}
+                          status={selectedBot.status}
+                          size={18}
+                          showHarnessBadge={false}
+                          showStatusDot={false}
+                        />
+                        <span className="truncate">{selectedBot.name}</span>
+                        {selectedBot.is_primary && (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                            Primary
+                          </span>
+                        )}
                       </span>
-                    )}
-                  </span>
-                </SelectItem>
-              ))}
-              {builtinAgents.length > 0 && customAgents.length > 0 && <SelectSeparator />}
-              {customAgents.map((agent) => (
-                <SelectItem
-                  key={agent.id}
-                  value={agent.id}
-                  textValue={agent.display_name}
-                  data-testid={`handoff-session-agent-option-${agent.id}`}
-                  className="text-sm"
-                >
-                  <span className="flex w-full items-center justify-between gap-2">
-                    <span className="truncate">{agent.display_name}</span>
-                    {agent.id === currentAgentId && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                        Current
+                    ) : null}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent position="popper" align="start">
+                  {sortedBots.map((bot) => (
+                    <SelectItem
+                      key={bot.id}
+                      value={bot.id}
+                      textValue={bot.name}
+                      data-testid={`handoff-session-bot-option-${bot.slug}`}
+                      className="text-sm"
+                    >
+                      <span className="flex items-center gap-2">
+                        <BotAvatar
+                          seed={bot.avatar_seed}
+                          name={bot.name}
+                          status={bot.status}
+                          size={18}
+                          showHarnessBadge={false}
+                          showStatusDot={false}
+                        />
+                        <span className="truncate">{bot.name}</span>
+                        {bot.title ? (
+                          <span className="truncate text-xs text-muted-foreground">
+                            · {bot.title}
+                          </span>
+                        ) : null}
                       </span>
-                    )}
-                  </span>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <HandoffFieldError message={fieldError("agent")} />
-        </div>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="handoff-session-bot-task"
+                className="text-sm font-medium text-muted-foreground"
+              >
+                Note or task (optional)
+              </label>
+              <textarea
+                id="handoff-session-bot-task"
+                rows={2}
+                value={botTask}
+                onChange={(e) => setBotTask(e.target.value)}
+                placeholder="What should the bot do with this session context?"
+                data-testid="handoff-session-bot-task"
+                className="resize-none rounded-md border border-input bg-background px-3 py-2 text-sm outline-none transition-colors focus-visible:border-ring"
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor={HANDOFF_FIELD_IDS.agent}
+              className="text-sm font-medium text-muted-foreground"
+            >
+              Target agent
+            </label>
+            <Select value={selectedAgentId} onValueChange={setPickedAgentId}>
+              <SelectTrigger
+                id={HANDOFF_FIELD_IDS.agent}
+                data-testid="handoff-session-agent-select"
+                className="w-full text-sm"
+              >
+                <SelectValue placeholder="Select an agent">
+                  {targetAgent ? (
+                    <span className="flex items-center gap-2">
+                      <span className="truncate">{targetAgent.display_name}</span>
+                      {targetAgent.id === currentAgentId && (
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          Current
+                        </span>
+                      )}
+                    </span>
+                  ) : null}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent position="popper" align="start">
+                {builtinAgents.map((agent) => (
+                  <SelectItem
+                    key={agent.id}
+                    value={agent.id}
+                    textValue={agent.display_name}
+                    data-testid={`handoff-session-agent-option-${agent.id}`}
+                    className="text-sm"
+                  >
+                    <span className="flex w-full items-center justify-between gap-2">
+                      <span className="truncate">{agent.display_name}</span>
+                      {agent.id === currentAgentId && (
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          Current
+                        </span>
+                      )}
+                    </span>
+                  </SelectItem>
+                ))}
+                {builtinAgents.length > 0 && customAgents.length > 0 && <SelectSeparator />}
+                {customAgents.map((agent) => (
+                  <SelectItem
+                    key={agent.id}
+                    value={agent.id}
+                    textValue={agent.display_name}
+                    data-testid={`handoff-session-agent-option-${agent.id}`}
+                    className="text-sm"
+                  >
+                    <span className="flex w-full items-center justify-between gap-2">
+                      <span className="truncate">{agent.display_name}</span>
+                      {agent.id === currentAgentId && (
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          Current
+                        </span>
+                      )}
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <HandoffFieldError message={fieldError("agent")} />
+          </div>
+        )}
 
         {/* Context mode radio group */}
         <fieldset className="flex flex-col gap-2">
@@ -1146,212 +1340,221 @@ function HandoffSessionForm({
         </fieldset>
 
         {/* On-demand execution picker (Codex/Antigravity cloud offload; Claude Code & Pi stay Local) */}
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3 py-2">
-          <div className="flex min-w-0 flex-col">
-            <span className="text-sm font-medium text-foreground">Execution</span>
-            <span className="text-xs text-muted-foreground">
-              {onDemandEligibility.eligible
-                ? `Run ${onDemandEligibility.providerName} locally or offload to ${onDemandEligibility.cloudLabel}.`
-                : "Claude Code, Pi, and other harnesses run locally."}
-            </span>
-          </div>
-          <OnDemandExecutionPicker
-            value={onDemandMode}
-            onChange={setOnDemandMode}
-            eligibility={onDemandEligibility}
-            testIdPrefix="handoff-session"
-          />
-        </div>
-
-        {/* Host & sandbox selector for coding sources */}
-        {isCodingSource && (
-          <div className="flex flex-col gap-2">
-            <span className="text-sm font-medium text-muted-foreground">Host</span>
-            {hosts === undefined ? (
-              <p className="text-sm text-muted-foreground" data-testid="handoff-session-no-hosts">
-                Loading hosts…
-              </p>
-            ) : onlineHosts.length === 0 && !managedSandboxesEnabled ? (
-              <ConnectHostInstructions
-                serverUrl={serverUrl}
-                label={
-                  allHosts.length === 0
-                    ? "No hosts connected yet. Connect one from your terminal:"
-                    : "No hosts online. Reconnect from your terminal to start the handoff:"
-                }
-                onSshConnected={selectHost}
+        {!isBotTarget && (
+          <>
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3 py-2">
+              <div className="flex min-w-0 flex-col">
+                <span className="text-sm font-medium text-foreground">Execution</span>
+                <span className="text-xs text-muted-foreground">
+                  {onDemandEligibility.eligible
+                    ? `Run ${onDemandEligibility.providerName} locally or offload to ${onDemandEligibility.cloudLabel}.`
+                    : "Claude Code, Pi, and other harnesses run locally."}
+                </span>
+              </div>
+              <OnDemandExecutionPicker
+                value={onDemandMode}
+                onChange={setOnDemandMode}
+                eligibility={onDemandEligibility}
+                testIdPrefix="handoff-session"
               />
-            ) : (
-              <>
-                <Select
-                  value={
-                    sandboxSelected ? sandboxHostChoice(sandboxProvider) : (selectedHostId ?? "")
-                  }
-                  onValueChange={(v) => {
-                    const provider = sandboxHostChoiceProvider(v);
-                    if (provider !== undefined) {
-                      selectSandbox(provider);
-                      return;
-                    }
-                    selectHost(v);
-                  }}
-                >
-                  <SelectTrigger
-                    id={HANDOFF_FIELD_IDS.host}
-                    className="w-full text-sm"
-                    data-testid="handoff-session-host-select"
-                    aria-invalid={fieldError("host") !== null || undefined}
+            </div>
+
+            {/* Host & sandbox selector for coding sources */}
+            {isCodingSource && (
+              <div className="flex flex-col gap-2">
+                <span className="text-sm font-medium text-muted-foreground">Host</span>
+                {hosts === undefined ? (
+                  <p
+                    className="text-sm text-muted-foreground"
+                    data-testid="handoff-session-no-hosts"
                   >
-                    <SelectValue
-                      placeholder={
-                        managedSandboxesEnabled ? "Select a host or sandbox" : "Select a host"
-                      }
-                    />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {managedSandboxesEnabled &&
-                      sandboxProviderRows.map((provider, index) => (
-                        <SelectItem
-                          key={provider ?? "default"}
-                          value={sandboxHostChoice(provider)}
-                          data-testid={
-                            index === 0
-                              ? "handoff-session-sandbox-option"
-                              : `handoff-session-sandbox-option-${provider}`
-                          }
-                        >
-                          <span className="flex items-center gap-2">
-                            <MonitorCloudIcon className="size-4 text-muted-foreground" />
-                            <span className="text-sm">{sandboxOptionLabel(provider)}</span>
-                          </span>
-                        </SelectItem>
-                      ))}
-                    {managedSandboxesEnabled && allHosts.length > 0 && <SelectSeparator />}
-                    {onlineHosts.map((h) => (
-                      <SelectItem
-                        key={h.host_id}
-                        value={h.host_id}
-                        data-testid={`handoff-session-host-option-${h.host_id}`}
-                      >
-                        <HostLabel host={h} />
-                      </SelectItem>
-                    ))}
-                    {offlineHosts.map((h) => (
-                      <SelectItem
-                        key={h.host_id}
-                        value={h.host_id}
-                        disabled
-                        data-testid={`handoff-session-host-option-${h.host_id}`}
-                      >
-                        <HostLabel host={h} />
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <button
-                  type="button"
-                  onClick={() => setShowConnect((v) => !v)}
-                  className="flex cursor-pointer items-center gap-1 self-start text-sm text-muted-foreground transition hover:text-foreground"
-                  data-testid="handoff-session-connect-host-toggle"
-                >
-                  {showConnect ? (
-                    <ChevronUpIcon className="size-3.5" />
-                  ) : (
-                    <ChevronDownIcon className="size-3.5" />
-                  )}
-                  {onlineHosts.length === 0
-                    ? "Connect a host from your terminal"
-                    : "Connect another host from your terminal"}
-                </button>
-                {showConnect && (
+                    Loading hosts…
+                  </p>
+                ) : onlineHosts.length === 0 && !managedSandboxesEnabled ? (
                   <ConnectHostInstructions
                     serverUrl={serverUrl}
-                    onSshConnected={(hostId) => {
-                      setShowConnect(false);
-                      selectHost(hostId);
-                    }}
+                    label={
+                      allHosts.length === 0
+                        ? "No hosts connected yet. Connect one from your terminal:"
+                        : "No hosts online. Reconnect from your terminal to start the handoff:"
+                    }
+                    onSshConnected={selectHost}
                   />
+                ) : (
+                  <>
+                    <Select
+                      value={
+                        sandboxSelected
+                          ? sandboxHostChoice(sandboxProvider)
+                          : (selectedHostId ?? "")
+                      }
+                      onValueChange={(v) => {
+                        const provider = sandboxHostChoiceProvider(v);
+                        if (provider !== undefined) {
+                          selectSandbox(provider);
+                          return;
+                        }
+                        selectHost(v);
+                      }}
+                    >
+                      <SelectTrigger
+                        id={HANDOFF_FIELD_IDS.host}
+                        className="w-full text-sm"
+                        data-testid="handoff-session-host-select"
+                        aria-invalid={fieldError("host") !== null || undefined}
+                      >
+                        <SelectValue
+                          placeholder={
+                            managedSandboxesEnabled ? "Select a host or sandbox" : "Select a host"
+                          }
+                        />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {managedSandboxesEnabled &&
+                          sandboxProviderRows.map((provider, index) => (
+                            <SelectItem
+                              key={provider ?? "default"}
+                              value={sandboxHostChoice(provider)}
+                              data-testid={
+                                index === 0
+                                  ? "handoff-session-sandbox-option"
+                                  : `handoff-session-sandbox-option-${provider}`
+                              }
+                            >
+                              <span className="flex items-center gap-2">
+                                <MonitorCloudIcon className="size-4 text-muted-foreground" />
+                                <span className="text-sm">{sandboxOptionLabel(provider)}</span>
+                              </span>
+                            </SelectItem>
+                          ))}
+                        {managedSandboxesEnabled && allHosts.length > 0 && <SelectSeparator />}
+                        {onlineHosts.map((h) => (
+                          <SelectItem
+                            key={h.host_id}
+                            value={h.host_id}
+                            data-testid={`handoff-session-host-option-${h.host_id}`}
+                          >
+                            <HostLabel host={h} />
+                          </SelectItem>
+                        ))}
+                        {offlineHosts.map((h) => (
+                          <SelectItem
+                            key={h.host_id}
+                            value={h.host_id}
+                            disabled
+                            data-testid={`handoff-session-host-option-${h.host_id}`}
+                          >
+                            <HostLabel host={h} />
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <button
+                      type="button"
+                      onClick={() => setShowConnect((v) => !v)}
+                      className="flex cursor-pointer items-center gap-1 self-start text-sm text-muted-foreground transition hover:text-foreground"
+                      data-testid="handoff-session-connect-host-toggle"
+                    >
+                      {showConnect ? (
+                        <ChevronUpIcon className="size-3.5" />
+                      ) : (
+                        <ChevronDownIcon className="size-3.5" />
+                      )}
+                      {onlineHosts.length === 0
+                        ? "Connect a host from your terminal"
+                        : "Connect another host from your terminal"}
+                    </button>
+                    {showConnect && (
+                      <ConnectHostInstructions
+                        serverUrl={serverUrl}
+                        onSshConnected={(hostId) => {
+                          setShowConnect(false);
+                          selectHost(hostId);
+                        }}
+                      />
+                    )}
+                  </>
                 )}
-              </>
+                <HandoffFieldError message={fieldError("host")} />
+              </div>
             )}
-            <HandoffFieldError message={fieldError("host")} />
-          </div>
-        )}
 
-        {directoryAtTop && directoryField}
+            {directoryAtTop && directoryField}
 
-        {targetAgent !== null && targetNativeHarness !== null && (
-          <ForkRunConfig
-            key={selectedAgentId}
-            targetHarness={targetNativeHarness}
-            targetAgent={{ name: targetAgent.name, harness: targetAgent.harness ?? null }}
-            sourceSession={sourceSession}
-            sameFamilyAsSource={sameFamilyAsSource}
-            sameAgentAsSource={sameAgentAsSource}
-            selectedHostId={isCodingSource ? selectedHostId : effectiveSourceHostId}
-            modelCatalog={sandboxModelCatalog}
-            modelCatalogKey={modelCatalogSource}
-            onChange={setRunConfig}
-            onModelPendingChange={setRunConfigModelPending}
-          />
-        )}
+            {targetAgent !== null && targetNativeHarness !== null && (
+              <ForkRunConfig
+                key={selectedAgentId}
+                targetHarness={targetNativeHarness}
+                targetAgent={{ name: targetAgent.name, harness: targetAgent.harness ?? null }}
+                sourceSession={sourceSession}
+                sameFamilyAsSource={sameFamilyAsSource}
+                sameAgentAsSource={sameAgentAsSource}
+                selectedHostId={isCodingSource ? selectedHostId : effectiveSourceHostId}
+                modelCatalog={sandboxModelCatalog}
+                modelCatalogKey={modelCatalogSource}
+                onChange={setRunConfig}
+                onModelPendingChange={setRunConfigModelPending}
+              />
+            )}
 
-        {sandboxSelected && (
-          <section
-            id="handoff-session-repositories"
-            aria-labelledby="handoff-session-repositories-label"
-            tabIndex={-1}
-            className="flex flex-col gap-3 rounded-lg border border-border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h3 id="handoff-session-repositories-label" className="text-sm font-medium">
-                {maxSandboxRepos > 1 ? "Repositories" : "Repository"}
-              </h3>
-              <span className="text-xs text-muted-foreground">
-                {sandboxBranchesPending
-                  ? "Checking current branches…"
-                  : `${sandboxRepos.length} selected`}
-              </span>
-            </div>
-            <SandboxRepositoryPicker
-              selections={sandboxRepos}
-              onChange={(repos, editedBranchUrl) => {
-                sandboxRepoSeededRef.current = true;
-                if (editedBranchUrl) editedSandboxReposRef.current.add(editedBranchUrl);
-                for (const repo of [...sandboxRepos, ...repos]) {
-                  if (
-                    !sandboxRepos.some((previous) => previous.url === repo.url) ||
-                    !repos.some((next) => next.url === repo.url)
-                  ) {
-                    editedSandboxReposRef.current.add(repo.url);
+            {sandboxSelected && (
+              <section
+                id="handoff-session-repositories"
+                aria-labelledby="handoff-session-repositories-label"
+                tabIndex={-1}
+                className="flex flex-col gap-3 rounded-lg border border-border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 id="handoff-session-repositories-label" className="text-sm font-medium">
+                    {maxSandboxRepos > 1 ? "Repositories" : "Repository"}
+                  </h3>
+                  <span className="text-xs text-muted-foreground">
+                    {sandboxBranchesPending
+                      ? "Checking current branches…"
+                      : `${sandboxRepos.length} selected`}
+                  </span>
+                </div>
+                <SandboxRepositoryPicker
+                  selections={sandboxRepos}
+                  onChange={(repos, editedBranchUrl) => {
+                    sandboxRepoSeededRef.current = true;
+                    if (editedBranchUrl) editedSandboxReposRef.current.add(editedBranchUrl);
+                    for (const repo of [...sandboxRepos, ...repos]) {
+                      if (
+                        !sandboxRepos.some((previous) => previous.url === repo.url) ||
+                        !repos.some((next) => next.url === repo.url)
+                      ) {
+                        editedSandboxReposRef.current.add(repo.url);
+                      }
+                    }
+                    setSandboxBranchNotes((notes) =>
+                      Object.fromEntries(
+                        Object.entries(notes).filter(
+                          ([url]) => !editedSandboxReposRef.current.has(url),
+                        ),
+                      ),
+                    );
+                    setSandboxRepos(repos);
+                  }}
+                  branchNotes={sandboxBranchNotes}
+                  maxRepos={maxSandboxRepos}
+                  enabled={visible}
+                  testIdPrefix="handoff-session-sandbox-repo"
+                  pendingUrl={pendingRepoUrl}
+                  onPendingUrlChange={setPendingRepoUrl}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {sandboxRepositoryHint(sandboxRepos.length)}
+                </p>
+                <HandoffFieldError
+                  message={
+                    fieldError("sandboxRepo") ??
+                    (unsupportedMultiRepoEdit ? multiRepoUpgradeHint : null)
                   }
-                }
-                setSandboxBranchNotes((notes) =>
-                  Object.fromEntries(
-                    Object.entries(notes).filter(
-                      ([url]) => !editedSandboxReposRef.current.has(url),
-                    ),
-                  ),
-                );
-                setSandboxRepos(repos);
-              }}
-              branchNotes={sandboxBranchNotes}
-              maxRepos={maxSandboxRepos}
-              enabled={visible}
-              testIdPrefix="handoff-session-sandbox-repo"
-              pendingUrl={pendingRepoUrl}
-              onPendingUrlChange={setPendingRepoUrl}
-            />
-            <p className="text-xs text-muted-foreground">
-              {sandboxRepositoryHint(sandboxRepos.length)}
-            </p>
-            <HandoffFieldError
-              message={
-                fieldError("sandboxRepo") ??
-                (unsupportedMultiRepoEdit ? multiRepoUpgradeHint : null)
-              }
-            />
-          </section>
+                />
+              </section>
+            )}
+          </>
         )}
 
         {/* Optional title input */}
@@ -1394,7 +1597,7 @@ function HandoffSessionForm({
           <span>Send handoff prompt to the new agent immediately</span>
         </label>
 
-        {usingSourceDir && (
+        {!isBotTarget && usingSourceDir && (
           <p className="text-sm text-muted-foreground" data-testid="handoff-session-reuse-dir-hint">
             Reuses the original session&apos;s{" "}
             <Tooltip>
@@ -1412,7 +1615,7 @@ function HandoffSessionForm({
           </p>
         )}
 
-        {showConflictHint && (
+        {!isBotTarget && showConflictHint && (
           <p
             className="flex items-start gap-1.5 text-sm text-warning"
             data-testid="handoff-session-conflict-hint"
@@ -1428,7 +1631,7 @@ function HandoffSessionForm({
           </p>
         )}
 
-        {isCodingSource && !sandboxSelected && (
+        {!isBotTarget && isCodingSource && !sandboxSelected && (
           <div className="flex flex-col gap-4">
             <button
               type="button"
@@ -1474,11 +1677,11 @@ function HandoffSessionForm({
           data-testid="handoff-session-submit"
           onClick={() => void handleHandoff()}
           loading={submitting}
-          disabled={submitPending}
-          aria-disabled={!canSubmit || undefined}
+          disabled={isBotTarget ? !selectedBot : submitPending}
+          aria-disabled={isBotTarget ? !selectedBot || undefined : !canSubmit || undefined}
           className="aria-disabled:opacity-50"
         >
-          Hand off
+          {isBotTarget ? "Send to bot" : "Hand off"}
         </Button>
       </DialogFooter>
     </>
