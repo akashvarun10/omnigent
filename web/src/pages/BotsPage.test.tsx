@@ -77,6 +77,9 @@ vi.mock("@/hooks/useBots", () => ({
   useHandoffBotSession: () => ({ mutateAsync: vi.fn(), isPending: false }),
   usePutBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useDeleteBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  usePutBotCoreMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  usePutSharedBotProfile: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useRefreshBotSnapshot: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({

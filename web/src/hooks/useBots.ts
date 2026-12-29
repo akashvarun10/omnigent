@@ -12,7 +12,10 @@ import {
   listBots,
   listBotTemplates,
   messageBot,
+  putBotCoreMemory,
   putBotMemory,
+  putSharedBotProfile,
+  refreshBotSnapshot,
   switchBotRuntime,
   updateBot,
   type BotDetail,
@@ -26,6 +29,7 @@ import {
   type HandoffBotSessionPayload,
   type MessageBotPayload,
   type PutBotMemoryPayload,
+  type PutCuratedMemoryPayload,
   type SwitchBotRuntimePayload,
   type UpdateBotPayload,
 } from "@/lib/botsApi";
@@ -229,6 +233,41 @@ export function useDeleteBotMemory() {
       void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
       void queryClient.invalidateQueries({ queryKey: ["bot", botId, "memory"] });
+    },
+  });
+}
+
+export function usePutBotCoreMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, payload }: { botId: string; payload: PutCuratedMemoryPayload }) =>
+      putBotCoreMemory(botId, payload),
+    onSuccess: (_state, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function usePutSharedBotProfile() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: PutCuratedMemoryPayload) => putSharedBotProfile(payload),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: ["bot"] });
+    },
+  });
+}
+
+export function useRefreshBotSnapshot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, sessionId }: { botId: string; sessionId?: string | null }) =>
+      refreshBotSnapshot(botId, sessionId),
+    onSuccess: (_state, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
     },
   });
 }

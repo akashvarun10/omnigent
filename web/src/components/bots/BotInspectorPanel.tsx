@@ -5,6 +5,7 @@ import {
   MessageSquareIcon,
   PencilIcon,
   PlusIcon,
+  RefreshCwIcon,
   SendIcon,
   Trash2Icon,
   XIcon,
@@ -33,13 +34,22 @@ import {
   useBots,
   useDeleteBot,
   useDeleteBotMemory,
+  usePutBotCoreMemory,
   usePutBotMemory,
+  usePutSharedBotProfile,
+  useRefreshBotSnapshot,
   useUpdateBot,
 } from "@/hooks/useBots";
 import { useProjects } from "@/hooks/useConversations";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import type { BotDetail, BotExecutionMode, BotMemoryEntry, BotSummary } from "@/lib/botsApi";
+import type {
+  BotCuratedMemoryState,
+  BotDetail,
+  BotExecutionMode,
+  BotMemoryEntry,
+  BotSummary,
+} from "@/lib/botsApi";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import {
   getOnDemandExecutionEligibility,
@@ -50,10 +60,28 @@ import { cn } from "@/lib/utils";
 
 const DEFAULT_EFFORT_SENTINEL = "__default__";
 const NO_HOST_SENTINEL = "__none__";
+const DEFAULT_CORE_CHAR_LIMIT = 2_200;
+const DEFAULT_PROFILE_CHAR_LIMIT = 1_400;
 
 function effortOptionsForHarness(harness: string | null | undefined) {
   if (harness === "pi-native" || harness === "pi") return PI_NATIVE_EFFORTS;
   return CLAUDE_NATIVE_EFFORTS;
+}
+
+function emptyCuratedState(charLimit: number): BotCuratedMemoryState {
+  return {
+    entries: [],
+    char_count: 0,
+    char_limit: charLimit,
+    usage_percent: 0,
+    updated_at: 0,
+  };
+}
+
+function meterBarClass(percent: number): string {
+  if (percent >= 95) return "bg-destructive";
+  if (percent >= 80) return "bg-amber-500";
+  return "bg-brand-accent";
 }
 
 export interface BotInspectorPanelProps {
@@ -67,6 +95,7 @@ export interface BotInspectorPanelProps {
 }
 
 type InspectorTab = "home" | "memory" | "routines" | "setup";
+type MemorySubTab = "core" | "profile" | "topics";
 
 export function BotInspectorPanel({
   detail,
@@ -80,11 +109,19 @@ export function BotInspectorPanel({
   const {
     bot,
     memory,
+    core_memory: coreMemoryRaw,
+    shared_profile: sharedProfileRaw,
+    snapshot,
     recent_exchanges: recentExchanges,
     linked_projects: linkedProjects,
     routines,
   } = detail;
+  const coreMemory = coreMemoryRaw ?? emptyCuratedState(DEFAULT_CORE_CHAR_LIMIT);
+  const sharedProfile = sharedProfileRaw ?? emptyCuratedState(DEFAULT_PROFILE_CHAR_LIMIT);
+  const useSharedProfile = bot.use_shared_profile ?? true;
+
   const [tab, setTab] = useState<InspectorTab>("home");
+  const [memorySubTab, setMemorySubTab] = useState<MemorySubTab>("core");
 
   const botsQuery = useBots({ enabled: !allBots });
   const rosterBots = useMemo(
@@ -100,8 +137,21 @@ export function BotInspectorPanel({
   const deleteBotMutation = useDeleteBot();
   const putMemoryMutation = usePutBotMemory();
   const deleteMemoryMutation = useDeleteBotMemory();
+  const putCoreMemoryMutation = usePutBotCoreMemory();
+  const putSharedProfileMutation = usePutSharedBotProfile();
+  const refreshSnapshotMutation = useRefreshBotSnapshot();
 
-  // Memory inline editor state
+  // Core memory inline editor state
+  const [coreInput, setCoreInput] = useState("");
+  const [editingCoreIdx, setEditingCoreIdx] = useState<number | null>(null);
+  const [coreError, setCoreError] = useState<string | null>(null);
+
+  // Shared profile inline editor state
+  const [profileInput, setProfileInput] = useState("");
+  const [editingProfileIdx, setEditingProfileIdx] = useState<number | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
+
+  // Topic memory inline editor state
   const [editingMemoryPath, setEditingMemoryPath] = useState<string | null>(null);
   const [memoryPathInput, setMemoryPathInput] = useState("");
   const [memoryDescriptionInput, setMemoryDescriptionInput] = useState("");
@@ -237,6 +287,114 @@ export function BotInspectorPanel({
       toast.success("Memory removed");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not delete memory entry.");
+    }
+  }
+
+  async function handleRefreshSnapshot(): Promise<void> {
+    if (!snapshot?.session_id) return;
+    try {
+      await refreshSnapshotMutation.mutateAsync({
+        botId: bot.id,
+        sessionId: snapshot.session_id,
+      });
+      toast.success("Session snapshot refreshed");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not refresh snapshot.");
+    }
+  }
+
+  async function handleSaveCore(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    const trimmed = coreInput.trim();
+    if (!trimmed) {
+      setCoreError("Enter a core fact before saving.");
+      return;
+    }
+    const nextEntries =
+      editingCoreIdx !== null
+        ? coreMemory.entries.map((item, idx) => (idx === editingCoreIdx ? trimmed : item))
+        : [...coreMemory.entries, trimmed];
+    setCoreError(null);
+    try {
+      await putCoreMemoryMutation.mutateAsync({
+        botId: bot.id,
+        payload: { entries: nextEntries },
+      });
+      toast.success(editingCoreIdx !== null ? "Core fact updated" : "Core fact saved");
+      setEditingCoreIdx(null);
+      setCoreInput("");
+    } catch (err) {
+      setCoreError(err instanceof Error ? err.message : "Could not save core fact.");
+    }
+  }
+
+  async function handleDeleteCore(index: number): Promise<void> {
+    const nextEntries = coreMemory.entries.filter((_, idx) => idx !== index);
+    setCoreError(null);
+    try {
+      await putCoreMemoryMutation.mutateAsync({
+        botId: bot.id,
+        payload: { entries: nextEntries },
+      });
+      if (editingCoreIdx === index) {
+        setEditingCoreIdx(null);
+        setCoreInput("");
+      }
+      toast.success("Core fact removed");
+    } catch (err) {
+      setCoreError(err instanceof Error ? err.message : "Could not remove core fact.");
+    }
+  }
+
+  async function handleSaveProfile(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    const trimmed = profileInput.trim();
+    if (!trimmed) {
+      setProfileError("Enter a shared fact before saving.");
+      return;
+    }
+    const nextEntries =
+      editingProfileIdx !== null
+        ? sharedProfile.entries.map((item, idx) => (idx === editingProfileIdx ? trimmed : item))
+        : [...sharedProfile.entries, trimmed];
+    setProfileError(null);
+    try {
+      await putSharedProfileMutation.mutateAsync({ entries: nextEntries });
+      toast.success(editingProfileIdx !== null ? "Shared fact updated" : "Shared fact saved");
+      setEditingProfileIdx(null);
+      setProfileInput("");
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : "Could not save shared fact.");
+    }
+  }
+
+  async function handleDeleteProfile(index: number): Promise<void> {
+    const nextEntries = sharedProfile.entries.filter((_, idx) => idx !== index);
+    setProfileError(null);
+    try {
+      await putSharedProfileMutation.mutateAsync({ entries: nextEntries });
+      if (editingProfileIdx === index) {
+        setEditingProfileIdx(null);
+        setProfileInput("");
+      }
+      toast.success("Shared fact removed");
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : "Could not remove shared fact.");
+    }
+  }
+
+  async function handleToggleSharedProfile(checked: boolean): Promise<void> {
+    setProfileError(null);
+    try {
+      await updateBotMutation.mutateAsync({
+        botId: bot.id,
+        payload: { use_shared_profile: checked },
+      });
+      toast.success(
+        checked ? "Shared profile enabled for this bot" : "Shared profile disabled for this bot",
+      );
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : "Could not update shared profile setting.");
     }
   }
 
@@ -506,108 +664,451 @@ export function BotInspectorPanel({
 
         {/* MEMORY */}
         <TabsContent value="memory" className="flex min-h-0 flex-col gap-3 overflow-y-auto p-4">
-          <form
-            onSubmit={(e) => void handleSaveMemory(e)}
-            className="flex flex-col gap-2 rounded-lg border border-border bg-card/60 p-3"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-foreground">
-                {editingMemoryPath ? `Edit “${editingMemoryPath}”` : "Add memory entry"}
-              </span>
-              {editingMemoryPath && (
-                <Button type="button" variant="ghost" size="xs" onClick={resetMemoryForm}>
-                  Cancel
-                </Button>
+          {snapshot?.session_id && (
+            <div
+              data-testid="bot-snapshot-status"
+              className={cn(
+                "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px]",
+                snapshot.stale
+                  ? "border-amber-500/40 bg-amber-500/10 text-foreground"
+                  : "border-border bg-card/40 text-muted-foreground",
               )}
-            </div>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <Input
-                value={memoryPathInput}
-                onChange={(e) => setMemoryPathInput(e.target.value)}
-                placeholder="Path (e.g. style_guide.md)"
-                disabled={editingMemoryPath !== null}
-                data-testid="bot-memory-path-input"
-              />
-              <Input
-                value={memoryDescriptionInput}
-                onChange={(e) => setMemoryDescriptionInput(e.target.value)}
-                placeholder="Description (optional)"
-                data-testid="bot-memory-description-input"
-              />
-            </div>
-            <Textarea
-              value={memoryContentInput}
-              onChange={(e) => setMemoryContentInput(e.target.value)}
-              placeholder="Durable fact, preference, or convention for this bot…"
-              rows={2}
-              data-testid="bot-memory-content-input"
-            />
-            {memoryError && (
-              <p role="alert" className="text-xs text-destructive">
-                {memoryError}
-              </p>
-            )}
-            <div className="flex justify-end">
+            >
+              <span className="min-w-0 leading-snug">
+                {snapshot.stale
+                  ? "Memory updated since session start"
+                  : snapshot.frozen_at
+                    ? "Frozen snapshot active (prefix-cache safe)"
+                    : "Snapshot freezes on next session turn"}
+              </span>
               <Button
-                type="submit"
-                size="sm"
-                loading={putMemoryMutation.isPending}
-                data-testid="bot-memory-save"
+                type="button"
+                variant={snapshot.stale ? "secondary" : "ghost"}
+                size="xs"
+                loading={refreshSnapshotMutation.isPending}
+                onClick={() => void handleRefreshSnapshot()}
+                data-testid="bot-snapshot-refresh"
+                className="shrink-0 gap-1"
               >
-                {editingMemoryPath ? "Update" : "Add entry"}
+                <RefreshCwIcon aria-hidden="true" className="size-3" />
+                {snapshot.stale ? "Refresh snapshot" : "Refresh"}
               </Button>
             </div>
-          </form>
+          )}
 
-          {memory.length === 0 ? (
-            <p className="rounded-lg border border-border bg-card/40 px-3 py-2 text-xs text-muted-foreground">
-              No saved memories for {bot.name} yet.
-            </p>
-          ) : (
-            <ul className="flex flex-col gap-2">
-              {memory.map((entry) => (
-                <li
-                  key={entry.path}
-                  className="flex flex-col gap-1 rounded-lg border border-border bg-card/60 px-3 py-2 text-xs"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <span className="truncate font-mono text-[11px] font-medium text-foreground">
-                        {entry.path}
-                      </span>
-                      {entry.description && (
-                        <span className="truncate text-[11px] text-muted-foreground">
-                          {entry.description}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={`Edit memory ${entry.path}`}
-                        onClick={() => startEditMemory(entry)}
-                      >
-                        <PencilIcon aria-hidden="true" className="size-3" />
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={`Delete memory ${entry.path}`}
-                        onClick={() => void handleDeleteMemory(entry)}
-                      >
-                        <Trash2Icon aria-hidden="true" className="size-3 text-destructive" />
-                      </Button>
-                    </div>
-                  </div>
-                  <p className="whitespace-pre-wrap text-[11px] leading-snug text-muted-foreground">
-                    {entry.content}
+          <div
+            role="tablist"
+            aria-label="Bot memory sections"
+            className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-card/40 p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={memorySubTab === "core"}
+              data-testid="bot-memory-subtab-core"
+              onClick={() => setMemorySubTab("core")}
+              className={cn(
+                "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                memorySubTab === "core"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Core ({coreMemory.entries.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={memorySubTab === "profile"}
+              data-testid="bot-memory-subtab-profile"
+              onClick={() => setMemorySubTab("profile")}
+              className={cn(
+                "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                memorySubTab === "profile"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Shared Profile
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={memorySubTab === "topics"}
+              data-testid="bot-memory-subtab-topics"
+              onClick={() => setMemorySubTab("topics")}
+              className={cn(
+                "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                memorySubTab === "topics"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Topics ({memory.length})
+            </button>
+          </div>
+
+          {memorySubTab === "core" && (
+            <div className="flex flex-col gap-3">
+              <div
+                data-testid="bot-core-budget-meter"
+                className="flex flex-col gap-1.5 rounded-lg border border-border bg-card/40 px-3 py-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-foreground">Core memory budget</span>
+                  <span className="font-mono text-muted-foreground">
+                    {coreMemory.usage_percent}% — {coreMemory.char_count.toLocaleString()} /{" "}
+                    {coreMemory.char_limit.toLocaleString()} chars
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-all",
+                      meterBarClass(coreMemory.usage_percent),
+                    )}
+                    style={{ width: `${Math.min(100, coreMemory.usage_percent)}%` }}
+                  />
+                </div>
+                <p className="text-[11px] leading-snug text-muted-foreground">
+                  Dense facts &amp; rules frozen into {bot.name}&apos;s system prompt at session
+                  start for fast prefix caching.
+                </p>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleSaveCore(e)}
+                className="flex flex-col gap-2 rounded-lg border border-border bg-card/60 p-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    {editingCoreIdx !== null ? "Edit core fact" : "Add core fact"}
+                  </span>
+                  {editingCoreIdx !== null && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setEditingCoreIdx(null);
+                        setCoreInput("");
+                        setCoreError(null);
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                </div>
+                <Textarea
+                  value={coreInput}
+                  onChange={(e) => setCoreInput(e.target.value)}
+                  placeholder="Concise standing rule or environment fact…"
+                  rows={2}
+                  data-testid="bot-core-input"
+                />
+                {coreError && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {coreError}
                   </p>
-                </li>
-              ))}
-            </ul>
+                )}
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    size="sm"
+                    loading={putCoreMemoryMutation.isPending}
+                    data-testid="bot-core-save"
+                  >
+                    {editingCoreIdx !== null ? "Update" : "Add core fact"}
+                  </Button>
+                </div>
+              </form>
+
+              {coreMemory.entries.length === 0 ? (
+                <p className="rounded-lg border border-border bg-card/40 px-3 py-2 text-xs text-muted-foreground">
+                  No core facts saved for {bot.name} yet.
+                </p>
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {coreMemory.entries.map((item, idx) => (
+                    <li
+                      key={item}
+                      data-testid={`bot-core-entry-${idx}`}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-border bg-card/60 px-3 py-2 text-xs"
+                    >
+                      <span className="min-w-0 whitespace-pre-wrap text-[11px] leading-snug text-foreground">
+                        {item}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`Edit core fact ${idx + 1}`}
+                          onClick={() => {
+                            setEditingCoreIdx(idx);
+                            setCoreInput(item);
+                            setCoreError(null);
+                          }}
+                        >
+                          <PencilIcon aria-hidden="true" className="size-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`Delete core fact ${idx + 1}`}
+                          onClick={() => void handleDeleteCore(idx)}
+                        >
+                          <Trash2Icon aria-hidden="true" className="size-3 text-destructive" />
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {memorySubTab === "profile" && (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2 rounded-lg border border-border bg-card/40 px-3 py-2.5">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                  <Checkbox
+                    checked={useSharedProfile}
+                    disabled={updateBotMutation.isPending}
+                    onCheckedChange={(checked) => void handleToggleSharedProfile(checked === true)}
+                    data-testid="bot-shared-profile-toggle"
+                  />
+                  <span>Inherit shared profile</span>
+                </label>
+                <p className="text-[11px] leading-snug text-muted-foreground">
+                  {useSharedProfile
+                    ? "These durable facts are shared across all opted-in bots to prevent drift."
+                    : `Disabled for ${bot.name}. Re-enable to include shared profile facts in its frozen snapshot.`}
+                </p>
+              </div>
+
+              <div
+                data-testid="bot-profile-budget-meter"
+                className="flex flex-col gap-1.5 rounded-lg border border-border bg-card/40 px-3 py-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-foreground">Shared profile budget</span>
+                  <span className="font-mono text-muted-foreground">
+                    {sharedProfile.usage_percent}% — {sharedProfile.char_count.toLocaleString()} /{" "}
+                    {sharedProfile.char_limit.toLocaleString()} chars
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-all",
+                      meterBarClass(sharedProfile.usage_percent),
+                    )}
+                    style={{ width: `${Math.min(100, sharedProfile.usage_percent)}%` }}
+                  />
+                </div>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleSaveProfile(e)}
+                className="flex flex-col gap-2 rounded-lg border border-border bg-card/60 p-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    {editingProfileIdx !== null ? "Edit shared fact" : "Add shared fact"}
+                  </span>
+                  {editingProfileIdx !== null && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setEditingProfileIdx(null);
+                        setProfileInput("");
+                        setProfileError(null);
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                </div>
+                <Textarea
+                  value={profileInput}
+                  onChange={(e) => setProfileInput(e.target.value)}
+                  placeholder="User preference, tool stack, or org rule shared across bots…"
+                  rows={2}
+                  data-testid="bot-profile-input"
+                />
+                {profileError && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {profileError}
+                  </p>
+                )}
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    size="sm"
+                    loading={putSharedProfileMutation.isPending}
+                    data-testid="bot-profile-save"
+                  >
+                    {editingProfileIdx !== null ? "Update" : "Add shared fact"}
+                  </Button>
+                </div>
+              </form>
+
+              {sharedProfile.entries.length === 0 ? (
+                <p className="rounded-lg border border-border bg-card/40 px-3 py-2 text-xs text-muted-foreground">
+                  No shared profile facts saved yet.
+                </p>
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {sharedProfile.entries.map((item, idx) => (
+                    <li
+                      key={item}
+                      data-testid={`bot-profile-entry-${idx}`}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-border bg-card/60 px-3 py-2 text-xs"
+                    >
+                      <span className="min-w-0 whitespace-pre-wrap text-[11px] leading-snug text-foreground">
+                        {item}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`Edit shared fact ${idx + 1}`}
+                          onClick={() => {
+                            setEditingProfileIdx(idx);
+                            setProfileInput(item);
+                            setProfileError(null);
+                          }}
+                        >
+                          <PencilIcon aria-hidden="true" className="size-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`Delete shared fact ${idx + 1}`}
+                          onClick={() => void handleDeleteProfile(idx)}
+                        >
+                          <Trash2Icon aria-hidden="true" className="size-3 text-destructive" />
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {memorySubTab === "topics" && (
+            <div className="flex flex-col gap-3">
+              <form
+                onSubmit={(e) => void handleSaveMemory(e)}
+                className="flex flex-col gap-2 rounded-lg border border-border bg-card/60 p-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    {editingMemoryPath ? `Edit “${editingMemoryPath}”` : "Add memory entry"}
+                  </span>
+                  {editingMemoryPath && (
+                    <Button type="button" variant="ghost" size="xs" onClick={resetMemoryForm}>
+                      Cancel
+                    </Button>
+                  )}
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input
+                    value={memoryPathInput}
+                    onChange={(e) => setMemoryPathInput(e.target.value)}
+                    placeholder="Path (e.g. style_guide.md)"
+                    disabled={editingMemoryPath !== null}
+                    data-testid="bot-memory-path-input"
+                  />
+                  <Input
+                    value={memoryDescriptionInput}
+                    onChange={(e) => setMemoryDescriptionInput(e.target.value)}
+                    placeholder="Description (optional)"
+                    data-testid="bot-memory-description-input"
+                  />
+                </div>
+                <Textarea
+                  value={memoryContentInput}
+                  onChange={(e) => setMemoryContentInput(e.target.value)}
+                  placeholder="Durable fact, preference, or convention for this bot…"
+                  rows={2}
+                  data-testid="bot-memory-content-input"
+                />
+                {memoryError && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {memoryError}
+                  </p>
+                )}
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    size="sm"
+                    loading={putMemoryMutation.isPending}
+                    data-testid="bot-memory-save"
+                  >
+                    {editingMemoryPath ? "Update" : "Add entry"}
+                  </Button>
+                </div>
+              </form>
+
+              {memory.length === 0 ? (
+                <p className="rounded-lg border border-border bg-card/40 px-3 py-2 text-xs text-muted-foreground">
+                  No saved memories for {bot.name} yet.
+                </p>
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {memory.map((entry) => (
+                    <li
+                      key={entry.path}
+                      className="flex flex-col gap-1 rounded-lg border border-border bg-card/60 px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <span className="truncate font-mono text-[11px] font-medium text-foreground">
+                            {entry.path}
+                          </span>
+                          {entry.description && (
+                            <span className="truncate text-[11px] text-muted-foreground">
+                              {entry.description}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`Edit memory ${entry.path}`}
+                            onClick={() => startEditMemory(entry)}
+                          >
+                            <PencilIcon aria-hidden="true" className="size-3" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`Delete memory ${entry.path}`}
+                            onClick={() => void handleDeleteMemory(entry)}
+                          >
+                            <Trash2Icon aria-hidden="true" className="size-3 text-destructive" />
+                          </Button>
+                        </div>
+                      </div>
+                      <p className="whitespace-pre-wrap text-[11px] leading-snug text-muted-foreground">
+                        {entry.content}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
         </TabsContent>
 
