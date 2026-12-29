@@ -3,6 +3,7 @@ import {
   ArrowRightLeftIcon,
   ChevronDownIcon,
   Loader2Icon,
+  LockIcon,
   MessageSquarePlusIcon,
   PanelRightCloseIcon,
   PanelRightOpenIcon,
@@ -11,6 +12,7 @@ import {
   SendToBackIcon,
   ServerCrashIcon,
   SparklesIcon,
+  UnlockIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { BotActivityStrip } from "@/components/bots/BotActivityStrip";
@@ -36,7 +38,13 @@ import {
 import { useCanEdit } from "@/hooks/usePermissions";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useSession } from "@/hooks/useSession";
-import { useBot, useBotTemplates, useBots, useEnsureBotSession } from "@/hooks/useBots";
+import {
+  useBot,
+  useBotTemplates,
+  useBots,
+  useEnsureBotSession,
+  useSetBotSessionNoMemory,
+} from "@/hooks/useBots";
 import { useHosts } from "@/hooks/useHosts";
 import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import type { BotDetail, BotSummary } from "@/lib/botsApi";
@@ -379,6 +387,7 @@ export function BotsPage() {
   const { data: bots, isLoading: botsLoading, error: botsError } = useBots();
   const { data: templates } = useBotTemplates();
   const ensureSessionMutation = useEnsureBotSession();
+  const setNoMemoryMutation = useSetBotSessionNoMemory();
 
   const resolvedBotSummary = useMemo(() => {
     const list = bots ?? [];
@@ -411,6 +420,15 @@ export function BotsPage() {
     if (picked) return picked;
     return detail?.home_session?.id ?? bot.home_session_id ?? detail?.threads?.[0]?.id ?? null;
   }, [bot, detail, selectedSessionByBot]);
+
+  const activeSessionNoMemory = useMemo(() => {
+    if (!activeSessionId || !detail) return false;
+    if (detail.home_session?.id === activeSessionId) {
+      return Boolean(detail.home_session.no_memory);
+    }
+    const thread = detail.threads?.find((t) => t.id === activeSessionId);
+    return Boolean(thread?.no_memory);
+  }, [activeSessionId, detail]);
 
   const activeThreadLabel = useMemo(() => {
     if (!activeSessionId) return "Home Chat";
@@ -569,7 +587,7 @@ export function BotsPage() {
                 {bot.is_primary && (
                   <span
                     data-testid="bot-chief-of-staff-badge"
-                    className="hidden shrink-0 items-center gap-1 rounded-full border border-brand-accent/30 bg-brand-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-brand-accent sm:inline-flex"
+                    className="hidden shrink-0 items-center gap-1 rounded-full border border-brand-accent/30 bg-brand-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-brand-accent xl:inline-flex"
                   >
                     <SparklesIcon aria-hidden="true" className="size-2.5" />
                     Chief of Staff
@@ -658,6 +676,53 @@ export function BotsPage() {
               >
                 <PlusIcon aria-hidden="true" className="size-3.5" />
                 <span className="hidden sm:inline">New bot</span>
+              </Button>
+            )}
+            {activeSessionId && (
+              <Button
+                type="button"
+                variant={activeSessionNoMemory ? "secondary" : "ghost"}
+                size="sm"
+                loading={setNoMemoryMutation.isPending}
+                onClick={() => {
+                  const next = !activeSessionNoMemory;
+                  void setNoMemoryMutation
+                    .mutateAsync({ botId: bot.id, sessionId: activeSessionId, enabled: next })
+                    .then(() => {
+                      toast.success(
+                        next
+                          ? "Memory capture paused for this session."
+                          : "Memory capture resumed for this session.",
+                      );
+                    })
+                    .catch((err: unknown) => {
+                      toast.error(
+                        err instanceof Error ? err.message : "Failed to update session memory lock.",
+                      );
+                    });
+                }}
+                aria-pressed={activeSessionNoMemory}
+                data-testid="bot-no-memory-toggle"
+                className={cn(
+                  "h-7 gap-1 px-2 text-xs",
+                  activeSessionNoMemory
+                    ? "border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                title={
+                  activeSessionNoMemory
+                    ? "Memory capture & pre-flush paused for this session (click to resume)"
+                    : "Pause memory capture & pre-flush for this session"
+                }
+              >
+                {activeSessionNoMemory ? (
+                  <LockIcon aria-hidden="true" className="size-3.5" />
+                ) : (
+                  <UnlockIcon aria-hidden="true" className="size-3.5" />
+                )}
+                <span className="hidden lg:inline">
+                  {activeSessionNoMemory ? "No memory" : "Memory on"}
+                </span>
               </Button>
             )}
             <Button

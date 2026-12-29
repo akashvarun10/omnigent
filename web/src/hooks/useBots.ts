@@ -12,10 +12,13 @@ import {
   listBots,
   listBotTemplates,
   messageBot,
+  patchBotMemory,
   putBotCoreMemory,
   putBotMemory,
   putSharedBotProfile,
+  recallBotMemory,
   refreshBotSnapshot,
+  setBotSessionNoMemory,
   switchBotRuntime,
   updateBot,
   type BotDetail,
@@ -28,6 +31,7 @@ import {
   type EnsureBotSessionPayload,
   type HandoffBotSessionPayload,
   type MessageBotPayload,
+  type PatchBotMemoryPayload,
   type PutBotMemoryPayload,
   type PutCuratedMemoryPayload,
   type SwitchBotRuntimePayload,
@@ -267,6 +271,52 @@ export function useRefreshBotSnapshot() {
       refreshBotSnapshot(botId, sessionId),
     onSuccess: (_state, { botId }) => {
       void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function usePatchBotMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, payload }: { botId: string; payload: PatchBotMemoryPayload }) =>
+      patchBotMemory(botId, payload),
+    onSuccess: (_res, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function useRecallBotMemory() {
+  return useMutation({
+    mutationFn: ({
+      botId,
+      query,
+      include_projects,
+      limit,
+    }: {
+      botId: string;
+      query: string;
+      include_projects?: boolean;
+      limit?: number;
+    }) => recallBotMemory(botId, { query, include_projects, limit }),
+  });
+}
+
+export function useSetBotSessionNoMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      botId,
+      sessionId,
+      enabled,
+    }: {
+      botId: string;
+      sessionId: string;
+      enabled: boolean;
+    }) => setBotSessionNoMemory(botId, sessionId, enabled),
+    onSuccess: (_res, { botId }) => {
       void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
     },
   });

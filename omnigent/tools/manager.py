@@ -222,10 +222,12 @@ class ToolManager:
         from omnigent.tools.builtins.bots import (
             SysBotCreateTool,
             SysBotListTool,
+            SysBotMemoryPatchTool,
             SysBotMemoryReadTool,
             SysBotMemoryWriteTool,
             SysBotMessageTool,
             SysBotProjectContextTool,
+            SysBotRecallTool,
             SysBotUpdateTool,
         )
 
@@ -237,6 +239,8 @@ class ToolManager:
             SysBotProjectContextTool(),
             SysBotMemoryReadTool(),
             SysBotMemoryWriteTool(),
+            SysBotMemoryPatchTool(),
+            SysBotRecallTool(),
         ):
             self._tools[tool.name()] = tool
 

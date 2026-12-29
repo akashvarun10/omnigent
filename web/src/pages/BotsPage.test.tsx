@@ -80,6 +80,8 @@ vi.mock("@/hooks/useBots", () => ({
   usePutBotCoreMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
   usePutSharedBotProfile: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useRefreshBotSnapshot: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useRecallBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useSetBotSessionNoMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({

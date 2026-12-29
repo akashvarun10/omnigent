@@ -106,10 +106,12 @@ from omnigent.tools.builtins.async_inbox import (
 from omnigent.tools.builtins.bots import (
     SysBotCreateTool,
     SysBotListTool,
+    SysBotMemoryPatchTool,
     SysBotMemoryReadTool,
     SysBotMemoryWriteTool,
     SysBotMessageTool,
     SysBotProjectContextTool,
+    SysBotRecallTool,
     SysBotUpdateTool,
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
@@ -439,6 +441,8 @@ _BOT_TOOLS = frozenset(
         SysBotProjectContextTool.name(),
         SysBotMemoryReadTool.name(),
         SysBotMemoryWriteTool.name(),
+        SysBotMemoryPatchTool.name(),
+        SysBotRecallTool.name(),
     }
 )
 _UI_TOOLS = frozenset({UiOpenFileTool.name()})
@@ -9579,10 +9583,12 @@ async def execute_tool(
             from omnigent.runner.bots import (
                 execute_bot_create,
                 execute_bot_list,
+                execute_bot_memory_patch,
                 execute_bot_memory_read,
                 execute_bot_memory_write,
                 execute_bot_message,
                 execute_bot_project_context,
+                execute_bot_recall,
                 execute_bot_update,
             )
 
@@ -9594,6 +9600,8 @@ async def execute_tool(
                 SysBotProjectContextTool.name(): execute_bot_project_context,
                 SysBotMemoryReadTool.name(): execute_bot_memory_read,
                 SysBotMemoryWriteTool.name(): execute_bot_memory_write,
+                SysBotMemoryPatchTool.name(): execute_bot_memory_patch,
+                SysBotRecallTool.name(): execute_bot_recall,
             }[tool_name]
             output = await execute(args, server_client, conversation_id)
         elif tool_name in _SESSION_CREATE_TOOLS:
