@@ -4,9 +4,12 @@ import {
   deleteBot,
   deleteBotMemory,
   ensureBotSession,
+  exportBotMemory,
   getBot,
+  getBotMemoryMetrics,
   getBotProjectContext,
   handoffBotSession,
+  importBotMemory,
   listBotDreamRuns,
   listBotExchanges,
   listBotMemory,
@@ -31,6 +34,7 @@ import {
   type BotDreamRunRecord,
   type BotExchangeRecord,
   type BotMemoryEntry,
+  type BotMemoryMetrics,
   type BotProjectContextResponse,
   type BotSummary,
   type BotTemplate,
@@ -404,6 +408,48 @@ export function useUndoBotDreamRun() {
     onSuccess: (_run, { botId }) => {
       void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
       void queryClient.invalidateQueries({ queryKey: botDreamRunsQueryKey(botId) });
+    },
+  });
+}
+
+export function botMemoryMetricsQueryKey(botId: string) {
+  return ["bots", botId, "memory-metrics"] as const;
+}
+
+export function useBotMemoryMetrics(botId: string | undefined, enabled = true) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotMemoryMetrics>({
+    queryKey: botMemoryMetricsQueryKey(botId ?? ""),
+    queryFn: ({ signal }) => getBotMemoryMetrics(botId!, signal),
+    enabled: botsEnabled && Boolean(botId) && enabled,
+    staleTime: 10_000,
+    retry: (failureCount, error) => failureCount < 2 && isRetryableRequestError(error),
+  });
+}
+
+export function useExportBotMemory() {
+  return useMutation({
+    mutationFn: ({ botId, format }: { botId: string; format: "json" | "markdown" }) =>
+      exportBotMemory(botId, format),
+  });
+}
+
+export function useImportBotMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      botId,
+      bundle,
+      replaceExisting,
+    }: {
+      botId: string;
+      bundle: Record<string, unknown>;
+      replaceExisting?: boolean;
+    }) => importBotMemory(botId, { bundle, replace_existing: replaceExisting ?? false }),
+    onSuccess: (_res, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: botMemoryMetricsQueryKey(botId) });
     },
   });
 }

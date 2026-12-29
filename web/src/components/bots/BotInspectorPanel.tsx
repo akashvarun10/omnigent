@@ -17,6 +17,7 @@ import { CLAUDE_NATIVE_EFFORTS, PI_NATIVE_EFFORTS } from "@/components/HarnessCo
 import { BotActivityStrip } from "@/components/bots/BotActivityStrip";
 import { BOT_AVATAR_PRESETS, BOT_STATUS_VISUALS, BotAvatar } from "@/components/bots/BotAvatar";
 import { BotMemoryDreamLog } from "@/components/bots/BotMemoryDreamLog";
+import { BotMemoryObservabilityCard } from "@/components/bots/BotMemoryObservabilityCard";
 import { BotPlaybookReviewCard } from "@/components/bots/BotPlaybookReviewCard";
 import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
 import { Badge } from "@/components/ui/badge";
@@ -35,9 +36,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import {
   useBotDreamRuns,
+  useBotMemoryMetrics,
   useBots,
   useDeleteBot,
   useDeleteBotMemory,
+  useExportBotMemory,
+  useImportBotMemory,
   usePinBotMemory,
   usePutBotCoreMemory,
   usePutBotMemory,
@@ -57,6 +61,7 @@ import type {
   BotCuratedMemoryState,
   BotDetail,
   BotExecutionMode,
+  BotHindsightRecallMode,
   BotMemoryEntry,
   BotRecallResponse,
   BotSummary,
@@ -138,6 +143,7 @@ export function BotInspectorPanel({
   const useSharedProfile = bot.use_shared_profile ?? true;
   const playbookWriteApproval = bot.playbook_write_approval ?? true;
   const dreamEnabled = bot.dream_enabled ?? true;
+  const hindsightRecallMode: BotHindsightRecallMode = bot.hindsight_recall_mode ?? "off";
 
   const topicEntries = useMemo(
     () => memory.filter((entry) => entry.kind !== "playbook"),
@@ -170,7 +176,8 @@ export function BotInspectorPanel({
   const projectsQuery = useProjects({ enabled: tab === "setup" });
   const agentsQuery = useAvailableAgents({ enabled: tab === "setup" });
   const hostsQuery = useHosts({ enabled: tab === "setup" });
-  const dreamRunsQuery = useBotDreamRuns(bot.id, tab === "memory" && memorySubTab === "dream");
+  const dreamRunsQuery = useBotDreamRuns(bot.id, tab === "memory");
+  const memoryMetricsQuery = useBotMemoryMetrics(bot.id, tab === "memory");
 
   const updateBotMutation = useUpdateBot();
   const deleteBotMutation = useDeleteBot();
@@ -181,6 +188,8 @@ export function BotInspectorPanel({
   const refreshSnapshotMutation = useRefreshBotSnapshot();
   const triggerDreamMutation = useTriggerBotDream();
   const undoDreamRunMutation = useUndoBotDreamRun();
+  const exportMemoryMutation = useExportBotMemory();
+  const importMemoryMutation = useImportBotMemory();
   const [undoingDreamRunId, setUndoingDreamRunId] = useState<string | null>(null);
   const recallMutation = useRecallBotMemory();
   const reviewPlaybookMutation = useReviewBotPlaybook();
@@ -1512,6 +1521,123 @@ export function BotInspectorPanel({
               </div>
             )}
           </div>
+
+          <BotMemoryObservabilityCard
+            metrics={
+              memoryMetricsQuery.data ?? {
+                bot_id: bot.id,
+                core_memory: {
+                  count: coreMemory.entries.length,
+                  char_count: coreMemory.char_count,
+                  char_limit: coreMemory.char_limit,
+                  usage_percent: coreMemory.usage_percent,
+                },
+                shared_profile: {
+                  enabled: useSharedProfile,
+                  count: sharedProfile.entries.length,
+                  char_count: sharedProfile.char_count,
+                  char_limit: sharedProfile.char_limit,
+                  usage_percent: sharedProfile.usage_percent,
+                },
+                entries: {
+                  total: memory.length,
+                  active: memory.filter((e) => (e.status ?? "active") === "active").length,
+                  staged: memory.filter((e) => e.status === "staged").length,
+                  archived: memory.filter((e) => e.status === "archived").length,
+                  pinned: memory.filter((e) => Boolean(e.pinned)).length,
+                  playbooks: memory.filter((e) => e.kind === "playbook").length,
+                  working: memory.filter((e) => e.kind === "working").length,
+                },
+                snapshot: {
+                  session_id: snapshot?.session_id ?? bot.home_session_id,
+                  frozen_at: snapshot?.frozen_at ?? null,
+                  stale: snapshot?.stale ?? false,
+                  prefix_cached: Boolean(snapshot?.frozen_at) && !snapshot?.stale,
+                },
+                dream: {
+                  enabled: dreamEnabled,
+                  total_runs: dreamRunsQuery.data?.length ?? 0,
+                  total_mutations:
+                    dreamRunsQuery.data?.reduce((acc, r) => acc + r.mutations.length, 0) ?? 0,
+                  total_undos:
+                    dreamRunsQuery.data?.filter((r) => r.undone_at !== null).length ?? 0,
+                  last_run_at: dreamRunsQuery.data?.[0]?.finished_at ?? null,
+                },
+                provider: {
+                  provider: "local",
+                  hindsight_available: false,
+                  recall_mode: hindsightRecallMode,
+                  bank_id: "",
+                },
+              }
+            }
+            recallMode={hindsightRecallMode}
+            isUpdatingMode={updateBotMutation.isPending}
+            isExporting={exportMemoryMutation.isPending}
+            isImporting={importMemoryMutation.isPending}
+            onChangeRecallMode={(mode) => {
+              void updateBotMutation
+                .mutateAsync({ botId: bot.id, payload: { hindsight_recall_mode: mode } })
+                .then(() => toast.success(`Hindsight recall mode set to ${mode}.`))
+                .catch((err: unknown) =>
+                  toast.error(
+                    err instanceof Error ? err.message : "Could not update recall mode.",
+                  ),
+                );
+            }}
+            onExport={(format) => {
+              void exportMemoryMutation
+                .mutateAsync({ botId: bot.id, format })
+                .then((res) => {
+                  const content =
+                    res.format === "markdown"
+                      ? (res.markdown ?? "")
+                      : JSON.stringify(res.bundle ?? {}, null, 2);
+                  const mime = res.format === "markdown" ? "text/markdown" : "application/json";
+                  const blob = new Blob([content], { type: mime });
+                  const url = URL.createObjectURL(blob);
+                  const anchor = document.createElement("a");
+                  anchor.href = url;
+                  anchor.download = res.filename;
+                  anchor.click();
+                  URL.revokeObjectURL(url);
+                  toast.success(`Exported ${res.filename}`);
+                })
+                .catch((err: unknown) =>
+                  toast.error(err instanceof Error ? err.message : "Export failed."),
+                );
+            }}
+            onImportJsonText={(jsonText) => {
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(jsonText);
+              } catch {
+                toast.error("Invalid JSON file.");
+                return;
+              }
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                toast.error("Import file must contain a JSON object.");
+                return;
+              }
+              const obj = parsed as Record<string, unknown>;
+              const bundle =
+                obj.bundle && typeof obj.bundle === "object" && !Array.isArray(obj.bundle)
+                  ? (obj.bundle as Record<string, unknown>)
+                  : obj;
+              void importMemoryMutation
+                .mutateAsync({ botId: bot.id, bundle })
+                .then((res) => {
+                  const total =
+                    res.imported_core + res.imported_profile + res.imported_entries;
+                  const skippedSuffix =
+                    res.skipped.length > 0 ? ` (${res.skipped.length} skipped by guard)` : "";
+                  toast.success(`Imported ${total} item(s)${skippedSuffix}.`);
+                })
+                .catch((err: unknown) =>
+                  toast.error(err instanceof Error ? err.message : "Import failed."),
+                );
+            }}
+          />
         </TabsContent>
 
         {/* ROUTINES */}

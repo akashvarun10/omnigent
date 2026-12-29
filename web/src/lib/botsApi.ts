@@ -7,6 +7,8 @@ export type BotExecutionMode = "local" | "auto" | "cloud";
 
 export type BotContextMode = "none" | "status" | "transcript";
 
+export type BotHindsightRecallMode = "off" | "tools" | "prefetch" | "hybrid";
+
 export type BotExchangeKind =
   "bot_to_bot" | "bot_to_project" | "bot_to_session" | "session_to_bot" | "runtime_switch";
 
@@ -38,6 +40,7 @@ export interface BotRecord {
   use_shared_profile?: boolean;
   playbook_write_approval?: boolean;
   dream_enabled?: boolean;
+  hindsight_recall_mode?: BotHindsightRecallMode;
   created_by_bot_id: string | null;
   created_at: number;
   updated_at: number;
@@ -230,6 +233,7 @@ export interface UpdateBotPayload {
   use_shared_profile?: boolean;
   playbook_write_approval?: boolean;
   dream_enabled?: boolean;
+  hindsight_recall_mode?: BotHindsightRecallMode;
   sync_active_session?: boolean;
 }
 
@@ -707,4 +711,96 @@ export async function undoBotDreamRun(botId: string, runId: string): Promise<Bot
   );
   const body = await readJsonOrThrow<{ run: BotDreamRunRecord }>(res);
   return body.run;
+}
+
+export interface BotMemoryMetrics {
+  bot_id: string;
+  core_memory: {
+    count: number;
+    char_count: number;
+    char_limit: number;
+    usage_percent: number;
+  };
+  shared_profile: {
+    enabled: boolean;
+    count: number;
+    char_count: number;
+    char_limit: number;
+    usage_percent: number;
+  };
+  entries: {
+    total: number;
+    active: number;
+    staged: number;
+    archived: number;
+    pinned: number;
+    playbooks: number;
+    working: number;
+  };
+  snapshot: {
+    session_id: string | null;
+    frozen_at: number | null;
+    stale: boolean;
+    prefix_cached: boolean;
+  };
+  dream: {
+    enabled: boolean;
+    total_runs: number;
+    total_mutations: number;
+    total_undos: number;
+    last_run_at: number | null;
+  };
+  provider: {
+    provider: "local" | "hindsight";
+    hindsight_available: boolean;
+    recall_mode: BotHindsightRecallMode;
+    bank_id: string;
+  };
+}
+
+export interface BotMemoryExportResponse {
+  format: "json" | "markdown";
+  filename: string;
+  bundle?: Record<string, unknown>;
+  markdown?: string;
+}
+
+export interface BotMemoryImportResult {
+  imported_core: number;
+  imported_profile: number;
+  imported_entries: number;
+  skipped: { target: string; reason: string }[];
+}
+
+export async function getBotMemoryMetrics(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<BotMemoryMetrics> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/memory/metrics`,
+    signal ? { signal } : undefined,
+  );
+  return readJsonOrThrow<BotMemoryMetrics>(res);
+}
+
+export async function exportBotMemory(
+  botId: string,
+  format: "json" | "markdown" = "json",
+): Promise<BotMemoryExportResponse> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/memory/export?format=${encodeURIComponent(format)}`,
+  );
+  return readJsonOrThrow<BotMemoryExportResponse>(res);
+}
+
+export async function importBotMemory(
+  botId: string,
+  payload: { bundle: Record<string, unknown>; replace_existing?: boolean },
+): Promise<BotMemoryImportResult> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotMemoryImportResult>(res);
 }

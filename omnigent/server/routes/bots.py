@@ -45,6 +45,7 @@ from omnigent.server.bot_memory_guard import (
     curated_usage_percent,
     parse_curated_entries,
 )
+from omnigent.server.bot_memory_provider import BotMemoryProvider, HindsightRecallMode
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS, reject_proactive_agent_id
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._session_create_validation import validate_session_agent
@@ -76,6 +77,7 @@ from omnigent.stores.bot_store import (
     BotMemoryEntry,
     BotRecord,
     BotStore,
+    render_bot_memory_markdown,
 )
 from omnigent.stores.conversation_store import (
     BOT_ID_LABEL_KEY,
@@ -154,7 +156,17 @@ class BotUpdateRequest(BaseModel):
     use_shared_profile: bool | None = None
     playbook_write_approval: bool | None = None
     dream_enabled: bool | None = None
+    hindsight_recall_mode: HindsightRecallMode | None = None
     sync_active_session: bool = True
+
+
+class BotMemoryImportRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/memory/import``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    bundle: dict[str, Any]
+    replace_existing: bool = False
 
 
 class BotEnsureSessionRequest(BaseModel):
@@ -1286,6 +1298,7 @@ def create_bots_router(
             "use_shared_profile",
             "playbook_write_approval",
             "dream_enabled",
+            "hindsight_recall_mode",
         ):
             if non_null_field in fields_set:
                 value = getattr(body, non_null_field)
@@ -2504,5 +2517,124 @@ def create_bots_router(
                 code=ErrorCode.NOT_FOUND,
             )
         return {"run": undone.model_dump()}
+
+    # ── 15. Export, Import & Observability Metrics (Phase 4) ─────
+
+    memory_provider = BotMemoryProvider()
+
+    @router.get("/bots/{bot_id}/memory/export")
+    async def export_bot_memory(
+        request: Request,
+        bot_id: str,
+        format: Literal["json", "markdown"] = Query(default="json"),
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        bundle = await asyncio.to_thread(bot_store.export_bot_memory_bundle, user_id, bot.id)
+        if format == "markdown":
+            return {
+                "format": "markdown",
+                "filename": f"{bot.slug}-memory.md",
+                "markdown": render_bot_memory_markdown(bundle),
+            }
+        return {
+            "format": "json",
+            "filename": f"{bot.slug}-memory.json",
+            "bundle": bundle,
+        }
+
+    @router.post("/bots/{bot_id}/memory/import")
+    async def import_bot_memory(
+        request: Request,
+        bot_id: str,
+        body: BotMemoryImportRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        return await asyncio.to_thread(
+            bot_store.import_bot_memory_bundle,
+            user_id,
+            bot.id,
+            body.bundle,
+            replace_existing=body.replace_existing,
+        )
+
+    @router.get("/bots/{bot_id}/memory/metrics")
+    async def get_bot_memory_metrics(
+        request: Request,
+        bot_id: str,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+
+        def _collect_metrics() -> dict[str, Any]:
+            core = bot_store.get_core_memory_readonly(user_id, bot.id)
+            profile = bot_store.get_shared_profile_readonly(user_id)
+            entries = bot_store.list_memory_readonly(user_id, bot.id)
+            dream_runs = bot_store.list_dream_runs(user_id, bot.id, limit=30)
+
+            core_chars = curated_char_count(core.entries)
+            profile_chars = curated_char_count(profile.entries)
+
+            snap = (
+                bot_store.get_session_snapshot_readonly(user_id, bot.home_session_id)
+                if bot.home_session_id
+                else None
+            )
+            snap_stale = (
+                compute_snapshot_stale(
+                    snap,
+                    core=core,
+                    shared_profile=profile if bot.use_shared_profile else None,
+                    entries=entries,
+                    use_shared_profile=bot.use_shared_profile,
+                )
+                if snap is not None
+                else False
+            )
+
+            return {
+                "bot_id": bot.id,
+                "core_memory": {
+                    "count": len(core.entries),
+                    "char_count": core_chars,
+                    "char_limit": BOT_CORE_CHAR_LIMIT,
+                    "usage_percent": curated_usage_percent(core_chars, BOT_CORE_CHAR_LIMIT),
+                },
+                "shared_profile": {
+                    "enabled": bot.use_shared_profile,
+                    "count": len(profile.entries),
+                    "char_count": profile_chars,
+                    "char_limit": SHARED_PROFILE_CHAR_LIMIT,
+                    "usage_percent": curated_usage_percent(
+                        profile_chars, SHARED_PROFILE_CHAR_LIMIT
+                    ),
+                },
+                "entries": {
+                    "total": len(entries),
+                    "active": sum(1 for e in entries if e.status == "active"),
+                    "staged": sum(1 for e in entries if e.status == "staged"),
+                    "archived": sum(1 for e in entries if e.status == "archived"),
+                    "pinned": sum(1 for e in entries if e.pinned),
+                    "playbooks": sum(1 for e in entries if e.kind == "playbook"),
+                    "working": sum(1 for e in entries if e.kind == "working"),
+                },
+                "snapshot": {
+                    "session_id": bot.home_session_id,
+                    "frozen_at": snap.frozen_at if snap is not None else None,
+                    "stale": snap_stale,
+                    "prefix_cached": snap is not None and not snap_stale,
+                },
+                "dream": {
+                    "enabled": bot.dream_enabled,
+                    "total_runs": len(dream_runs),
+                    "total_mutations": sum(len(r.mutations) for r in dream_runs),
+                    "total_undos": sum(1 for r in dream_runs if r.undone_at is not None),
+                    "last_run_at": dream_runs[0].finished_at if dream_runs else None,
+                },
+                "provider": memory_provider.status(user_id, bot.id, bot.hindsight_recall_mode),
+            }
+
+        return await asyncio.to_thread(_collect_metrics)
 
     return router

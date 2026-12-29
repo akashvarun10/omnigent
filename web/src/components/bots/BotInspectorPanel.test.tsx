@@ -19,6 +19,23 @@ const pinMemoryMutateMock = vi.fn();
 const undoMemoryMutateMock = vi.fn();
 const triggerDreamMutateMock = vi.fn();
 const undoDreamMutateMock = vi.fn();
+const exportMemoryMutateMock = vi.fn();
+const importMemoryMutateMock = vi.fn();
+
+const memoryMetricsFixture = {
+  bot_id: "bot_jarvis",
+  core_memory: { count: 1, char_count: 35, char_limit: 2200, usage_percent: 2 },
+  shared_profile: { enabled: true, count: 1, char_count: 22, char_limit: 1400, usage_percent: 2 },
+  entries: { total: 1, active: 1, staged: 0, archived: 0, pinned: 0, playbooks: 0, working: 0 },
+  snapshot: { session_id: "sess_home_1", frozen_at: 1700000000, stale: false, prefix_cached: true },
+  dream: { enabled: true, total_runs: 1, total_mutations: 1, total_undos: 0, last_run_at: 1700000002 },
+  provider: {
+    provider: "local" as const,
+    hindsight_available: false,
+    recall_mode: "off" as const,
+    bank_id: "omnigent-w0-bot_local_bot_jarvis-1234567890",
+  },
+};
 
 const dreamRunsFixture = [
   {
@@ -60,6 +77,9 @@ vi.mock("@/hooks/useBots", () => ({
   useBotDreamRuns: () => ({ data: dreamRunsFixture, isLoading: false }),
   useTriggerBotDream: () => ({ mutateAsync: triggerDreamMutateMock, isPending: false }),
   useUndoBotDreamRun: () => ({ mutateAsync: undoDreamMutateMock, isPending: false }),
+  useBotMemoryMetrics: () => ({ data: memoryMetricsFixture, isLoading: false }),
+  useExportBotMemory: () => ({ mutateAsync: exportMemoryMutateMock, isPending: false }),
+  useImportBotMemory: () => ({ mutateAsync: importMemoryMutateMock, isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({
@@ -350,5 +370,34 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
         runId: "drm_1",
       });
     });
+  });
+
+  it("renders memory observability metrics and triggers JSON export", async () => {
+    const user = userEvent.setup();
+    exportMemoryMutateMock.mockResolvedValueOnce({
+      format: "json",
+      filename: "jarvis-memory.json",
+      bundle: { version: "bots.memory.v2" },
+    });
+    const createObjectURLSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
+    const revokeObjectURLSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    renderInspector(baseDetail);
+    await user.click(screen.getByRole("tab", { name: /memory/i }));
+
+    expect(screen.getByTestId("bot-memory-observability-card")).toBeInTheDocument();
+    expect(screen.getByTestId("bot-memory-metrics-grid")).toHaveTextContent("Prefix cached");
+    expect(screen.getByTestId("bot-memory-provider-badge")).toHaveTextContent("Local SQLite");
+
+    await user.click(screen.getByTestId("bot-memory-export-json"));
+    await waitFor(() => {
+      expect(exportMemoryMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        format: "json",
+      });
+    });
+
+    createObjectURLSpy.mockRestore();
+    revokeObjectURLSpy.mockRestore();
   });
 });
