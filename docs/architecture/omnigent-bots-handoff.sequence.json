@@ -1,0 +1,214 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Bots 3-Way Handoff & Runtime Switch",
+    "locale": "en",
+    "output": "omnigent-bots-handoff.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/akashvarun10/omnigent",
+      "provider": "github",
+      "link_mode": "web",
+      "revision": "295496b97ff26bed9323f6d3227babad362ae615"
+    }
+  },
+  "participants": [
+    {
+      "id": "user",
+      "type": "external",
+      "label": "User",
+      "sublabel": "Web / Desktop / Mobile",
+      "sources": [
+        { "path": "web/src/pages/BotsPage.tsx", "line": 376, "label": "BotsPage" }
+      ]
+    },
+    {
+      "id": "jarvis",
+      "type": "frontend",
+      "label": "Jarvis Bot",
+      "sublabel": "Primary · Claude Code",
+      "sources": [
+        { "path": "omnigent/stores/bot_store.py", "line": 557, "label": "BotStore" }
+      ]
+    },
+    {
+      "id": "api",
+      "type": "security",
+      "label": "/v1/bots API",
+      "sublabel": "Trusted control plane",
+      "sources": [
+        { "path": "omnigent/server/routes/bots.py", "line": 465, "label": "create_bots_router" }
+      ]
+    },
+    {
+      "id": "store",
+      "type": "database",
+      "label": "BotStore",
+      "sublabel": "preferences + chat.db",
+      "sources": [
+        { "path": "omnigent/stores/bot_store.py", "line": 1097, "label": "open_bot_store" }
+      ]
+    },
+    {
+      "id": "spec",
+      "type": "cloud",
+      "label": "Specialist Bot",
+      "sublabel": "Codex / AGY / Pi",
+      "sources": [
+        { "path": "omnigent/server/bot_context.py", "line": 219, "label": "delegation_envelope" }
+      ]
+    }
+  ],
+  "segments": [
+    { "from": 150, "to": 355, "label": "1. Bot-to-Bot Delegation" },
+    { "from": 375, "to": 545, "label": "2. Cross-Harness Switch" },
+    { "from": 565, "to": 695, "label": "3. Session Handoff & Reset" }
+  ],
+  "messages": [
+    {
+      "id": "user_prompt",
+      "from": "user",
+      "to": "jarvis",
+      "y": 175,
+      "label": "Ask to audit auth PR",
+      "variant": "default",
+      "citations": [
+        { "path": "web/src/pages/BotsPage.tsx", "line": 376, "label": "BotsPage" }
+      ]
+    },
+    {
+      "id": "delegate_call",
+      "from": "jarvis",
+      "to": "api",
+      "y": 210,
+      "label": "sys_bot_message(code-reviewer)",
+      "variant": "emphasis",
+      "note": "Server checks source session, allowlist, hop_depth <= 2, 30/hr cap",
+      "citations": [
+        { "path": "omnigent/server/bot_context.py", "line": 436, "label": "validate_bot_hop" }
+      ]
+    },
+    {
+      "id": "record_exchange",
+      "from": "api",
+      "to": "store",
+      "y": 268,
+      "label": "Log exchange + fetch digest",
+      "variant": "default",
+      "citations": [
+        { "path": "omnigent/server/bot_context.py", "line": 266, "label": "project_digest" }
+      ]
+    },
+    {
+      "id": "dispatch_env",
+      "from": "api",
+      "to": "spec",
+      "y": 302,
+      "label": "Deliver <omnigent_bot_envelope>",
+      "variant": "security",
+      "note": "Defangs closing tags; offline returns runner_unavailable",
+      "citations": [
+        { "path": "omnigent/server/bot_context.py", "line": 219, "label": "delegation_envelope" }
+      ]
+    },
+    {
+      "id": "switch_req",
+      "from": "user",
+      "to": "api",
+      "y": 400,
+      "label": "POST /switch-runtime (Codex)",
+      "variant": "emphasis",
+      "note": "Same-harness patches live; cross-harness builds 8k/32k handoff",
+      "citations": [
+        { "path": "omnigent/server/session_handoff.py", "line": 497, "label": "build_handoff_prompt" }
+      ]
+    },
+    {
+      "id": "rebind_home",
+      "from": "api",
+      "to": "store",
+      "y": 462,
+      "label": "Rebind home_session_id",
+      "variant": "default",
+      "citations": [
+        { "path": "omnigent/stores/bot_store.py", "line": 557, "label": "BotStore" }
+      ]
+    },
+    {
+      "id": "start_target",
+      "from": "api",
+      "to": "spec",
+      "y": 498,
+      "label": "Seed new session w/ context",
+      "variant": "dashed",
+      "citations": [
+        { "path": "omnigent/server/routes/bots.py", "line": 1216, "label": "switch-runtime" }
+      ]
+    },
+    {
+      "id": "switch_ok",
+      "from": "api",
+      "to": "user",
+      "y": 530,
+      "label": "201 switched (memory kept)",
+      "variant": "return",
+      "citations": [
+        { "path": "omnigent/server/routes/bots.py", "line": 1216, "label": "switch-runtime" }
+      ]
+    },
+    {
+      "id": "session_to_bot",
+      "from": "user",
+      "to": "api",
+      "y": 592,
+      "label": "POST /handoff-session (to Bot)",
+      "variant": "emphasis",
+      "citations": [
+        { "path": "web/src/shell/HandoffSessionDialog.tsx", "line": 156, "label": "HandoffSessionDialog" }
+      ]
+    },
+    {
+      "id": "deliver_handoff",
+      "from": "api",
+      "to": "jarvis",
+      "y": 630,
+      "label": "Send recap + reset hop_depth=0",
+      "variant": "return",
+      "note": "New human turn resets hop counter to prevent sticky limits",
+      "citations": [
+        { "path": "omnigent/server/routes/bots.py", "line": 1584, "label": "handoff-session" }
+      ]
+    }
+  ],
+  "activations": [
+    { "participant": "jarvis", "from": 175, "to": 220, "type": "frontend" },
+    { "participant": "api", "from": 210, "to": 312, "type": "security" },
+    { "participant": "store", "from": 265, "to": 280, "type": "database" },
+    { "participant": "spec", "from": 300, "to": 340, "type": "cloud" },
+    { "participant": "api", "from": 400, "to": 535, "type": "security" },
+    { "participant": "store", "from": 459, "to": 476, "type": "database" },
+    { "participant": "spec", "from": 495, "to": 522, "type": "cloud" },
+    { "participant": "api", "from": 592, "to": 640, "type": "security" }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "Prompt-Injection Hardening",
+      "items": [
+        "Delegation payloads are framed as untrusted data inside <omnigent_bot_envelope>.",
+        "Closing tags and triple backticks are defanged server-side before delivery.",
+        "Project digests expose only safe keys (never raw project.config secrets)."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Zero-Loss Identity",
+      "items": [
+        "Bot ID, slug, memory, routines, and linked projects survive harness switches.",
+        "Source sessions remain untouched on handoff (non-destructive).",
+        "Offline runners record runner_unavailable cleanly instead of returning HTTP 500."
+      ]
+    }
+  ]
+}

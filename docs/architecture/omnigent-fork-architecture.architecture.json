@@ -1,0 +1,313 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Omnigent Fork Runtime Architecture (Bots, Kanban, Handoff & Local/Cloud)",
+    "locale": "en",
+    "output": "omnigent-fork-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/akashvarun10/omnigent",
+      "provider": "github",
+      "link_mode": "web",
+      "revision": "295496b97ff26bed9323f6d3227babad362ae615"
+    }
+  },
+  "layout": {
+    "mode": "grid",
+    "cols": 4
+  },
+  "components": [
+    {
+      "id": "web_bots",
+      "type": "frontend",
+      "icon": "bot",
+      "label": "Bots & Jarvis UI",
+      "sublabel": "Grok/Craft workspace + inspector",
+      "detail": "BotsPage (/bots, /bots/:botId), Sidebar Bots roster with pinned Jarvis and + Create bot, CreateBotDialog, BotRuntimeSwitchDialog, BotMessageDialog, and BotInspectorPanel.",
+      "sources": [
+        { "path": "web/src/pages/BotsPage.tsx", "line": 376, "label": "BotsPage" },
+        { "path": "web/src/shell/Sidebar.tsx", "line": 2361, "label": "BotsSidebarRoster" }
+      ],
+      "row": 0,
+      "col": 0
+    },
+    {
+      "id": "web_shell",
+      "type": "frontend",
+      "icon": "frontend",
+      "label": "Kanban, Handoff & Usage UI",
+      "sublabel": "Board, race, annotate, checkpoints",
+      "detail": "Collapsible Sidebar Kanban (Needs Attention/Working open, Done/To-Do folded), ProjectKanbanBoard, HandoffSessionDialog (Agent session | Bot), HarnessUsageDashboard, RaceHarnessesDialog, ImageAnnotatorDialog, WorktreeCheckpointButton, and quota auto-continue.",
+      "sources": [
+        { "path": "web/src/projectHome/ProjectKanbanBoard.tsx", "line": 202, "label": "ProjectKanbanBoard" },
+        { "path": "web/src/shell/HandoffSessionDialog.tsx", "line": 156, "label": "HandoffSessionDialog" },
+        { "path": "web/src/components/HarnessUsageDashboard.tsx", "line": 358, "label": "HarnessUsageDashboard" }
+      ],
+      "row": 1,
+      "col": 0
+    },
+    {
+      "id": "api_server",
+      "type": "backend",
+      "icon": "server",
+      "label": "FastAPI Server & Auth",
+      "sublabel": "omnigent/server/app.py",
+      "detail": "Serves SPA web UI and /v1 REST + WebSocket APIs. Registers bots capability, _RejectAgentBrowserMiddleware, require_user, and require_private_bound_source guards.",
+      "sources": [
+        { "path": "omnigent/server/app.py", "line": 3226, "label": "open_bot_store" },
+        { "path": "omnigent/server/app.py", "line": 5655, "label": "info.bots" }
+      ],
+      "row": 0,
+      "col": 1
+    },
+    {
+      "id": "bots_ctrl",
+      "type": "security",
+      "icon": "lock",
+      "label": "Bots Control Plane",
+      "sublabel": "Provenance, hop caps & envelopes",
+      "detail": "13 /v1/bots endpoints enforcing server-derived provenance, hop-depth <= 2, 30/hr rate cap, defanged <omnigent_bot_envelope>, sanitized project digest allowlist, and reserved omnigent.bot.* label protection.",
+      "sources": [
+        { "path": "omnigent/server/routes/bots.py", "line": 465, "label": "create_bots_router" },
+        { "path": "omnigent/server/bot_context.py", "line": 219, "label": "delegation_envelope" },
+        { "path": "omnigent/server/bot_context.py", "line": 436, "label": "validate_bot_hop" }
+      ],
+      "row": 1,
+      "col": 1
+    },
+    {
+      "id": "session_ctrl",
+      "type": "backend",
+      "icon": "sync",
+      "label": "Handoff, Usage & Checkpoints",
+      "sublabel": "Sessions, snapshots & dictation API",
+      "detail": "Handles Orca-style POST /v1/sessions/{id}/handoff (status 8k / transcript 32k), GET /v1/harness-usage, POST/GET/restore /v1/sessions/{id}/checkpoints, and /v1/dictation.",
+      "sources": [
+        { "path": "omnigent/server/session_handoff.py", "line": 497, "label": "build_handoff_prompt" },
+        { "path": "omnigent/server/routes/harness_usage.py", "line": 552, "label": "harness-usage" },
+        { "path": "omnigent/server/routes/checkpoints.py", "line": 71, "label": "checkpoints" }
+      ],
+      "row": 2,
+      "col": 1
+    },
+    {
+      "id": "chat_db",
+      "type": "database",
+      "icon": "database",
+      "label": "Existing chat.db (SQLite)",
+      "sublabel": "Zero migrations; sessions intact",
+      "detail": "Stores existing conversations, items, and projects unchanged from upstream. Bots metadata lives isolated in preferences rows (bots.v1.*) with row-level locking.",
+      "sources": [
+        { "path": "omnigent/stores/bot_store.py", "line": 557, "label": "BotStore" },
+        { "path": "omnigent/stores/conversation_store/sqlalchemy_store.py", "line": 11139, "label": "fork label guard" }
+      ],
+      "row": 0,
+      "col": 2
+    },
+    {
+      "id": "git_refs",
+      "type": "database",
+      "icon": "bucket",
+      "label": "Hidden Git Checkpoints",
+      "sublabel": "refs/omnigent/checkpoints/*",
+      "detail": "Non-destructive git worktree snapshots stored under hidden refs so user branches and commits are never rewritten.",
+      "sources": [
+        { "path": "omnigent/server/worktree_checkpoints.py", "line": 29, "label": "worktree_checkpoints" }
+      ],
+      "row": 0,
+      "col": 3
+    },
+    {
+      "id": "runner_relay",
+      "type": "backend",
+      "icon": "tool",
+      "label": "Runner & sys_bot_* Relay",
+      "sublabel": "Tool dispatch + BotInstructions",
+      "detail": "Relays the 7 sys_bot_* tools back to /v1/bots with ORCHESTRATION_SOURCE_HEADER and injects BotInstructionsProvider into native CLIs and SDK/ACP runtimes.",
+      "sources": [
+        { "path": "omnigent/runner/tool_dispatch.py", "line": 433, "label": "_BOT_TOOLS" },
+        { "path": "omnigent/tools/builtins/bots.py", "line": 368, "label": "BOT_TOOL_NAMES" }
+      ],
+      "row": 1,
+      "col": 2
+    },
+    {
+      "id": "local_harnesses",
+      "type": "external",
+      "icon": "terminal",
+      "label": "Local Harnesses + Dictation",
+      "sublabel": "Claude Code, Pi, GGUF STT",
+      "detail": "Claude Code and Pi always run locally on user hardware (no subscription cloud offload). Cohere Transcribe 2 Nano runs locally via ctypes transcribe.cpp GGUF.",
+      "sources": [
+        { "path": "omnigent/server/dictation_gguf.py", "line": 211, "label": "GgufDictationEngine" }
+      ],
+      "row": 1,
+      "col": 3
+    },
+    {
+      "id": "cloud_harnesses",
+      "type": "cloud",
+      "icon": "cloud",
+      "label": "Codex & AGY (Local / Cloud)",
+      "sublabel": "Auto offload + Ask/Auto/Turbo",
+      "detail": "Codex and Antigravity support on-demand Local, Auto (CPU-aware), and Cloud execution offload. Antigravity adds Ask, Auto, and Turbo permission presets.",
+      "sources": [
+        { "path": "omnigent/harnesses/antigravity_native/bridge.py", "line": 1, "label": "agy bridge" }
+      ],
+      "row": 2,
+      "col": 3
+    }
+  ],
+  "boundaries": [
+    {
+      "id": "control_plane",
+      "kind": "security-group",
+      "label": "Trusted Server Control Plane",
+      "wraps": ["api_server", "bots_ctrl", "session_ctrl"]
+    },
+    {
+      "id": "local_state",
+      "kind": "region",
+      "label": "Local State (~/.omnigent & Git)",
+      "wraps": ["chat_db", "git_refs"]
+    },
+    {
+      "id": "execution_plane",
+      "kind": "region",
+      "label": "Agent Execution & Harnesses",
+      "wraps": ["runner_relay", "local_harnesses", "cloud_harnesses"]
+    }
+  ],
+  "connections": [
+    {
+      "id": "ui_bots_api",
+      "from": "web_bots",
+      "to": "api_server",
+      "label": "REST /v1/bots + WS",
+      "variant": "emphasis",
+      "citations": [
+        { "path": "web/src/lib/botsApi.ts", "line": 295, "label": "listBots" }
+      ]
+    },
+    {
+      "id": "ui_shell_api",
+      "from": "web_shell",
+      "to": "session_ctrl",
+      "label": "Handoff, usage, checkpoints",
+      "variant": "emphasis",
+      "citations": [
+        { "path": "omnigent/server/routes/harness_usage.py", "line": 552, "label": "harness-usage" }
+      ]
+    },
+    {
+      "id": "api_to_bots",
+      "from": "api_server",
+      "to": "bots_ctrl",
+      "label": "Auth + source guard",
+      "variant": "security",
+      "citations": [
+        { "path": "omnigent/server/routes/bots.py", "line": 465, "label": "create_bots_router" }
+      ]
+    },
+    {
+      "id": "api_to_db",
+      "from": "api_server",
+      "to": "chat_db",
+      "label": "Read/write sessions",
+      "variant": "emphasis",
+      "citations": [
+        { "path": "omnigent/server/app.py", "line": 3226, "label": "open_bot_store" }
+      ]
+    },
+    {
+      "id": "bots_to_db",
+      "from": "bots_ctrl",
+      "to": "chat_db",
+      "label": "bots.v1.* preferences",
+      "variant": "default",
+      "citations": [
+        { "path": "omnigent/stores/bot_store.py", "line": 557, "label": "BotStore" }
+      ]
+    },
+    {
+      "id": "bots_to_runner",
+      "from": "bots_ctrl",
+      "to": "runner_relay",
+      "label": "Dispatch envelope",
+      "variant": "dashed",
+      "citations": [
+        { "path": "omnigent/server/bot_context.py", "line": 219, "label": "delegation_envelope" }
+      ]
+    },
+    {
+      "id": "runner_to_bots",
+      "from": "runner_relay",
+      "to": "bots_ctrl",
+      "label": "sys_bot_* relay",
+      "variant": "security",
+      "citations": [
+        { "path": "omnigent/runner/tool_dispatch.py", "line": 433, "label": "_BOT_TOOLS" }
+      ]
+    },
+    {
+      "id": "session_to_git",
+      "from": "session_ctrl",
+      "to": "git_refs",
+      "label": "Snapshot/restore refs",
+      "variant": "default",
+      "citations": [
+        { "path": "omnigent/server/routes/checkpoints.py", "line": 71, "label": "checkpoints" }
+      ]
+    },
+    {
+      "id": "relay_to_local",
+      "from": "runner_relay",
+      "to": "local_harnesses",
+      "label": "Local PTY/SDK runs",
+      "variant": "emphasis",
+      "citations": [
+        { "path": "omnigent/server/dictation_gguf.py", "line": 211, "label": "GgufDictationEngine" }
+      ]
+    },
+    {
+      "id": "relay_to_cloud",
+      "from": "runner_relay",
+      "to": "cloud_harnesses",
+      "label": "Local/Auto/Cloud run",
+      "variant": "dashed",
+      "citations": [
+        { "path": "omnigent/harnesses/antigravity_native/bridge.py", "line": 1, "label": "agy bridge" }
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Zero-Migration Guarantee",
+      "items": [
+        "No Alembic schema changes vs upstream Omnigent.",
+        "Existing conversations, items, and projects stay intact in ~/.omnigent/chat.db.",
+        "Bots persist solely in preferences rows (bots.v1.*) with locked writes."
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Trust & Provenance Guards",
+      "items": [
+        "Server derives from_bot_id and hop_depth from authenticated session state.",
+        "Delegations wrap untrusted content in defanged <omnigent_bot_envelope> tags.",
+        "Reserved omnigent.bot.* labels reject PATCH forgery and strip on fork."
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Local vs Cloud Offload",
+      "items": [
+        "Claude Code & Pi always stay Local to respect provider terms.",
+        "Codex & Antigravity offer Local, Auto (CPU-aware), and Cloud modes.",
+        "Cohere Transcribe 2 Nano runs locally via GGUF for private dictation."
+      ]
+    }
+  ]
+}
