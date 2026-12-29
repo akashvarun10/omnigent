@@ -21,6 +21,63 @@ Omnigent is an open-source **meta-harness** that gives you a common orchestratio
 
 ---
 
+## What's New in This Fork (`akashvarun10/omnigent`)
+
+This fork layers persistent bots, Kanban triage, on-demand cloud offload, usage telemetry, cross-harness handoff, workflow parity tools, and local dictation cleanly on top of upstream Omnigent with **zero database migrations**.
+
+| Feature Area | What It Adds | Docs & Entry Points |
+| :--- | :--- | :--- |
+| **Omnigent Bots (Jarvis + Specialist Fleet)** | Persistent Chief of Staff (**Jarvis**), **`+`** bot creation with 6 role templates, live same-harness model/effort sync, `Switch harness…`, 7 `sys_bot_*` tools, scoped memory, and 3-way guarded handoff | [`docs/OMNIGENT_BOTS.md`](docs/OMNIGENT_BOTS.md) · `GET/POST /v1/bots` |
+| **Sidebar & Project Kanban** | **Needs Attention** and **Working** shown expanded by default; **To-Do** and **Done** start collapsed in one-click folders; two-line rows with harness logo + target; Option B nested multi-harness project cards | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#2-sidebar-kanban--project-kanban-board) |
+| **On-Demand Cloud Offload & AGY Modes** | Per-session Local / Auto / Cloud selector for **Codex Cloud** & **AGY Cloud** (Claude Code & Pi stay local-only) plus Antigravity **Ask / Auto / Turbo** permission presets | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#3-on-demand-execution-target--antigravity-permission-modes) |
+| **4-Harness Usage & Limits Dashboard** | Live session concurrency, 5-hour rolling windows, and 7-day spend/limits across Codex, Claude Code, Antigravity, and Pi in Settings | `GET /v1/harness-usage` · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-4-harness-usage--rate-limits-dashboard) |
+| **Cross-Harness Session Handoff (Orca-Style)** | Non-destructive `status` or `transcript` handoff from any session into a fresh session on any harness without touching the source history | `POST /v1/sessions/{source_id}/handoff` · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#5-cross-harness-session-handoff-orca-style) |
+| **Workflow Parity Tools** | Hidden-ref Git worktree checkpoints (`refs/omnigent/checkpoints/*`), Race Harnesses side-by-side launcher, image annotator, and quota auto-continue | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#6-orca--t3code-parity-workflow-tools) |
+| **Local Streaming Dictation** | Host-local WebSocket ASR supporting Cohere Transcribe 2 Nano GGUF (`transcribe.cpp`) and ONNX models in `~/.omnigent/models/dictation/cohere` | `WS /v1/dictation/stream` · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#7-local-streaming-dictation-cohere-transcribe-2-nano-gguf--onnx) |
+
+---
+
+## Architecture Overview (Archify)
+
+![Omnigent Fork System Architecture](docs/architecture/omnigent-fork-architecture.svg)
+
+Validated interactively with [Archify](https://github.com/tt-a1i/archify) (`finalize --quality showcase`, zero diagnostics):
+
+- **Interactive System Architecture:** [`docs/architecture/omnigent-fork-architecture.html`](docs/architecture/omnigent-fork-architecture.html) ([SVG](docs/architecture/omnigent-fork-architecture.svg) · [JSON IR](docs/architecture/omnigent-fork-architecture.architecture.json)) — 30 verified repo references
+- **Interactive Bots & 3-Way Handoff Sequence:** [`docs/architecture/omnigent-bots-handoff.html`](docs/architecture/omnigent-bots-handoff.html) ([SVG](docs/architecture/omnigent-bots-handoff.svg) · [JSON IR](docs/architecture/omnigent-bots-handoff.sequence.json)) — 15 verified repo references
+- **Full Architecture Reference:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+
+Open either `.html` file offline in your browser for pan/zoom, node search, dependency tracing, and `Shift+E` editing.
+
+---
+
+## Using This Fork Instead of Stock Local Omnigent
+
+> [!IMPORTANT]
+> **Existing Sessions Compatibility Guarantee:** This fork makes **zero changes** to `omnigent/db/`, `alembic/`, `omnigent/config/`, or `omnigent/cli/`. Your existing `~/.omnigent/chat.db` conversations, projects, archived threads, and transcript items remain untouched and immediately usable. Bot state is isolated inside the existing `preferences` table under `bots.v1.*` keys. On the sidebar Kanban view, **To-Do** and **Done** start collapsed for clarity—click either folder to reveal every existing session. Full verification details and rollback steps live in [`docs/LOCAL_MIGRATION_AND_COMPATIBILITY.md`](docs/LOCAL_MIGRATION_AND_COMPATIBILITY.md).
+
+4-step safe drop-in replacement on macOS / Linux (keeps `~/.omnigent` intact):
+
+```bash
+# 1. Stop stock Omnigent and back up your data directory
+omni stop && cp -a ~/.omnigent ~/.omnigent-backup-$(date +%Y%m%d-%H%M%S)
+
+# 2. Clone (or pull) the fork and build the bundled web UI into omnigent/server/static/web-ui
+git clone https://github.com/akashvarun10/omnigent.git ~/Projects/omnigent-fork
+cd ~/Projects/omnigent-fork && npx -y pnpm@10 --filter web install --frozen-lockfile && npx -y pnpm@10 --filter web build
+
+# 3. Install the fork editable as your `omni` CLI (append extras like [antigravity] if used)
+uv tool install --force --editable ~/Projects/omnigent-fork
+
+# 4. Restart locally (relaunch desktop app / mobile client pointed at http://localhost:6767)
+omni start
+```
+
+- **Rollback anytime:** `omni stop && uv tool install --force omnigent && omni start`
+- **Full runbook (dry-run via `OMNIGENT_DATA_DIR`, updates, troubleshooting):** [`docs/LOCAL_MIGRATION_AND_COMPATIBILITY.md`](docs/LOCAL_MIGRATION_AND_COMPATIBILITY.md)
+
+---
+
 ## Why Omnigent?
 
 Omnigent lets you:
