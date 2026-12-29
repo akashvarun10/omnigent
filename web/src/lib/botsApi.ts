@@ -66,6 +66,7 @@ export interface BotSessionSummary {
   workspace?: string | null;
   project_id?: string | null;
   thread_kind?: string | null;
+  no_memory?: boolean;
   updated_at?: number | null;
   created_at?: number | null;
 }
@@ -535,4 +536,70 @@ export async function refreshBotSnapshot(
     },
   );
   return readJsonOrThrow<RefreshBotSnapshotResult>(res);
+}
+
+export interface PatchBotMemoryPayload {
+  target: "core" | "user_profile" | "topic" | "playbook";
+  action: "add" | "replace" | "remove";
+  content?: string | null;
+  old_text?: string | null;
+  path?: string | null;
+  description?: string | null;
+}
+
+export interface BotRecallMatch {
+  session_id: string;
+  session_title: string | null;
+  item_id: string;
+  role: string;
+  snippet: string;
+  created_at: number | null;
+  scope: "bot" | "project";
+}
+
+export interface BotRecallResponse {
+  query: string;
+  matches: BotRecallMatch[];
+  searched_session_count: number;
+}
+
+export async function patchBotMemory(
+  botId: string,
+  payload: PatchBotMemoryPayload,
+): Promise<Record<string, unknown>> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/patch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<Record<string, unknown>>(res);
+}
+
+export async function recallBotMemory(
+  botId: string,
+  payload: { query: string; include_projects?: boolean; limit?: number },
+): Promise<BotRecallResponse> {
+  const params = new URLSearchParams({ query: payload.query });
+  if (payload.include_projects) params.set("include_projects", "true");
+  if (typeof payload.limit === "number") params.set("limit", String(payload.limit));
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/recall?${params.toString()}`,
+  );
+  return readJsonOrThrow<BotRecallResponse>(res);
+}
+
+export async function setBotSessionNoMemory(
+  botId: string,
+  sessionId: string,
+  enabled: boolean,
+): Promise<{ session_id: string; no_memory: boolean }> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/no-memory`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    },
+  );
+  return readJsonOrThrow<{ session_id: string; no_memory: boolean }>(res);
 }

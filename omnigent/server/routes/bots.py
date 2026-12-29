@@ -78,6 +78,7 @@ from omnigent.stores.bot_store import (
 )
 from omnigent.stores.conversation_store import (
     BOT_ID_LABEL_KEY,
+    BOT_NO_MEMORY_LABEL_KEY,
     BOT_SLUG_LABEL_KEY,
     BOT_THREAD_KIND_LABEL_KEY,
     HANDOFF_MODE_LABEL_KEY,
@@ -250,6 +251,37 @@ class BotSnapshotRefreshRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     session_id: str | None = None
+
+
+class BotMemoryPatchRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/memory/patch``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    target: Literal["core", "user_profile", "topic", "playbook"]
+    action: Literal["add", "replace", "remove"]
+    content: str | None = Field(default=None, max_length=MAX_MEMORY_CONTENT_BYTES)
+    old_text: str | None = Field(default=None, max_length=4_000)
+    path: str | None = Field(default=None, max_length=_MAX_MEMORY_PATH_CHARS)
+    description: str | None = Field(default=None, max_length=_MAX_MEMORY_DESC_INPUT_CHARS)
+
+
+class BotRecallRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/recall``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    query: str = Field(min_length=1, max_length=400)
+    include_projects: bool = False
+    limit: int = Field(default=8, ge=1, le=20)
+
+
+class BotSessionNoMemoryRequest(BaseModel):
+    """Body of ``PUT /v1/bots/{bot_id}/sessions/{session_id}/no-memory``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool
 
 
 def _serialize_curated_memory(
@@ -694,6 +726,7 @@ def create_bots_router(
             "workspace": conv.workspace,
             "project_id": conv.project_id,
             "thread_kind": labels.get(BOT_THREAD_KIND_LABEL_KEY),
+            "no_memory": labels.get(BOT_NO_MEMORY_LABEL_KEY) == "1",
             "updated_at": conv.updated_at,
             "created_at": conv.created_at,
         }
@@ -1487,10 +1520,51 @@ def create_bots_router(
             }
 
         handoff_prompt: str | None = None
+        pre_flushed = False
         if open_home is not None:
             handoff_prompt, _, _ = await asyncio.to_thread(
                 _build_handoff_context, open_home, mode=body.context_mode
             )
+            if (open_home.labels or {}).get(BOT_NO_MEMORY_LABEL_KEY) != "1":
+
+                def _pre_flush_runtime_memory() -> bool:
+                    items = conversation_store.list_items(
+                        open_home.id, limit=MAX_HANDOFF_SCANNED_ITEMS
+                    )
+                    lines: list[str] = []
+                    for item in items.data:
+                        if item.type != "message":
+                            continue
+                        text = extract_item_text(getattr(item.data, "content", None)).strip()
+                        if not text:
+                            continue
+                        role = getattr(item.data, "role", None) or "message"
+                        snippet = text.replace("\n", " ")[:320]
+                        lines.append(f"- **{role}**: {snippet}")
+                    if not lines:
+                        return False
+                    tail = lines[-6:]
+                    header = (
+                        f"Pre-flush before runtime switch from "
+                        f"{current_harness or 'previous'} to "
+                        f"{target_harness or target_agent_id} "
+                        f"(source session: {open_home.id})."
+                    )
+                    body_text = "\n".join([header, "", *tail])[:2_400]
+                    try:
+                        bot_store.put_memory(
+                            user_id,
+                            bot.id,
+                            "topics/runtime-handoff-latest.md",
+                            body_text,
+                            "Auto pre-flush captured before cross-harness runtime switch",
+                        )
+                        return True
+                    except OmnigentError:
+                        # Never block a runtime switch if transcript text tripped the write guard.
+                        return False
+
+                pre_flushed = await asyncio.to_thread(_pre_flush_runtime_memory)
 
         initial_input = (
             SessionStartupInput(
@@ -1535,6 +1609,15 @@ def create_bots_router(
             bot_updates["default_workspace"] = body.workspace
 
         updated_bot = await asyncio.to_thread(bot_store.update_bot, user_id, bot.id, **bot_updates)
+        await asyncio.to_thread(
+            build_and_freeze_bot_snapshot,
+            bot_store=bot_store,
+            owner_id=user_id,
+            bot=updated_bot,
+            session_id=session_resp.id,
+            project_store=project_store,
+            persist=True,
+        )
         exchange = _exchange_record(
             kind="runtime_switch",
             initiator_kind="person",
@@ -1556,6 +1639,7 @@ def create_bots_router(
             "session_id": session_resp.id,
             "handoff_prompt": handoff_prompt,
             "switched_in_place": False,
+            "pre_flushed": pre_flushed,
             "exchange": exchange.model_dump(),
         }
 
@@ -2033,6 +2117,220 @@ def create_bots_router(
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
         deleted = await asyncio.to_thread(bot_store.delete_memory, user_id, bot.id, path)
         return {"deleted": deleted}
+
+    @router.post("/bots/{bot_id}/memory/patch")
+    async def patch_bot_memory(
+        request: Request,
+        bot_id: str,
+        body: BotMemoryPatchRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        if body.target == "core":
+            updated = await asyncio.to_thread(
+                bot_store.patch_core_memory,
+                user_id,
+                bot.id,
+                action=body.action,
+                content=body.content,
+                old_text=body.old_text,
+            )
+            result = _serialize_curated_memory(
+                updated, char_limit=BOT_CORE_CHAR_LIMIT, bot_id=bot.id
+            )
+            return {"target": "core", "action": body.action, **result}
+        if body.target == "user_profile":
+            updated = await asyncio.to_thread(
+                bot_store.patch_shared_profile,
+                user_id,
+                action=body.action,
+                content=body.content,
+                old_text=body.old_text,
+            )
+            result = _serialize_curated_memory(updated, char_limit=SHARED_PROFILE_CHAR_LIMIT)
+            return {"target": "user_profile", "action": body.action, **result}
+        if not body.path or not body.path.strip():
+            raise OmnigentError(
+                f"path is required when target={body.target!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        clamped_desc = (
+            body.description.strip()[:_MAX_MEMORY_DESC_STORE_CHARS]
+            if body.description is not None
+            else None
+        )
+        entry = await asyncio.to_thread(
+            bot_store.patch_memory,
+            user_id,
+            bot.id,
+            path=body.path,
+            action=body.action,
+            content=body.content,
+            old_text=body.old_text,
+            description=clamped_desc,
+        )
+        return {
+            "target": body.target,
+            "action": body.action,
+            "deleted": entry is None,
+            "entry": entry.model_dump() if entry is not None else None,
+        }
+
+    @router.get("/bots/{bot_id}/recall")
+    async def recall_bot_memory_get(
+        request: Request,
+        bot_id: str,
+        query: str = Query(min_length=1, max_length=400),
+        include_projects: bool = Query(default=False),
+        limit: int = Query(default=8, ge=1, le=20),
+    ) -> dict[str, Any]:
+        return await recall_bot_memory(
+            request,
+            bot_id,
+            BotRecallRequest(query=query, include_projects=include_projects, limit=limit),
+        )
+
+    @router.post("/bots/{bot_id}/recall")
+    async def recall_bot_memory(
+        request: Request,
+        bot_id: str,
+        body: BotRecallRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        query = body.query.strip()
+        if not query:
+            raise OmnigentError("query must not be empty", code=ErrorCode.INVALID_INPUT)
+
+        def _run_recall() -> dict[str, Any]:
+            owned_convs = _list_owned_conversations(user_id, limit=250)
+            by_id = {c.id: c for c in owned_convs}
+            bot_session_ids: list[str] = []
+            seen: set[str] = set()
+            for sid in [bot.home_session_id, *bot.thread_session_ids]:
+                if sid and sid not in seen:
+                    seen.add(sid)
+                    bot_session_ids.append(sid)
+            for conv in owned_convs:
+                if (conv.labels or {}).get(BOT_ID_LABEL_KEY) == bot.id and conv.id not in seen:
+                    seen.add(conv.id)
+                    bot_session_ids.append(conv.id)
+
+            scope_by_sid: dict[str, Literal["bot", "project"]] = dict.fromkeys(
+                bot_session_ids, "bot"
+            )
+            if body.include_projects and bot.linked_project_ids:
+                linked_set = set(bot.linked_project_ids)
+                for conv in owned_convs:
+                    if conv.project_id in linked_set and conv.id not in scope_by_sid:
+                        scope_by_sid[conv.id] = "project"
+
+            if not scope_by_sid:
+                return {"query": query, "matches": [], "searched_session_count": 0}
+
+            tokens = [t.casefold() for t in re.findall(r"[A-Za-z0-9_]+", query) if t]
+            fts_query = " ".join(f'"{t}"' for t in tokens) if tokens else ""
+
+            raw_hits: list[tuple[str, Any]] = []
+            if user_id and fts_query:
+                from sqlalchemy.exc import SQLAlchemyError
+
+                for sid in scope_by_sid:
+                    try:
+                        found = conversation_store.search(
+                            fts_query,
+                            conversation_id=sid,
+                            limit=body.limit,
+                            accessible_by=user_id,
+                        )
+                    except (OmnigentError, SQLAlchemyError, ValueError):
+                        found = []
+                    for item in found:
+                        raw_hits.append((sid, item))
+            if not raw_hits:
+                # Fallback scan over already-authorized scoped transcripts (e.g. local single-user
+                # mode, punctuation-only query, or unindexed items).
+                q_lower = query.casefold()
+                for sid in scope_by_sid:
+                    page = conversation_store.list_items(sid, limit=150)
+                    for item in reversed(page.data):
+                        if item.type != "message":
+                            continue
+                        text = extract_item_text(getattr(item.data, "content", None))
+                        if not text:
+                            continue
+                        t_lower = text.casefold()
+                        if (tokens and all(tok in t_lower for tok in tokens)) or (
+                            q_lower in t_lower
+                        ):
+                            raw_hits.append((sid, item))
+                            if len(raw_hits) >= body.limit * 2:
+                                break
+
+            matches: list[dict[str, Any]] = []
+            seen_items: set[str] = set()
+            for sid, item in raw_hits:
+                if item.id in seen_items:
+                    continue
+                seen_items.add(item.id)
+                text = extract_item_text(getattr(item.data, "content", None)).strip()
+                if not text:
+                    continue
+                conv = by_id.get(sid) or conversation_store.get_conversation(sid)
+                safe_snippet = re.sub(
+                    r"<\s*/\s*omnigent_bot_envelope\s*>",
+                    "&lt;/omnigent_bot_envelope&gt;",
+                    text.replace("\n", " "),
+                    flags=re.IGNORECASE,
+                ).replace("```", "` ` `")[:600]
+                role = getattr(item.data, "role", None) or item.type
+                matches.append(
+                    {
+                        "session_id": sid,
+                        "session_title": conv.title if conv is not None else None,
+                        "item_id": item.id,
+                        "role": role,
+                        "snippet": safe_snippet,
+                        "created_at": item.created_at,
+                        "scope": scope_by_sid[sid],
+                    }
+                )
+                if len(matches) >= body.limit:
+                    break
+            return {
+                "query": query,
+                "matches": matches,
+                "searched_session_count": len(scope_by_sid),
+            }
+
+        return await asyncio.to_thread(_run_recall)
+
+    @router.put("/bots/{bot_id}/sessions/{session_id}/no-memory")
+    async def set_bot_session_no_memory(
+        request: Request,
+        bot_id: str,
+        session_id: str,
+        body: BotSessionNoMemoryRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        known_sids = set(bot.thread_session_ids)
+        if bot.home_session_id:
+            known_sids.add(bot.home_session_id)
+        if conv is None or (
+            conv.id not in known_sids and (conv.labels or {}).get(BOT_ID_LABEL_KEY) != bot.id
+        ):
+            raise OmnigentError(
+                f"Session {session_id!r} does not belong to bot {bot.name!r}",
+                code=ErrorCode.NOT_FOUND,
+            )
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            conv.id,
+            {BOT_NO_MEMORY_LABEL_KEY: "1" if body.enabled else "0"},
+        )
+        return {"session_id": conv.id, "no_memory": body.enabled}
 
     # ── 13. GET /bots/{bot_id}/exchanges ─────────────────────────
 

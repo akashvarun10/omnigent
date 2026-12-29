@@ -365,6 +365,117 @@ class SysBotMemoryWriteTool(Tool):
         )
 
 
+class SysBotMemoryPatchTool(Tool):
+    """Surgical add/replace/remove patch on bot core, shared profile, topic, or playbook memory."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_bot_memory_patch"``."""
+        return "sys_bot_memory_patch"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Atomically add, replace, or remove a fact in bot core memory, shared user profile, "
+            "topic note, or playbook using unique substring matching. Returns updated budget "
+            "usage. Do not store secrets or credentials."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        return _schema(
+            self.name(),
+            self.description(),
+            {
+                "bot_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "ID or slug of the bot.",
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["core", "user_profile", "topic", "playbook"],
+                    "description": "Which memory tier to patch.",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "replace", "remove"],
+                    "description": "Mutation action to apply.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "New or replacement text (required for add and replace).",
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": (
+                        "Unique substring identifying the entry or span to replace/remove."
+                    ),
+                },
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Relative path (required for target='topic' or 'playbook').",
+                },
+                "description": {
+                    "type": "string",
+                    "maxLength": MAX_DESCRIPTION_LENGTH,
+                    "description": "Optional one-line summary when updating a topic or playbook.",
+                },
+            },
+            ["bot_id", "target", "action"],
+        )
+
+
+class SysBotRecallTool(Tool):
+    """Search a bot's past sessions and optionally linked project sessions via FTS5."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_bot_recall"``."""
+        return "sys_bot_recall"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Search this bot's past conversation history (and optionally linked project sessions) "
+            "for decisions, discussions, and prior context."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        return _schema(
+            self.name(),
+            self.description(),
+            {
+                "bot_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "ID or slug of the bot.",
+                },
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 400,
+                    "description": "Keywords or phrase to search in past bot transcripts.",
+                },
+                "include_projects": {
+                    "type": "boolean",
+                    "description": "Also search sessions in projects linked to this bot.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Maximum number of matching snippets to return (default 8).",
+                },
+            },
+            ["bot_id", "query"],
+        )
+
+
 BOT_TOOL_NAMES: frozenset[str] = frozenset(
     {
         SysBotListTool.name(),
@@ -374,5 +485,7 @@ BOT_TOOL_NAMES: frozenset[str] = frozenset(
         SysBotProjectContextTool.name(),
         SysBotMemoryReadTool.name(),
         SysBotMemoryWriteTool.name(),
+        SysBotMemoryPatchTool.name(),
+        SysBotRecallTool.name(),
     }
 )

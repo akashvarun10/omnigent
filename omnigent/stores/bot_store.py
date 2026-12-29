@@ -459,6 +459,60 @@ def _decode_memory_entries(raw: bytes | str | memoryview | None) -> list[BotMemo
     return entries
 
 
+def _apply_curated_patch(
+    entries: list[str],
+    *,
+    action: Literal["add", "replace", "remove"],
+    content: str | None,
+    old_text: str | None,
+    char_limit: int,
+    store_label: str,
+) -> list[str]:
+    """Apply an atomic Hermes-style add/replace/remove patch to curated memory entries."""
+    next_entries = list(entries)
+    if action == "add":
+        if not isinstance(content, str) or not content.strip():
+            raise OmnigentError(
+                "content is required for action='add'", code=ErrorCode.INVALID_INPUT
+            )
+        next_entries.append(content.strip())
+    elif action in ("replace", "remove"):
+        if not isinstance(old_text, str) or not old_text.strip():
+            raise OmnigentError(
+                f"old_text is required for action={action!r}", code=ErrorCode.INVALID_INPUT
+            )
+        needle = old_text.strip().casefold()
+        matches = [idx for idx, item in enumerate(next_entries) if needle in item.casefold()]
+        if not matches:
+            raise OmnigentError(
+                f"{store_label}: no entry matched old_text {old_text.strip()!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if len(matches) > 1:
+            raise OmnigentError(
+                f"{store_label}: old_text matched {len(matches)} entries; provide a more specific "
+                "substring",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        target_idx = matches[0]
+        if action == "remove":
+            next_entries.pop(target_idx)
+        else:
+            if not isinstance(content, str) or not content.strip():
+                raise OmnigentError(
+                    "content is required for action='replace'", code=ErrorCode.INVALID_INPUT
+                )
+            next_entries[target_idx] = content.strip()
+    else:
+        raise OmnigentError(f"Unsupported patch action {action!r}", code=ErrorCode.INVALID_INPUT)
+
+    return validate_curated_entries(
+        next_entries,
+        char_limit=char_limit,
+        store_label=store_label,
+    )
+
+
 def _decode_exchanges(raw: bytes | str | memoryview | None) -> list[BotExchangeRecord]:
     parsed = _decode_json(raw, max_decoded_bytes=_MAX_EXCHANGES_DECODED_BYTES)
     if not isinstance(parsed, list):
@@ -1191,6 +1245,260 @@ class BotStore:
             return new_entry
 
         return run_write_transaction(self._session_immediate, "put_bot_memory", write)
+
+    def patch_shared_profile(
+        self,
+        user_id: str | None,
+        *,
+        action: Literal["add", "replace", "remove"],
+        content: str | None = None,
+        old_text: str | None = None,
+    ) -> BotCuratedMemory:
+        """Atomically add, replace, or remove one entry in the shared cross-bot profile."""
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+
+        def write(session: Session) -> BotCuratedMemory:
+            _lock_user(session, user_id, pref_uid)
+            current = _decode_curated_memory(
+                _read_raw(session, pref_uid, _BOT_SHARED_PROFILE_KEY, for_update=True)
+            )
+            next_entries = _apply_curated_patch(
+                current.entries,
+                action=action,
+                content=content,
+                old_text=old_text,
+                char_limit=SHARED_PROFILE_CHAR_LIMIT,
+                store_label="Shared profile",
+            )
+            updated = BotCuratedMemory(entries=next_entries, updated_at=now_ts)
+            if next_entries:
+                upsert_preference_row(
+                    session,
+                    user_id=pref_uid,
+                    key=_BOT_SHARED_PROFILE_KEY,
+                    value=_encode_curated_memory(updated),
+                )
+            else:
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == pref_uid,
+                        SqlPreference.key == _BOT_SHARED_PROFILE_KEY,
+                    )
+                )
+            return updated
+
+        return run_write_transaction(self._session_immediate, "patch_bot_shared_profile", write)
+
+    def patch_core_memory(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        *,
+        action: Literal["add", "replace", "remove"],
+        content: str | None = None,
+        old_text: str | None = None,
+    ) -> BotCuratedMemory:
+        """Atomically add, replace, or remove one entry in ``bot_id``'s core memory."""
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+
+        def write(session: Session) -> BotCuratedMemory:
+            _lock_user(session, user_id, pref_uid)
+            if bot_id in (PRIMARY_BOT_ID, PRIMARY_BOT_SLUG):
+                target, _ = _ensure_jarvis_in_tx(session, pref_uid, now_ts)
+            else:
+                target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            current = _decode_curated_memory(
+                _read_raw(session, pref_uid, _core_key(target.id), for_update=True)
+            )
+            next_entries = _apply_curated_patch(
+                current.entries,
+                action=action,
+                content=content,
+                old_text=old_text,
+                char_limit=BOT_CORE_CHAR_LIMIT,
+                store_label="Core memory",
+            )
+            updated = BotCuratedMemory(entries=next_entries, updated_at=now_ts)
+            if next_entries:
+                upsert_preference_row(
+                    session,
+                    user_id=pref_uid,
+                    key=_core_key(target.id),
+                    value=_encode_curated_memory(updated),
+                )
+            else:
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == pref_uid,
+                        SqlPreference.key == _core_key(target.id),
+                    )
+                )
+            return updated
+
+        return run_write_transaction(self._session_immediate, "patch_bot_core_memory", write)
+
+    def patch_memory(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        *,
+        path: str,
+        action: Literal["add", "replace", "remove"],
+        content: str | None = None,
+        old_text: str | None = None,
+        description: str | None = None,
+    ) -> BotMemoryEntry | None:
+        """Atomically patch one topic/playbook memory entry by path (returns None if removed)."""
+        norm_path = _normalize_memory_path(path)
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+
+        def write(session: Session) -> BotMemoryEntry | None:
+            _lock_user(session, user_id, pref_uid)
+            if bot_id in (PRIMARY_BOT_ID, PRIMARY_BOT_SLUG):
+                target, _ = _ensure_jarvis_in_tx(session, pref_uid, now_ts)
+            else:
+                target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            entries = _decode_memory_entries(
+                _read_raw(session, pref_uid, _memory_key(target.id), for_update=True)
+            )
+            by_path = {entry.path: entry for entry in entries}
+            existing = by_path.get(norm_path)
+
+            if action == "add":
+                if not isinstance(content, str) or not content.strip():
+                    raise OmnigentError(
+                        "content is required for action='add'", code=ErrorCode.INVALID_INPUT
+                    )
+                addition = validate_memory_text(content, field_name="content")
+                next_content = (
+                    f"{existing.content.rstrip()}\n\n{addition}" if existing else addition
+                )
+            elif action == "replace":
+                if not isinstance(content, str) or not content.strip():
+                    raise OmnigentError(
+                        "content is required for action='replace'", code=ErrorCode.INVALID_INPUT
+                    )
+                replacement = validate_memory_text(content, field_name="content")
+                if old_text is not None and old_text.strip():
+                    if existing is None:
+                        raise OmnigentError(
+                            f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                        )
+                    needle = old_text.strip()
+                    count = existing.content.count(needle)
+                    if count == 0:
+                        raise OmnigentError(
+                            f"old_text was not found in {norm_path!r}",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if count > 1:
+                        raise OmnigentError(
+                            f"old_text matched {count} times in {norm_path!r}; pass a more "
+                            "specific substring",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    next_content = existing.content.replace(needle, replacement, 1)
+                else:
+                    next_content = replacement
+            elif action == "remove":
+                if existing is None:
+                    raise OmnigentError(
+                        f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                    )
+                if old_text is not None and old_text.strip():
+                    needle = old_text.strip()
+                    count = existing.content.count(needle)
+                    if count == 0:
+                        raise OmnigentError(
+                            f"old_text was not found in {norm_path!r}",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if count > 1:
+                        raise OmnigentError(
+                            f"old_text matched {count} times in {norm_path!r}; pass a more "
+                            "specific substring",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    next_content = existing.content.replace(needle, "", 1).strip()
+                else:
+                    next_content = ""
+                if not next_content:
+                    del by_path[norm_path]
+                    remaining = [by_path[p] for p in sorted(by_path)]
+                    if remaining:
+                        upsert_preference_row(
+                            session,
+                            user_id=pref_uid,
+                            key=_memory_key(target.id),
+                            value=json.dumps(
+                                [entry.model_dump() for entry in remaining],
+                                separators=(",", ":"),
+                            ),
+                        )
+                    else:
+                        session.execute(
+                            delete(SqlPreference).where(
+                                SqlPreference.workspace_id == current_workspace_id(),
+                                SqlPreference.user_id == pref_uid,
+                                SqlPreference.key == _memory_key(target.id),
+                            )
+                        )
+                    return None
+            else:
+                raise OmnigentError(
+                    f"Unsupported patch action {action!r}", code=ErrorCode.INVALID_INPUT
+                )
+
+            cleaned_content = validate_memory_text(next_content, field_name="content")
+            if len(cleaned_content.encode("utf-8")) > MAX_MEMORY_CONTENT_BYTES:
+                raise OmnigentError(
+                    f"Memory content cannot exceed {MAX_MEMORY_CONTENT_BYTES} UTF-8 bytes",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            raw_desc = (
+                description.strip()
+                if description is not None
+                else (existing.description if existing is not None else "")
+            )
+            cleaned_desc = validate_memory_text(
+                raw_desc, field_name="description", allow_empty=True
+            )
+            if len(cleaned_desc) > _MAX_MEMORY_DESCRIPTION_CHARS:
+                raise OmnigentError(
+                    f"Memory description cannot exceed {_MAX_MEMORY_DESCRIPTION_CHARS} characters",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if norm_path not in by_path and len(by_path) >= MAX_MEMORY_ENTRIES_PER_BOT:
+                raise OmnigentError(
+                    f"Bot memory cannot exceed {MAX_MEMORY_ENTRIES_PER_BOT} entries",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            updated_entry = BotMemoryEntry(
+                path=norm_path,
+                description=cleaned_desc,
+                content=cleaned_content,
+                updated_at=now_ts,
+            )
+            by_path[norm_path] = updated_entry
+            ordered = [by_path[p] for p in sorted(by_path)]
+            upsert_preference_row(
+                session,
+                user_id=pref_uid,
+                key=_memory_key(target.id),
+                value=json.dumps([entry.model_dump() for entry in ordered], separators=(",", ":")),
+            )
+            return updated_entry
+
+        return run_write_transaction(self._session_immediate, "patch_bot_memory", write)
 
     def delete_memory(self, user_id: str | None, bot_id: str, path: str) -> bool:
         """Delete one memory entry for ``bot_id``; return ``True`` when it existed."""

@@ -307,3 +307,71 @@ async def execute_bot_memory_write(
         source_id,
         json_body=payload,
     )
+
+
+async def execute_bot_memory_patch(
+    args: dict[str, Any],
+    client: httpx.AsyncClient | None,
+    source_id: str | None,
+) -> str:
+    """Patch curated or topic bot memory via ``POST /v1/bots/{id}/memory/patch``."""
+    try:
+        bot_id = _non_empty_string(args, "bot_id")
+        target = _non_empty_string(args, "target")
+        if target not in ("core", "user_profile", "topic", "playbook"):
+            raise ValueError("target must be one of 'core', 'user_profile', 'topic', 'playbook'")
+        action = _non_empty_string(args, "action")
+        if action not in ("add", "replace", "remove"):
+            raise ValueError("action must be one of 'add', 'replace', 'remove'")
+        payload: dict[str, Any] = {"target": target, "action": action}
+        for key in ("content", "old_text", "path", "description"):
+            if key in args and args[key] is not None:
+                val = args[key]
+                if not isinstance(val, str):
+                    raise ValueError(f"{key} must be a string")
+                if key == "description" and len(val) > MAX_DESCRIPTION_LENGTH:
+                    raise ValueError(
+                        f"description must be at most {MAX_DESCRIPTION_LENGTH} characters"
+                    )
+                payload[key] = val
+    except ValueError as exc:
+        return _error_json(str(exc))
+    return await _request_json(
+        "sys_bot_memory_patch",
+        client,
+        "POST",
+        f"/v1/bots/{_segment(bot_id)}/memory/patch",
+        source_id,
+        json_body=payload,
+    )
+
+
+async def execute_bot_recall(
+    args: dict[str, Any],
+    client: httpx.AsyncClient | None,
+    source_id: str | None,
+) -> str:
+    """Search a bot's episodic history via ``POST /v1/bots/{id}/recall``."""
+    try:
+        bot_id = _non_empty_string(args, "bot_id")
+        query = _non_empty_string(args, "query", max_length=400)
+        payload: dict[str, Any] = {"query": query}
+        if "include_projects" in args and args["include_projects"] is not None:
+            if not isinstance(args["include_projects"], bool):
+                raise ValueError("include_projects must be true or false")
+            payload["include_projects"] = args["include_projects"]
+        if "limit" in args and args["limit"] is not None:
+            limit = args["limit"]
+            if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 20):
+                raise ValueError("limit must be an integer between 1 and 20")
+            payload["limit"] = limit
+    except ValueError as exc:
+        return _error_json(str(exc))
+    return await _request_json(
+        "sys_bot_recall",
+        client,
+        "POST",
+        f"/v1/bots/{_segment(bot_id)}/recall",
+        source_id,
+        json_body=payload,
+    )

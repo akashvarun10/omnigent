@@ -6,6 +6,7 @@ import {
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
+  SearchIcon,
   SendIcon,
   Trash2Icon,
   XIcon,
@@ -37,6 +38,7 @@ import {
   usePutBotCoreMemory,
   usePutBotMemory,
   usePutSharedBotProfile,
+  useRecallBotMemory,
   useRefreshBotSnapshot,
   useUpdateBot,
 } from "@/hooks/useBots";
@@ -48,6 +50,7 @@ import type {
   BotDetail,
   BotExecutionMode,
   BotMemoryEntry,
+  BotRecallResponse,
   BotSummary,
 } from "@/lib/botsApi";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
@@ -140,6 +143,7 @@ export function BotInspectorPanel({
   const putCoreMemoryMutation = usePutBotCoreMemory();
   const putSharedProfileMutation = usePutSharedBotProfile();
   const refreshSnapshotMutation = useRefreshBotSnapshot();
+  const recallMutation = useRecallBotMemory();
 
   // Core memory inline editor state
   const [coreInput, setCoreInput] = useState("");
@@ -157,6 +161,12 @@ export function BotInspectorPanel({
   const [memoryDescriptionInput, setMemoryDescriptionInput] = useState("");
   const [memoryContentInput, setMemoryContentInput] = useState("");
   const [memoryError, setMemoryError] = useState<string | null>(null);
+
+  // Episodic FTS5 recall state
+  const [recallQuery, setRecallQuery] = useState("");
+  const [recallIncludeProjects, setRecallIncludeProjects] = useState(false);
+  const [recallResult, setRecallResult] = useState<BotRecallResponse | null>(null);
+  const [recallError, setRecallError] = useState<string | null>(null);
 
   // Setup form state
   const selectableAgents = useMemo(
@@ -1110,6 +1120,102 @@ export function BotInspectorPanel({
               )}
             </div>
           )}
+
+          <div className="mt-1 flex flex-col gap-2 rounded-lg border border-border bg-card/40 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <SearchIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                Recall past sessions
+              </span>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                <Checkbox
+                  checked={recallIncludeProjects}
+                  onCheckedChange={(checked) => setRecallIncludeProjects(Boolean(checked))}
+                  data-testid="bot-recall-include-projects"
+                />
+                Linked projects
+              </label>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = recallQuery.trim();
+                if (!q) return;
+                setRecallError(null);
+                void recallMutation
+                  .mutateAsync({
+                    botId: bot.id,
+                    query: q,
+                    include_projects: recallIncludeProjects,
+                    limit: 8,
+                  })
+                  .then((res) => setRecallResult(res))
+                  .catch((err: unknown) =>
+                    setRecallError(err instanceof Error ? err.message : "Recall search failed."),
+                  );
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <Input
+                value={recallQuery}
+                onChange={(e) => setRecallQuery(e.target.value)}
+                placeholder="Search past bot transcripts…"
+                className="h-8 text-xs"
+                data-testid="bot-recall-input"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="secondary"
+                loading={recallMutation.isPending}
+                data-testid="bot-recall-submit"
+                className="h-8 shrink-0 px-2.5 text-xs"
+              >
+                Search
+              </Button>
+            </form>
+            {recallError && (
+              <p role="alert" className="text-xs text-destructive">
+                {recallError}
+              </p>
+            )}
+            {recallResult && (
+              <div data-testid="bot-recall-results" className="flex flex-col gap-1.5">
+                <p className="text-[11px] text-muted-foreground">
+                  {recallResult.matches.length} match
+                  {recallResult.matches.length === 1 ? "" : "es"} across{" "}
+                  {recallResult.searched_session_count} session
+                  {recallResult.searched_session_count === 1 ? "" : "s"}
+                </p>
+                {recallResult.matches.length === 0 ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    No matching snippets found.
+                  </p>
+                ) : (
+                  <ul className="flex flex-col gap-1.5">
+                    {recallResult.matches.map((hit) => (
+                      <li
+                        key={hit.item_id}
+                        className="rounded-md border border-border/80 bg-background/70 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="mb-0.5 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                          <span className="truncate font-medium text-foreground/85">
+                            {hit.session_title || hit.session_id.slice(0, 8)}
+                          </span>
+                          <Badge variant="outline" className="h-4 px-1 text-[9px] uppercase">
+                            {hit.scope}
+                          </Badge>
+                        </div>
+                        <p className="line-clamp-2 leading-snug text-muted-foreground">
+                          {hit.snippet}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
         </TabsContent>
 
         {/* ROUTINES */}

@@ -167,6 +167,7 @@ BOT_SLUG_LABEL_KEY = "omnigent.bot.slug"
 BOT_THREAD_KIND_LABEL_KEY = "omnigent.bot.thread_kind"
 BOT_EXCHANGE_ID_LABEL_KEY = "omnigent.bot.exchange_id"
 BOT_HOP_DEPTH_LABEL_KEY = "omnigent.bot.hop_depth"
+BOT_NO_MEMORY_LABEL_KEY = "omnigent.bot.no_memory"
 
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the
@@ -600,6 +601,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     BOT_THREAD_KIND_LABEL_KEY,
     BOT_EXCHANGE_ID_LABEL_KEY,
     BOT_HOP_DEPTH_LABEL_KEY,
+    BOT_NO_MEMORY_LABEL_KEY,
 }
 
 

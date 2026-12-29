@@ -13,6 +13,7 @@ const putProfileMutateMock = vi.fn();
 const refreshSnapshotMutateMock = vi.fn();
 const putMemoryMutateMock = vi.fn();
 const deleteMemoryMutateMock = vi.fn();
+const recallMutateMock = vi.fn();
 
 vi.mock("@/hooks/useBots", () => ({
   useBots: () => ({ data: [], isLoading: false, error: null }),
@@ -23,6 +24,7 @@ vi.mock("@/hooks/useBots", () => ({
   usePutBotCoreMemory: () => ({ mutateAsync: putCoreMutateMock, isPending: false }),
   usePutSharedBotProfile: () => ({ mutateAsync: putProfileMutateMock, isPending: false }),
   useRefreshBotSnapshot: () => ({ mutateAsync: refreshSnapshotMutateMock, isPending: false }),
+  useRecallBotMemory: () => ({ mutateAsync: recallMutateMock, isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({
@@ -219,5 +221,29 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
         },
       });
     });
+
+    // Episodic recall search
+    recallMutateMock.mockResolvedValueOnce({
+      query: "zephyr",
+      searched_session_count: 2,
+      matches: [
+        {
+          session_id: "sess_home_1",
+          session_title: "Jarvis Home",
+          item_id: "item_1",
+          role: "user",
+          snippet: "We chose zephyr protocol for telemetry streaming.",
+          created_at: 100,
+          scope: "bot",
+        },
+      ],
+    });
+    fireEvent.change(screen.getByTestId("bot-recall-input"), {
+      target: { value: "zephyr" },
+    });
+    await user.click(screen.getByTestId("bot-recall-submit"));
+    expect(await screen.findByTestId("bot-recall-results")).toHaveTextContent(
+      /zephyr protocol/i,
+    );
   });
 });
