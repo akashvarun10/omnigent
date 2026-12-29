@@ -13,13 +13,16 @@ import {
   listBotTemplates,
   messageBot,
   patchBotMemory,
+  pinBotMemory,
   putBotCoreMemory,
   putBotMemory,
   putSharedBotProfile,
   recallBotMemory,
   refreshBotSnapshot,
+  reviewBotPlaybook,
   setBotSessionNoMemory,
   switchBotRuntime,
+  undoBotMemory,
   updateBot,
   type BotDetail,
   type BotExchangeRecord,
@@ -317,6 +320,46 @@ export function useSetBotSessionNoMemory() {
       enabled: boolean;
     }) => setBotSessionNoMemory(botId, sessionId, enabled),
     onSuccess: (_res, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function useReviewBotPlaybook() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      botId,
+      path,
+      decision,
+    }: {
+      botId: string;
+      path: string;
+      decision: "approve" | "reject" | "restore";
+    }) => reviewBotPlaybook(botId, { path, decision }),
+    onSuccess: (_entry, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function usePinBotMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, path, pinned }: { botId: string; path: string; pinned: boolean }) =>
+      pinBotMemory(botId, { path, pinned }),
+    onSuccess: (_entry, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function useUndoBotMemory() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, path }: { botId: string; path: string }) => undoBotMemory(botId, path),
+    onSuccess: (_entry, { botId }) => {
       void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
     },
   });

@@ -16,6 +16,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { CLAUDE_NATIVE_EFFORTS, PI_NATIVE_EFFORTS } from "@/components/HarnessConfigControls";
 import { BotActivityStrip } from "@/components/bots/BotActivityStrip";
 import { BOT_AVATAR_PRESETS, BOT_STATUS_VISUALS, BotAvatar } from "@/components/bots/BotAvatar";
+import { BotPlaybookReviewCard } from "@/components/bots/BotPlaybookReviewCard";
 import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,11 +36,14 @@ import {
   useBots,
   useDeleteBot,
   useDeleteBotMemory,
+  usePinBotMemory,
   usePutBotCoreMemory,
   usePutBotMemory,
   usePutSharedBotProfile,
   useRecallBotMemory,
   useRefreshBotSnapshot,
+  useReviewBotPlaybook,
+  useUndoBotMemory,
   useUpdateBot,
 } from "@/hooks/useBots";
 import { useProjects } from "@/hooks/useConversations";
@@ -98,7 +102,13 @@ export interface BotInspectorPanelProps {
 }
 
 type InspectorTab = "home" | "memory" | "routines" | "setup";
-type MemorySubTab = "core" | "profile" | "topics";
+type MemorySubTab = "core" | "profile" | "topics" | "playbooks";
+
+const PLAYBOOK_STARTER_TEMPLATE =
+  "## When to Use\nDescribe when to invoke this workflow.\n\n" +
+  "## Procedure\n1. Step one.\n2. Step two.\n\n" +
+  "## Pitfalls\n- Known edge cases to avoid.\n\n" +
+  "## Verification\nHow to confirm success.";
 
 export function BotInspectorPanel({
   detail,
@@ -122,6 +132,26 @@ export function BotInspectorPanel({
   const coreMemory = coreMemoryRaw ?? emptyCuratedState(DEFAULT_CORE_CHAR_LIMIT);
   const sharedProfile = sharedProfileRaw ?? emptyCuratedState(DEFAULT_PROFILE_CHAR_LIMIT);
   const useSharedProfile = bot.use_shared_profile ?? true;
+  const playbookWriteApproval = bot.playbook_write_approval ?? true;
+
+  const topicEntries = useMemo(
+    () => memory.filter((entry) => entry.kind !== "playbook"),
+    [memory],
+  );
+  const playbookEntries = useMemo(
+    () =>
+      memory
+        .filter((entry) => entry.kind === "playbook")
+        .sort((a, b) => {
+          const rank = (s?: string) => (s === "staged" ? 0 : s === "active" ? 1 : 2);
+          return rank(a.status) - rank(b.status) || a.path.localeCompare(b.path);
+        }),
+    [memory],
+  );
+  const stagedPlaybookCount = useMemo(
+    () => playbookEntries.filter((entry) => entry.status === "staged").length,
+    [playbookEntries],
+  );
 
   const [tab, setTab] = useState<InspectorTab>("home");
   const [memorySubTab, setMemorySubTab] = useState<MemorySubTab>("core");
@@ -144,6 +174,15 @@ export function BotInspectorPanel({
   const putSharedProfileMutation = usePutSharedBotProfile();
   const refreshSnapshotMutation = useRefreshBotSnapshot();
   const recallMutation = useRecallBotMemory();
+  const reviewPlaybookMutation = useReviewBotPlaybook();
+  const pinMemoryMutation = usePinBotMemory();
+  const undoMemoryMutation = useUndoBotMemory();
+
+  // Playbook inline composer state
+  const [playbookPathInput, setPlaybookPathInput] = useState("playbooks/");
+  const [playbookDescInput, setPlaybookDescInput] = useState("");
+  const [playbookContentInput, setPlaybookContentInput] = useState(PLAYBOOK_STARTER_TEMPLATE);
+  const [playbookError, setPlaybookError] = useState<string | null>(null);
 
   // Core memory inline editor state
   const [coreInput, setCoreInput] = useState("");
@@ -709,7 +748,7 @@ export function BotInspectorPanel({
           <div
             role="tablist"
             aria-label="Bot memory sections"
-            className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-card/40 p-1"
+            className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-card/40 p-1"
           >
             <button
               type="button"
@@ -718,7 +757,7 @@ export function BotInspectorPanel({
               data-testid="bot-memory-subtab-core"
               onClick={() => setMemorySubTab("core")}
               className={cn(
-                "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                "rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
                 memorySubTab === "core"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -733,13 +772,13 @@ export function BotInspectorPanel({
               data-testid="bot-memory-subtab-profile"
               onClick={() => setMemorySubTab("profile")}
               className={cn(
-                "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                "rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
                 memorySubTab === "profile"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              Shared Profile
+              Profile
             </button>
             <button
               type="button"
@@ -748,13 +787,33 @@ export function BotInspectorPanel({
               data-testid="bot-memory-subtab-topics"
               onClick={() => setMemorySubTab("topics")}
               className={cn(
-                "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                "rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
                 memorySubTab === "topics"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              Topics ({memory.length})
+              Topics ({topicEntries.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={memorySubTab === "playbooks"}
+              data-testid="bot-memory-subtab-playbooks"
+              onClick={() => setMemorySubTab("playbooks")}
+              className={cn(
+                "relative rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
+                memorySubTab === "playbooks"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Playbooks
+              {stagedPlaybookCount > 0 && (
+                <span className="ml-1 inline-flex rounded-full bg-amber-500/20 px-1 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                  {stagedPlaybookCount}
+                </span>
+              )}
             </button>
           </div>
 
@@ -1068,13 +1127,13 @@ export function BotInspectorPanel({
                 </div>
               </form>
 
-              {memory.length === 0 ? (
+              {topicEntries.length === 0 ? (
                 <p className="rounded-lg border border-border bg-card/40 px-3 py-2 text-xs text-muted-foreground">
-                  No saved memories for {bot.name} yet.
+                  No saved topic memories for {bot.name} yet.
                 </p>
               ) : (
                 <ul className="flex flex-col gap-2">
-                  {memory.map((entry) => (
+                  {topicEntries.map((entry) => (
                     <li
                       key={entry.path}
                       className="flex flex-col gap-1 rounded-lg border border-border bg-card/60 px-3 py-2 text-xs"
@@ -1118,6 +1177,173 @@ export function BotInspectorPanel({
                   ))}
                 </ul>
               )}
+            </div>
+          )}
+
+          {memorySubTab === "playbooks" && (
+            <div className="flex flex-col gap-3">
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border bg-card/40 px-3 py-2 text-xs">
+                <Checkbox
+                  checked={playbookWriteApproval}
+                  onCheckedChange={(checked) => {
+                    const next = Boolean(checked);
+                    void updateBotMutation
+                      .mutateAsync({ botId: bot.id, payload: { playbook_write_approval: next } })
+                      .then(() =>
+                        toast.success(
+                          next
+                            ? "Bot-authored playbooks will stage for your approval."
+                            : "Bot-authored playbooks will activate immediately.",
+                        ),
+                      )
+                      .catch((err: unknown) =>
+                        toast.error(err instanceof Error ? err.message : "Failed to update setting."),
+                      );
+                  }}
+                  data-testid="bot-playbook-approval-toggle"
+                  className="mt-0.5"
+                />
+                <span className="flex flex-col gap-0.5">
+                  <span className="font-medium text-foreground">Require approval for bot playbooks</span>
+                  <span className="text-[11px] text-muted-foreground">
+                    Staged playbooks stay out of {bot.name}&apos;s prompt until approved.
+                  </span>
+                </span>
+              </label>
+
+              {playbookEntries.length === 0 ? (
+                <p className="rounded-lg border border-border bg-card/40 px-3 py-2 text-xs text-muted-foreground">
+                  No procedural playbooks yet. Add one below or let {bot.name} stage a workflow.
+                </p>
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {playbookEntries.map((entry) => (
+                    <BotPlaybookReviewCard
+                      key={entry.path}
+                      entry={entry}
+                      busy={
+                        reviewPlaybookMutation.isPending ||
+                        pinMemoryMutation.isPending ||
+                        undoMemoryMutation.isPending ||
+                        deleteMemoryMutation.isPending
+                      }
+                      onApprove={(item) => {
+                        void reviewPlaybookMutation
+                          .mutateAsync({ botId: bot.id, path: item.path, decision: "approve" })
+                          .then(() => toast.success(`Approved ${item.path}`))
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Approve failed."),
+                          );
+                      }}
+                      onReject={(item) => {
+                        void reviewPlaybookMutation
+                          .mutateAsync({ botId: bot.id, path: item.path, decision: "reject" })
+                          .then(() => toast.success(`Archived ${item.path}`))
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Reject failed."),
+                          );
+                      }}
+                      onRestore={(item) => {
+                        void reviewPlaybookMutation
+                          .mutateAsync({ botId: bot.id, path: item.path, decision: "restore" })
+                          .then(() => toast.success(`Restored ${item.path}`))
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Restore failed."),
+                          );
+                      }}
+                      onTogglePin={(item) => {
+                        void pinMemoryMutation
+                          .mutateAsync({
+                            botId: bot.id,
+                            path: item.path,
+                            pinned: !item.pinned,
+                          })
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Pin update failed."),
+                          );
+                      }}
+                      onUndo={(item) => {
+                        void undoMemoryMutation
+                          .mutateAsync({ botId: bot.id, path: item.path })
+                          .then(() => toast.success(`Restored previous version of ${item.path}`))
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Undo failed."),
+                          );
+                      }}
+                      onDelete={(item) => void handleDeleteMemory(item)}
+                    />
+                  ))}
+                </ul>
+              )}
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const path = playbookPathInput.trim();
+                  if (!path || path === "playbooks/") {
+                    setPlaybookError("Provide a playbook path (e.g. playbooks/release.md).");
+                    return;
+                  }
+                  setPlaybookError(null);
+                  void putMemoryMutation
+                    .mutateAsync({
+                      botId: bot.id,
+                      payload: {
+                        path,
+                        description: playbookDescInput.trim(),
+                        content: playbookContentInput,
+                        kind: "playbook",
+                      },
+                    })
+                    .then(() => {
+                      setPlaybookPathInput("playbooks/");
+                      setPlaybookDescInput("");
+                      setPlaybookContentInput(PLAYBOOK_STARTER_TEMPLATE);
+                      toast.success("Playbook saved.");
+                    })
+                    .catch((err: unknown) =>
+                      setPlaybookError(err instanceof Error ? err.message : "Failed to save playbook."),
+                    );
+                }}
+                className="flex flex-col gap-2 rounded-lg border border-border bg-card/60 p-3"
+              >
+                <span className="text-xs font-medium text-foreground">New 4-section playbook</span>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input
+                    value={playbookPathInput}
+                    onChange={(e) => setPlaybookPathInput(e.target.value)}
+                    placeholder="playbooks/release.md"
+                    data-testid="bot-playbook-path-input"
+                  />
+                  <Input
+                    value={playbookDescInput}
+                    onChange={(e) => setPlaybookDescInput(e.target.value)}
+                    placeholder="One-line summary"
+                    data-testid="bot-playbook-desc-input"
+                  />
+                </div>
+                <Textarea
+                  value={playbookContentInput}
+                  onChange={(e) => setPlaybookContentInput(e.target.value)}
+                  rows={5}
+                  data-testid="bot-playbook-content-input"
+                />
+                {playbookError && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {playbookError}
+                  </p>
+                )}
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    size="sm"
+                    loading={putMemoryMutation.isPending}
+                    data-testid="bot-playbook-save"
+                  >
+                    Save playbook
+                  </Button>
+                </div>
+              </form>
             </div>
           )}
 

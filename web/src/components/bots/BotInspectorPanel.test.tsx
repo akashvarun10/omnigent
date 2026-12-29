@@ -14,6 +14,9 @@ const refreshSnapshotMutateMock = vi.fn();
 const putMemoryMutateMock = vi.fn();
 const deleteMemoryMutateMock = vi.fn();
 const recallMutateMock = vi.fn();
+const reviewPlaybookMutateMock = vi.fn();
+const pinMemoryMutateMock = vi.fn();
+const undoMemoryMutateMock = vi.fn();
 
 vi.mock("@/hooks/useBots", () => ({
   useBots: () => ({ data: [], isLoading: false, error: null }),
@@ -25,6 +28,9 @@ vi.mock("@/hooks/useBots", () => ({
   usePutSharedBotProfile: () => ({ mutateAsync: putProfileMutateMock, isPending: false }),
   useRefreshBotSnapshot: () => ({ mutateAsync: refreshSnapshotMutateMock, isPending: false }),
   useRecallBotMemory: () => ({ mutateAsync: recallMutateMock, isPending: false }),
+  useReviewBotPlaybook: () => ({ mutateAsync: reviewPlaybookMutateMock, isPending: false }),
+  usePinBotMemory: () => ({ mutateAsync: pinMemoryMutateMock, isPending: false }),
+  useUndoBotMemory: () => ({ mutateAsync: undoMemoryMutateMock, isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({
@@ -245,5 +251,46 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
     expect(await screen.findByTestId("bot-recall-results")).toHaveTextContent(
       /zephyr protocol/i,
     );
+  });
+
+  it("renders staged playbook queue and approves staged playbooks", async () => {
+    const user = userEvent.setup();
+    reviewPlaybookMutateMock.mockResolvedValueOnce({
+      path: "playbooks/pr-release.md",
+      description: "PR release gates",
+      content: "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+      updated_at: 20,
+      kind: "playbook",
+      status: "active",
+      source_kind: "bot",
+    });
+    const withPlaybook: BotDetail = {
+      ...baseDetail,
+      memory: [
+        ...baseDetail.memory,
+        {
+          path: "playbooks/pr-release.md",
+          description: "PR release gates",
+          content: "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+          updated_at: 15,
+          kind: "playbook",
+          status: "staged",
+          source_kind: "bot",
+        },
+      ],
+    };
+    renderInspector(withPlaybook);
+    await user.click(screen.getByRole("tab", { name: /memory/i }));
+    await user.click(screen.getByTestId("bot-memory-subtab-playbooks"));
+
+    expect(screen.getByTestId("bot-playbook-card-playbooks/pr-release.md")).toBeInTheDocument();
+    await user.click(screen.getByTestId("bot-playbook-approve-playbooks/pr-release.md"));
+    await waitFor(() => {
+      expect(reviewPlaybookMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        path: "playbooks/pr-release.md",
+        decision: "approve",
+      });
+    });
   });
 });

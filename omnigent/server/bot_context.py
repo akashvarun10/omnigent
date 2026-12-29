@@ -335,14 +335,34 @@ def build_project_context_digest(
 
 
 def _format_memory_index(memory_entries: Sequence[BotMemoryEntry]) -> str:
-    if not memory_entries:
+    active = [entry for entry in memory_entries if entry.status == "active"]
+    if not active:
         return "(no saved memory entries)"
+    # Show pinned entries and playbooks clearly in Level-0 TOC for progressive disclosure.
+    ordered = sorted(
+        active,
+        key=lambda entry: (
+            0 if entry.pinned else 1,
+            0 if entry.kind == "playbook" else 1,
+            entry.path,
+        ),
+    )
     lines: list[str] = []
     used = 0
-    total = len(memory_entries)
-    for idx, entry in enumerate(memory_entries):
+    total = len(ordered)
+    for idx, entry in enumerate(ordered):
+        tags: list[str] = []
+        if entry.kind == "playbook":
+            tags.append("playbook")
+        if entry.pinned:
+            tags.append("pinned")
+        tag_prefix = f"[{', '.join(tags)}] " if tags else ""
         desc = _truncate(_defang(entry.description.strip()), 200, suffix="…")
-        line = f"- {_defang(entry.path)}: {desc}" if desc else f"- {_defang(entry.path)}"
+        line = (
+            f"- {tag_prefix}{_defang(entry.path)}: {desc}"
+            if desc
+            else f"- {tag_prefix}{_defang(entry.path)}"
+        )
         reserve = 64 if idx < total - 1 else 0
         if used + len(line) + (1 if lines else 0) + reserve > _MEMORY_INDEX_MAX_CHARS:
             remaining = total - idx
@@ -492,6 +512,9 @@ def _memory_snapshot_fingerprint(
             [
                 entry.path,
                 entry.description,
+                entry.kind,
+                entry.status,
+                entry.pinned,
                 hashlib.sha256(entry.content.encode("utf-8")).hexdigest(),
             ]
             for entry in sorted(memory_entries, key=lambda entry: entry.path)
