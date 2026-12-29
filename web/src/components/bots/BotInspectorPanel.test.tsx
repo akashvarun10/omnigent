@@ -17,6 +17,32 @@ const recallMutateMock = vi.fn();
 const reviewPlaybookMutateMock = vi.fn();
 const pinMemoryMutateMock = vi.fn();
 const undoMemoryMutateMock = vi.fn();
+const triggerDreamMutateMock = vi.fn();
+const undoDreamMutateMock = vi.fn();
+
+const dreamRunsFixture = [
+  {
+    id: "drm_1",
+    bot_id: "bot_jarvis",
+    trigger: "manual" as const,
+    started_at: 1700000000,
+    finished_at: 1700000002,
+    entries_checked: 3,
+    entries_changed: 1,
+    mutations: [
+      {
+        path: "topics/consolidated.md",
+        action: "folded" as const,
+        summary: "Folded 1 working note(s)",
+        before_content: null,
+        after_content: "- Prefer concise diffs.",
+        before_status: null,
+        after_status: "active",
+      },
+    ],
+    undone_at: null,
+  },
+];
 
 vi.mock("@/hooks/useBots", () => ({
   useBots: () => ({ data: [], isLoading: false, error: null }),
@@ -31,6 +57,9 @@ vi.mock("@/hooks/useBots", () => ({
   useReviewBotPlaybook: () => ({ mutateAsync: reviewPlaybookMutateMock, isPending: false }),
   usePinBotMemory: () => ({ mutateAsync: pinMemoryMutateMock, isPending: false }),
   useUndoBotMemory: () => ({ mutateAsync: undoMemoryMutateMock, isPending: false }),
+  useBotDreamRuns: () => ({ data: dreamRunsFixture, isLoading: false }),
+  useTriggerBotDream: () => ({ mutateAsync: triggerDreamMutateMock, isPending: false }),
+  useUndoBotDreamRun: () => ({ mutateAsync: undoDreamMutateMock, isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({
@@ -290,6 +319,35 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
         botId: "bot_jarvis",
         path: "playbooks/pr-release.md",
         decision: "approve",
+      });
+    });
+  });
+
+  it("renders offline /dream audit log, triggers Dream now, and supports 1-click Undo", async () => {
+    const user = userEvent.setup();
+    triggerDreamMutateMock.mockResolvedValueOnce(dreamRunsFixture[0]);
+    undoDreamMutateMock.mockResolvedValueOnce({ ...dreamRunsFixture[0], undone_at: 1700000010 });
+
+    renderInspector(baseDetail);
+    await user.click(screen.getByRole("tab", { name: /memory/i }));
+    await user.click(screen.getByTestId("bot-memory-subtab-dream"));
+
+    expect(screen.getByTestId("bot-memory-dream-log")).toBeInTheDocument();
+    expect(screen.getByTestId("bot-dream-run-drm_1")).toHaveTextContent("1 changed / 3 checked");
+
+    await user.click(screen.getByTestId("bot-dream-now"));
+    await waitFor(() => {
+      expect(triggerDreamMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        trigger: "manual",
+      });
+    });
+
+    await user.click(screen.getByTestId("bot-dream-undo-drm_1"));
+    await waitFor(() => {
+      expect(undoDreamMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        runId: "drm_1",
       });
     });
   });

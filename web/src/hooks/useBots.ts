@@ -7,6 +7,7 @@ import {
   getBot,
   getBotProjectContext,
   handoffBotSession,
+  listBotDreamRuns,
   listBotExchanges,
   listBotMemory,
   listBots,
@@ -22,9 +23,12 @@ import {
   reviewBotPlaybook,
   setBotSessionNoMemory,
   switchBotRuntime,
+  triggerBotDream,
+  undoBotDreamRun,
   undoBotMemory,
   updateBot,
   type BotDetail,
+  type BotDreamRunRecord,
   type BotExchangeRecord,
   type BotMemoryEntry,
   type BotProjectContextResponse,
@@ -361,6 +365,45 @@ export function useUndoBotMemory() {
     mutationFn: ({ botId, path }: { botId: string; path: string }) => undoBotMemory(botId, path),
     onSuccess: (_entry, { botId }) => {
       void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function botDreamRunsQueryKey(botId: string) {
+  return ["bots", botId, "dream-runs"] as const;
+}
+
+export function useBotDreamRuns(botId: string | undefined, enabled = true) {
+  const botsEnabled = useBotsEnabled();
+  return useQuery<BotDreamRunRecord[]>({
+    queryKey: botDreamRunsQueryKey(botId ?? ""),
+    queryFn: ({ signal }) => listBotDreamRuns(botId!, 20, signal),
+    enabled: botsEnabled && Boolean(botId) && enabled,
+    staleTime: 10_000,
+    retry: (failureCount, error) => failureCount < 2 && isRetryableRequestError(error),
+  });
+}
+
+export function useTriggerBotDream() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, trigger }: { botId: string; trigger?: "manual" | "scheduled" }) =>
+      triggerBotDream(botId, trigger ?? "manual"),
+    onSuccess: (_run, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: botDreamRunsQueryKey(botId) });
+    },
+  });
+}
+
+export function useUndoBotDreamRun() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ botId, runId }: { botId: string; runId: string }) =>
+      undoBotDreamRun(botId, runId),
+    onSuccess: (_run, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      void queryClient.invalidateQueries({ queryKey: botDreamRunsQueryKey(botId) });
     },
   });
 }

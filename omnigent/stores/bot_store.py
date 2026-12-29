@@ -61,13 +61,16 @@ _BOT_MEMORY_KEY_PREFIX = "bots.v1.memory."
 _BOT_SHARED_PROFILE_KEY = "bots.v1.shared_profile"
 _BOT_CORE_KEY_PREFIX = "bots.v1.core."
 _BOT_SNAPSHOT_KEY_PREFIX = "bots.v1.snapshot."
+_BOT_DREAM_RUNS_KEY_PREFIX = "bots.v1.dream_runs."
 _BOT_EXCHANGES_KEY = "bots.v1.exchanges"
 
+_MAX_DREAM_RUNS_PER_BOT = 30
 _MAX_ROSTER_DECODED_BYTES = 64 * 1024
 _MAX_BOT_DECODED_BYTES = 512 * 1024
 _MAX_MEMORY_DECODED_BYTES = MAX_MEMORY_ENTRIES_PER_BOT * (MAX_MEMORY_CONTENT_BYTES * 2 + 2_048)
 _MAX_CURATED_DECODED_BYTES = 64 * 1024
 _MAX_SNAPSHOT_DECODED_BYTES = 128 * 1024
+_MAX_DREAM_RUNS_DECODED_BYTES = 512 * 1024
 _MAX_EXCHANGES_DECODED_BYTES = 8 * 1024 * 1024
 _MAX_BOT_NAME_CHARS = 120
 _MAX_BOT_TITLE_CHARS = 200
@@ -123,6 +126,7 @@ _UPDATABLE_BOT_FIELDS = frozenset(
         "max_hop_depth",
         "use_shared_profile",
         "playbook_write_approval",
+        "dream_enabled",
     }
 )
 
@@ -153,6 +157,7 @@ class BotRecord(BaseModel):
     max_hop_depth: int = Field(default=2, ge=0, le=10)
     use_shared_profile: bool = True
     playbook_write_approval: bool = True
+    dream_enabled: bool = True
     created_by_bot_id: str | None = None
     created_at: int
     updated_at: int
@@ -209,6 +214,32 @@ class BotSessionSnapshot(BaseModel):
     use_shared_profile: bool = True
     frozen_at: int = 0
     fingerprint: str = ""
+
+
+class BotDreamMutation(BaseModel):
+    """Single reversible change applied by an offline /dream consolidation run."""
+
+    path: str
+    action: Literal["verified", "folded", "promoted", "demoted", "pruned", "corrected"]
+    summary: str = ""
+    before_content: str | None = None
+    after_content: str | None = None
+    before_status: Literal["active", "staged", "archived"] | None = None
+    after_status: Literal["active", "staged", "archived"] | None = None
+
+
+class BotDreamRunRecord(BaseModel):
+    """Audit record for one offline /dream consolidation pass (supports 1-click Undo)."""
+
+    id: str
+    bot_id: str
+    trigger: Literal["manual", "scheduled", "hook"] = "manual"
+    started_at: int
+    finished_at: int
+    entries_checked: int = 0
+    entries_changed: int = 0
+    mutations: list[BotDreamMutation] = Field(default_factory=list)
+    undone_at: int | None = None
 
 
 class BotExchangeRecord(BaseModel):
@@ -269,6 +300,25 @@ def _core_key(bot_id: str) -> str:
 
 def _snapshot_key(session_id: str) -> str:
     return f"{_BOT_SNAPSHOT_KEY_PREFIX}{session_id}"
+
+
+def _dream_runs_key(bot_id: str) -> str:
+    return f"{_BOT_DREAM_RUNS_KEY_PREFIX}{bot_id}"
+
+
+def _decode_dream_runs(raw: bytes | str | memoryview | None) -> list[BotDreamRunRecord]:
+    parsed = _decode_json(raw, max_decoded_bytes=_MAX_DREAM_RUNS_DECODED_BYTES)
+    if not isinstance(parsed, list):
+        return []
+    runs: list[BotDreamRunRecord] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        try:
+            runs.append(BotDreamRunRecord.model_validate(item))
+        except ValidationError:
+            continue
+    return runs
 
 
 def _dedupe_strings(values: Iterable[str], *, limit: int, label: str) -> list[str]:
@@ -991,7 +1041,12 @@ class BotStore:
                 raise OmnigentError(
                     "The primary bot cannot be deleted", code=ErrorCode.INVALID_INPUT
                 )
-            keys_to_delete = [_bot_key(target.id), _memory_key(target.id), _core_key(target.id)]
+            keys_to_delete = [
+                _bot_key(target.id),
+                _memory_key(target.id),
+                _core_key(target.id),
+                _dream_runs_key(target.id),
+            ]
             if target.home_session_id:
                 keys_to_delete.append(_snapshot_key(target.home_session_id))
             for sid in target.thread_session_ids:
@@ -1862,6 +1917,123 @@ class BotStore:
             ]
         return list(reversed(exchanges))[:clamped_limit]
 
+    def list_dream_runs(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[BotDreamRunRecord]:
+        """Return recent offline /dream consolidation runs newest-first."""
+        clamped = max(0, min(limit, _MAX_DREAM_RUNS_PER_BOT))
+        if clamped == 0:
+            return []
+        pref_uid = _pref_user_id(user_id)
+        with self._session("list_bot_dream_runs_readonly") as session:
+            target = _find_bot_in_session(session, pref_uid, bot_id)
+            resolved_id = target.id if target is not None else bot_id
+            if not BOT_ID_PATTERN.fullmatch(resolved_id):
+                return []
+            runs = _decode_dream_runs(_read_raw(session, pref_uid, _dream_runs_key(resolved_id)))
+        return runs[:clamped]
+
+    def record_dream_run(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        run: BotDreamRunRecord,
+    ) -> BotDreamRunRecord:
+        """Append one /dream audit record (newest-first, bounded to 30 runs)."""
+        pref_uid = _pref_user_id(user_id)
+
+        def write(session: Session) -> BotDreamRunRecord:
+            _lock_user(session, user_id, pref_uid)
+            target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            existing = _decode_dream_runs(
+                _read_raw(session, pref_uid, _dream_runs_key(target.id), for_update=True)
+            )
+            trimmed = [run, *existing][:_MAX_DREAM_RUNS_PER_BOT]
+            upsert_preference_row(
+                session,
+                user_id=pref_uid,
+                key=_dream_runs_key(target.id),
+                value=json.dumps([r.model_dump() for r in trimmed], separators=(",", ":")),
+            )
+            return run
+
+        return run_write_transaction(self._session_immediate, "record_bot_dream_run", write)
+
+    def undo_dream_run(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        run_id: str,
+    ) -> BotDreamRunRecord:
+        """Atomically revert all memory entry mutations applied by ``run_id`` (1-click Undo)."""
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+
+        def write(session: Session) -> BotDreamRunRecord:
+            _lock_user(session, user_id, pref_uid)
+            target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+            if target is None:
+                raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+            runs = _decode_dream_runs(
+                _read_raw(session, pref_uid, _dream_runs_key(target.id), for_update=True)
+            )
+            idx = next((i for i, r in enumerate(runs) if r.id == run_id), None)
+            if idx is None:
+                raise OmnigentError(f"Dream run {run_id!r} not found", code=ErrorCode.NOT_FOUND)
+            target_run = runs[idx]
+            if target_run.undone_at is not None:
+                return target_run
+
+            entries = _decode_memory_entries(
+                _read_raw(session, pref_uid, _memory_key(target.id), for_update=True)
+            )
+            by_path = {entry.path: entry for entry in entries}
+            for mut in reversed(target_run.mutations):
+                if mut.before_content is None and mut.before_status is None:
+                    by_path.pop(mut.path, None)
+                    continue
+                existing = by_path.get(mut.path)
+                if existing is not None:
+                    updates: dict[str, Any] = {"updated_at": now_ts}
+                    if mut.before_content is not None:
+                        updates["content"] = mut.before_content
+                    if mut.before_status is not None:
+                        updates["status"] = mut.before_status
+                    by_path[mut.path] = existing.model_copy(update=updates)
+            ordered = [by_path[p] for p in sorted(by_path)]
+            if ordered:
+                upsert_preference_row(
+                    session,
+                    user_id=pref_uid,
+                    key=_memory_key(target.id),
+                    value=json.dumps([e.model_dump() for e in ordered], separators=(",", ":")),
+                )
+            else:
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == pref_uid,
+                        SqlPreference.key == _memory_key(target.id),
+                    )
+                )
+            reverted_run = target_run.model_copy(update={"undone_at": now_ts})
+            runs[idx] = reverted_run
+            upsert_preference_row(
+                session,
+                user_id=pref_uid,
+                key=_dream_runs_key(target.id),
+                value=json.dumps([r.model_dump() for r in runs], separators=(",", ":")),
+            )
+            return reverted_run
+
+        return run_write_transaction(self._session_immediate, "undo_bot_dream_run", write)
+
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows
 _stores: dict[str, BotStore] = {}
@@ -1911,6 +2083,8 @@ __all__ = [
     "PRIMARY_BOT_ID",
     "PRIMARY_BOT_SLUG",
     "BotCuratedMemory",
+    "BotDreamMutation",
+    "BotDreamRunRecord",
     "BotExchangeRecord",
     "BotMemoryEntry",
     "BotRecord",

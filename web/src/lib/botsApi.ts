@@ -37,6 +37,7 @@ export interface BotRecord {
   max_hop_depth: number;
   use_shared_profile?: boolean;
   playbook_write_approval?: boolean;
+  dream_enabled?: boolean;
   created_by_bot_id: string | null;
   created_at: number;
   updated_at: number;
@@ -228,6 +229,7 @@ export interface UpdateBotPayload {
   max_hop_depth?: number | null;
   use_shared_profile?: boolean;
   playbook_write_approval?: boolean;
+  dream_enabled?: boolean;
   sync_active_session?: boolean;
 }
 
@@ -649,4 +651,60 @@ export async function undoBotMemory(botId: string, path: string): Promise<BotMem
     body: JSON.stringify({ path }),
   });
   return readJsonOrThrow<BotMemoryEntry>(res);
+}
+
+export interface BotDreamMutation {
+  path: string;
+  action: "folded" | "promoted" | "demoted" | "pruned" | "corrected";
+  summary: string;
+  before_content: string | null;
+  after_content: string | null;
+  before_status: string | null;
+  after_status: string | null;
+}
+
+export interface BotDreamRunRecord {
+  id: string;
+  bot_id: string;
+  trigger: "manual" | "scheduled" | "hook";
+  started_at: number;
+  finished_at: number;
+  entries_checked: number;
+  entries_changed: number;
+  mutations: BotDreamMutation[];
+  undone_at: number | null;
+}
+
+export async function triggerBotDream(
+  botId: string,
+  trigger: "manual" | "scheduled" = "manual",
+): Promise<BotDreamRunRecord> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/dream?trigger=${encodeURIComponent(trigger)}`,
+    { method: "POST" },
+  );
+  const body = await readJsonOrThrow<{ run: BotDreamRunRecord }>(res);
+  return body.run;
+}
+
+export async function listBotDreamRuns(
+  botId: string,
+  limit = 20,
+  signal?: AbortSignal,
+): Promise<BotDreamRunRecord[]> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/dream-runs?limit=${encodeURIComponent(String(limit))}`,
+    signal ? { signal } : undefined,
+  );
+  const body = await readJsonOrThrow<{ runs: BotDreamRunRecord[] }>(res);
+  return body.runs;
+}
+
+export async function undoBotDreamRun(botId: string, runId: string): Promise<BotDreamRunRecord> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/dream-runs/${encodeURIComponent(runId)}/undo`,
+    { method: "POST" },
+  );
+  const body = await readJsonOrThrow<{ run: BotDreamRunRecord }>(res);
+  return body.run;
 }
