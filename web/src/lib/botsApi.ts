@@ -1,0 +1,449 @@
+import { apiErrorFromResponse } from "@/lib/apiError";
+import { authenticatedFetch } from "@/lib/identity";
+
+export type BotLiveStatus = "idle" | "thinking" | "working" | "waiting" | "blocked" | "done";
+
+export type BotExecutionMode = "local" | "auto" | "cloud";
+
+export type BotContextMode = "none" | "status" | "transcript";
+
+export type BotExchangeKind =
+  "bot_to_bot" | "bot_to_project" | "bot_to_session" | "session_to_bot" | "runtime_switch";
+
+export type BotExchangeStatus =
+  "delivered" | "queued" | "completed" | "failed" | "refused" | "runner_unavailable";
+
+export interface BotRecord {
+  id: string;
+  slug: string;
+  name: string;
+  title: string;
+  avatar_seed: string;
+  instructions: string;
+  is_primary: boolean;
+  default_agent_id: string | null;
+  default_harness: string | null;
+  default_model: string | null;
+  default_reasoning_effort: string | null;
+  execution_mode: BotExecutionMode;
+  default_host_id: string | null;
+  default_host_type: "external" | "managed";
+  default_sandbox_provider: string | null;
+  default_workspace: string | null;
+  home_session_id: string | null;
+  thread_session_ids: string[];
+  linked_project_ids: string[];
+  allowed_peer_bot_ids: string[] | null;
+  max_hop_depth: number;
+  created_by_bot_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BotSummary extends BotRecord {
+  status: BotLiveStatus;
+  resolved_harness: string | null;
+  resolved_model: string | null;
+  resolved_reasoning_effort: string | null;
+  active_thread_count: number;
+  last_activity_at: number;
+  home_session_title: string | null;
+}
+
+export interface BotSessionSummary {
+  id: string;
+  title: string | null;
+  archived?: boolean;
+  live_status?: string | null;
+  status?: BotLiveStatus;
+  agent_id?: string | null;
+  harness?: string | null;
+  model_override?: string | null;
+  reported_model?: string | null;
+  reasoning_effort?: string | null;
+  host_id?: string | null;
+  workspace?: string | null;
+  project_id?: string | null;
+  thread_kind?: string | null;
+  updated_at?: number | null;
+  created_at?: number | null;
+}
+
+export interface BotMemoryEntry {
+  path: string;
+  description: string;
+  content: string;
+  updated_at: number;
+}
+
+export interface BotExchangeRecord {
+  id: string;
+  correlation_id: string;
+  kind: BotExchangeKind;
+  initiator_kind: "person" | "bot" | "routine";
+  source_bot_id: string | null;
+  source_bot_name: string | null;
+  source_session_id: string | null;
+  target_bot_id: string | null;
+  target_bot_name: string | null;
+  target_session_id: string | null;
+  project_id: string | null;
+  project_name: string | null;
+  hop_depth: number;
+  task: string;
+  constraints: string;
+  expected_output: string;
+  context_mode: string | null;
+  status: BotExchangeStatus;
+  refusal_reason: string | null;
+  response_summary: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BotProjectContextResponse {
+  bot_id: string;
+  project_id: string;
+  project_name: string;
+  digest: string;
+  session_count: number;
+  needs_attention_count: number;
+  working_count: number;
+  archived_count: number;
+}
+
+export interface BotRoutineSummary {
+  id: string;
+  name: string;
+  rrule: string | null;
+  timezone: string;
+  state: string;
+  agent_id: string;
+  session_id: string | null;
+  project_id: string | null;
+  last_run_at: number | null;
+  last_run_conversation_id: string | null;
+}
+
+export interface BotDetail {
+  bot: BotSummary;
+  home_session: BotSessionSummary | null;
+  threads: BotSessionSummary[];
+  memory: BotMemoryEntry[];
+  linked_projects: BotProjectContextResponse[];
+  recent_exchanges: BotExchangeRecord[];
+  routines: BotRoutineSummary[];
+}
+
+export interface BotTemplate {
+  id: string;
+  name: string;
+  title: string;
+  avatar_seed: string;
+  description: string;
+  instructions: string;
+  starter_prompts?: string[];
+}
+
+export interface CreateBotPayload {
+  slug?: string | null;
+  name: string;
+  title?: string | null;
+  template_id?: string | null;
+  avatar_seed?: string | null;
+  instructions?: string | null;
+  default_agent_id?: string | null;
+  default_harness?: string | null;
+  default_model?: string | null;
+  default_reasoning_effort?: string | null;
+  execution_mode?: BotExecutionMode | null;
+  default_host_id?: string | null;
+  default_host_type?: "external" | "managed" | null;
+  default_sandbox_provider?: string | null;
+  default_workspace?: string | null;
+  linked_project_ids?: string[];
+  allowed_peer_bot_ids?: string[] | null;
+  max_hop_depth?: number;
+}
+
+export interface UpdateBotPayload {
+  slug?: string | null;
+  name?: string | null;
+  title?: string | null;
+  avatar_seed?: string | null;
+  instructions?: string | null;
+  default_agent_id?: string | null;
+  default_harness?: string | null;
+  default_model?: string | null;
+  default_reasoning_effort?: string | null;
+  execution_mode?: BotExecutionMode | null;
+  default_host_id?: string | null;
+  default_host_type?: "external" | "managed" | null;
+  default_sandbox_provider?: string | null;
+  default_workspace?: string | null;
+  linked_project_ids?: string[] | null;
+  allowed_peer_bot_ids?: string[] | null;
+  max_hop_depth?: number | null;
+  sync_active_session?: boolean;
+}
+
+export interface EnsureBotSessionPayload {
+  agent_id?: string | null;
+  model_override?: string | null;
+  reasoning_effort?: string | null;
+  host_type?: "external" | "managed" | null;
+  sandbox_provider?: string | null;
+  host_id?: string | null;
+  workspace?: string | null;
+  project_id?: string | null;
+  title?: string | null;
+  create_topic_thread?: boolean;
+}
+
+export interface EnsureBotSessionResult {
+  bot: BotSummary;
+  session: BotSessionSummary;
+  session_id: string;
+  created: boolean;
+}
+
+export interface SwitchBotRuntimePayload {
+  agent_id?: string | null;
+  model_override?: string | null;
+  reasoning_effort?: string | null;
+  context_mode?: "status" | "transcript";
+  host_type?: "external" | "managed" | null;
+  sandbox_provider?: string | null;
+  host_id?: string | null;
+  workspace?: string | null;
+  execution_mode?: BotExecutionMode | null;
+  send_immediately?: boolean;
+}
+
+export interface SwitchBotRuntimeResult {
+  bot: BotSummary;
+  session: BotSessionSummary;
+  session_id: string;
+  handoff_prompt: string | null;
+  switched_in_place: boolean;
+  exchange: BotExchangeRecord;
+}
+
+export interface MessageBotPayload {
+  task: string;
+  constraints?: string | string[] | null;
+  expected_output?: string | null;
+  project_id?: string | null;
+  context_mode?: BotContextMode | null;
+  create_topic_thread?: boolean;
+}
+
+export interface MessageBotResult {
+  exchange: BotExchangeRecord;
+  delivered: boolean;
+  status: "delivered" | "runner_unavailable";
+  target_session_id: string;
+  handoff_prompt: string;
+  message?: string;
+}
+
+export interface HandoffBotSessionPayload {
+  direction: "session_to_bot" | "bot_to_session";
+  source_session_id?: string | null;
+  agent_id?: string | null;
+  task?: string | null;
+  title?: string | null;
+  context_mode?: "status" | "transcript";
+  create_topic_thread?: boolean;
+  project_id?: string | null;
+  model_override?: string | null;
+  reasoning_effort?: string | null;
+  host_type?: "external" | "managed" | null;
+  sandbox_provider?: string | null;
+  host_id?: string | null;
+  workspace?: string | null;
+  send_immediately?: boolean;
+}
+
+export interface HandoffBotSessionResult {
+  bot: BotSummary;
+  session?: BotSessionSummary;
+  session_id: string;
+  delivered?: boolean;
+  status?: "delivered" | "runner_unavailable";
+  handoff_prompt: string;
+  exchange: BotExchangeRecord;
+  message?: string;
+}
+
+export interface PutBotMemoryPayload {
+  path: string;
+  content: string;
+  description?: string | null;
+}
+
+export interface BotsListResponse {
+  bots: BotSummary[];
+  primary_bot_id: string;
+}
+
+async function readJsonOrThrow<T>(res: Response): Promise<T> {
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as T;
+}
+
+export async function listBots(signal?: AbortSignal): Promise<BotSummary[]> {
+  const res = await authenticatedFetch("/v1/bots", signal ? { signal } : undefined);
+  const body = await readJsonOrThrow<BotsListResponse>(res);
+  return body.bots;
+}
+
+export async function listBotTemplates(signal?: AbortSignal): Promise<BotTemplate[]> {
+  const res = await authenticatedFetch("/v1/bots/templates", signal ? { signal } : undefined);
+  const body = await readJsonOrThrow<{ templates: BotTemplate[] }>(res);
+  return body.templates;
+}
+
+export async function createBot(payload: CreateBotPayload): Promise<BotSummary> {
+  const res = await authenticatedFetch("/v1/bots", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotSummary>(res);
+}
+
+export async function getBot(botId: string, signal?: AbortSignal): Promise<BotDetail> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}`,
+    signal ? { signal } : undefined,
+  );
+  return readJsonOrThrow<BotDetail>(res);
+}
+
+export async function updateBot(botId: string, payload: UpdateBotPayload): Promise<BotSummary> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotSummary>(res);
+}
+
+export async function deleteBot(botId: string): Promise<{ deleted: boolean; id: string }> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}`, {
+    method: "DELETE",
+  });
+  return readJsonOrThrow<{ deleted: boolean; id: string }>(res);
+}
+
+export async function ensureBotSession(
+  botId: string,
+  payload: EnsureBotSessionPayload = {},
+): Promise<EnsureBotSessionResult> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/ensure-session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<EnsureBotSessionResult>(res);
+}
+
+export async function switchBotRuntime(
+  botId: string,
+  payload: SwitchBotRuntimePayload,
+): Promise<SwitchBotRuntimeResult> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/switch-runtime`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<SwitchBotRuntimeResult>(res);
+}
+
+export async function messageBot(
+  targetBotId: string,
+  payload: MessageBotPayload,
+): Promise<MessageBotResult> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(targetBotId)}/message`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<MessageBotResult>(res);
+}
+
+export async function handoffBotSession(
+  botId: string,
+  payload: HandoffBotSessionPayload,
+): Promise<HandoffBotSessionResult> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/handoff-session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<HandoffBotSessionResult>(res);
+}
+
+export async function getBotProjectContext(
+  botId: string,
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<BotProjectContextResponse> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/projects/${encodeURIComponent(projectId)}/context`,
+    signal ? { signal } : undefined,
+  );
+  return readJsonOrThrow<BotProjectContextResponse>(res);
+}
+
+export async function listBotMemory(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<BotMemoryEntry[]> {
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/memory`,
+    signal ? { signal } : undefined,
+  );
+  const body = await readJsonOrThrow<{ entries: BotMemoryEntry[] }>(res);
+  return body.entries;
+}
+
+export async function putBotMemory(
+  botId: string,
+  payload: PutBotMemoryPayload,
+): Promise<BotMemoryEntry> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotMemoryEntry>(res);
+}
+
+export async function deleteBotMemory(botId: string, path: string): Promise<{ deleted: boolean }> {
+  const params = new URLSearchParams({ path });
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/memory?${params.toString()}`,
+    { method: "DELETE" },
+  );
+  return readJsonOrThrow<{ deleted: boolean }>(res);
+}
+
+export async function listBotExchanges(
+  botId: string,
+  scope?: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<BotExchangeRecord[]> {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
+  if (typeof limit === "number") params.set("limit", String(limit));
+  const query = params.size > 0 ? `?${params.toString()}` : "";
+  const res = await authenticatedFetch(
+    `/v1/bots/${encodeURIComponent(botId)}/exchanges${query}`,
+    signal ? { signal } : undefined,
+  );
+  const body = await readJsonOrThrow<{ exchanges: BotExchangeRecord[] }>(res);
+  return body.exchanges;
+}

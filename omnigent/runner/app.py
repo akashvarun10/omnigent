@@ -1286,6 +1286,29 @@ class InstructionComposition:
     composed: str | None
 
 
+def _with_session_instructions(
+    per_request_instructions: str | None,
+    conv_id: str,
+    harness_name: str | None,
+) -> str | None:
+    """Append ``latest_session_instructions(conv_id)`` for non-native harnesses.
+
+    Native harnesses deliver session instructions through their launch preamble
+    and hook channels; non-native SDK/Debby/ACP harnesses receive them via
+    composed request instructions.
+    """
+    if is_native_harness(harness_name):
+        return per_request_instructions
+    session_instructions = latest_session_instructions(conv_id)
+    if not session_instructions:
+        return per_request_instructions
+    if per_request_instructions and per_request_instructions.strip():
+        if session_instructions in per_request_instructions:
+            return per_request_instructions
+        return f"{per_request_instructions}\n\n{session_instructions}"
+    return session_instructions
+
+
 # Automatic notification retries can last 24 hours (notifications.PENDING_MAX_AGE_SECONDS).
 _TAKEN_STORED_TTL_S = 24 * 60 * 60
 _TAKEN_STORED_MAX = 256
@@ -7941,14 +7964,17 @@ def create_runner_app(
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
+            _bg_per_request_instructions = _with_session_instructions(
+                _raw_per_request_instructions, conv, harness_name
+            )
             if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                 instructions = build_instructions_nullable(
-                    cached_spec, _raw_per_request_instructions, []
+                    cached_spec, _bg_per_request_instructions, []
                 )
             else:
                 instructions = build_instructions(
                     cached_spec,
-                    _raw_per_request_instructions,
+                    _bg_per_request_instructions,
                     [],
                 )
             # Warn once per (conversation, harness, delivery) if the agent has
@@ -8762,7 +8788,11 @@ def create_runner_app(
                     )
                     _instr_spec_ds = _unwrap_resolved_spec(_instr_entry_ds)
                     if _instr_spec_ds is not None:
-                        _per_req_instr = cast(str | None, body.get("instructions"))
+                        _per_req_instr = _with_session_instructions(
+                            cast(str | None, body.get("instructions")),
+                            conv_id,
+                            harness_name,
+                        )
                         _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
                         _ic_ds = InstructionComposition(
                             authored_present=_authored_ds,

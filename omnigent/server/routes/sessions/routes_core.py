@@ -376,9 +376,7 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
-    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
-)
-from omnigent.stores.conversation_store import (
+    BOT_ID_LABEL_KEY,
     FORK_CONTINUATION_MAX_ITEMS,
     HANDOFF_MODE_LABEL_KEY,
     HANDOFF_SOURCE_HARNESS_LABEL_KEY,
@@ -402,6 +400,9 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
+)
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
@@ -3045,19 +3046,24 @@ def register_core_routes(
         identity_source: str | None = None,
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
+        extra_labels: Mapping[str, str] | None = None,
+        allow_agent_caller: bool = False,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
         It takes no creator's placement or mode. A runner's request is refused unless
         the caller verified its source session and passes it as *identity_source*,
-        to start a project identity's session with only that identity's settings.
+        or a server-internal caller explicitly passes *allow_agent_caller=True*.
 
         :param level_cap: The most the session may ever do in its project, below
             *user_id*'s own level, such as ``LEVEL_EDIT`` for a session that works for
             people outside the project. Only server code passes it: no request field
             sets it, and nothing changes it once the session exists.
+        :param extra_labels: Server-internal labels stamped onto the created session.
+        :param allow_agent_caller: Bypass the non-agent caller guard after the caller
+            has already verified any orchestration source.
         """
-        if request_from_agent(request) and identity_source is None:
+        if request_from_agent(request) and identity_source is None and not allow_agent_caller:
             raise OmnigentError(
                 "Only a person's request can start this session", code=ErrorCode.FORBIDDEN
             )
@@ -3073,6 +3079,7 @@ def register_core_routes(
             propagate_identity_race=True,
             level_cap=level_cap,
             role_session=role_session,
+            extra_labels=extra_labels,
         )
         if role_session is not None:
             # The receiver shields request cancellation and owns cancellation at shutdown.
@@ -6643,6 +6650,41 @@ def register_core_routes(
                 clear_model=clear_model,
                 deferred=defer_side_settings,
             )
+        if model_override is not None or clear_model or effort is not None or clear_effort:
+            bot_store = getattr(request.app.state, "bot_store", None)
+            bot_id = updated.labels.get(BOT_ID_LABEL_KEY)
+            if bot_store is not None and bot_id:
+                bot_updates: dict[str, str | None] = {}
+                if model_override is not None or clear_model:
+                    bot_updates["default_model"] = None if clear_model else updated.model_override
+                if effort is not None or clear_effort:
+                    bot_updates["default_reasoning_effort"] = (
+                        None if clear_effort else updated.reasoning_effort
+                    )
+                if bot_updates:
+                    try:
+                        from omnigent.server.permissions import session_owner_id
+
+                        owner_id = (
+                            user_id
+                            if permission_store is None
+                            else await asyncio.to_thread(
+                                session_owner_id,
+                                conversation_store,
+                                permission_store,
+                                updated,
+                            )
+                        )
+                        await asyncio.to_thread(
+                            bot_store.update_bot, owner_id, bot_id, **bot_updates
+                        )
+                    except Exception:
+                        _logger.warning(
+                            "Failed to sync bot %s defaults from session %s",
+                            bot_id,
+                            session_id,
+                            exc_info=True,
+                        )
         if requested_codex_collaboration_mode is not None and live_forward:
             _codex_plan_enabled = _codex_plan_mode_enabled(requested_codex_collaboration_mode)
             _runner_result = await _forward_session_change_to_runner(

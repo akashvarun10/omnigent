@@ -140,6 +140,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
+from omnigent.server.bot_context import BotInstructionsProvider
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
@@ -178,6 +179,7 @@ from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, Prefe
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
+from omnigent.server.routes.bots import create_bots_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.checkpoints import create_checkpoints_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
@@ -254,6 +256,7 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.bot_store import open_bot_store
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
@@ -372,6 +375,7 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 
 class ServerInfoResponse(BaseModel):
+    bots: bool = False
     factory_available: bool = False
     factory_ticket_cleanup: bool = True
     accounts_enabled: bool
@@ -777,6 +781,7 @@ _WEB_UI_API_FALLBACK_PREFIXES = frozenset(
 _WEB_UI_ROUTE_PREFIXES = frozenset(
     {
         "approve",
+        "bots",
         "c",
         "canvas",
         "extensions",
@@ -3218,6 +3223,7 @@ def create_app(
         agent_cache=agent_cache,
     )
     user_settings_store = open_user_settings_store(conversation_store)
+    bot_store = open_bot_store(conversation_store)
     background_title_coordinator = BackgroundSessionTitleCoordinator(
         conversation_store,
         RunnerBackgroundTitleGenerator(runner_router),
@@ -3780,6 +3786,18 @@ def create_app(
             if app.state.factory is not None
             else None
         )
+        unregister_bot_instructions = (
+            register_session_instructions_provider(
+                BotInstructionsProvider(
+                    bot_store=bot_store,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                    project_store=project_store,
+                )
+            )
+            if bot_store is not None
+            else None
+        )
         # Offered only to Factory sessions; the gateway asks the gate on every call.
         unregister_factory_tools = (
             app.state.factory.register_tool_provider(FactoryTools(app.state.factory))
@@ -3833,6 +3851,8 @@ def create_app(
                 await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            if unregister_bot_instructions is not None:
+                unregister_bot_instructions()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             unregister_fork_environment_instructions()
@@ -3940,6 +3960,7 @@ def create_app(
     app.state.host_registry = host_registry
     app.state.host_sharded = host_sharded
     app.state.user_settings_store = user_settings_store
+    app.state.bot_store = bot_store
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
@@ -5631,6 +5652,7 @@ def create_app(
         )
         return ServerInfoResponse.model_validate(
             {
+                "bots": bot_store is not None,
                 "factory_available": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
@@ -5906,9 +5928,10 @@ def create_app(
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
             register_startup_dispatch=lambda handler: (
+                setattr(app.state, "session_event_dispatch", handler),
                 setattr(factory_inputs, "dispatch", handler)
                 if factory_inputs is not None
-                else None
+                else None,
             ),
             register_initial_file_upload=lambda handler: setattr(
                 app.state, "initial_file_upload", handler
@@ -6179,6 +6202,21 @@ def create_app(
         prefix="/v1",
         tags=["checkpoints"],
     )
+    if bot_store is not None:
+        app.include_router(
+            create_bots_router(
+                bot_store,
+                conversation_store=conversation_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                project_store=project_store,
+                scheduled_task_store=scheduled_task_store,
+            ),
+            prefix="/v1",
+            tags=["bots"],
+        )
     if comment_store is not None:
         app.include_router(
             create_comments_router(

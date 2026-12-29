@@ -1,0 +1,1899 @@
+"""REST API routes for Omnigent Bots (``/v1/bots``).
+
+Manages the per-user Jarvis primary bot and specialist fleet, bot-scoped
+memory, runtime switching, typed bot-to-bot delegation with server-derived
+provenance and hop guards, session handoffs, sanitized project digests, and
+exchange history.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import uuid
+from typing import Any, Literal
+
+from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.exc import StatementError
+from starlette.datastructures import Headers
+
+from omnigent.entities import Conversation, ConversationItem, MessageData
+from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.harness_aliases import canonicalize_harness
+from omnigent.planes.session_harness import resolve_continuation_harness
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.bot_context import (
+    BOT_TEMPLATES,
+    MAX_BOT_HOP_DEPTH,
+    build_bot_delegation_envelope,
+    build_project_context_digest,
+    effective_parent_hop_depth,
+    validate_bot_hop,
+)
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS, reject_proactive_agent_id
+from omnigent.server.routes._auth_helpers import require_access, require_user
+from omnigent.server.routes._session_create_validation import validate_session_agent
+from omnigent.server.schemas import (
+    USER_SESSION_TITLE_MAX_CHARS,
+    ProjectSessionCreateRequest,
+    SessionCreateInput,
+    SessionCreateRequest,
+    SessionEventInput,
+    SessionStartupInput,
+)
+from omnigent.server.session_handoff import (
+    HANDOFF_PAGE_SIZE,
+    MAX_HANDOFF_SCANNED_ITEMS,
+    build_handoff_prompt,
+    extract_item_text,
+)
+from omnigent.server.session_orchestration import require_private_bound_source
+from omnigent.server.startup_inputs import StartupInputContext
+from omnigent.stores import AgentStore, ConversationStore
+from omnigent.stores.bot_store import (
+    BOT_ID_PATTERN,
+    MAX_LINKED_PROJECT_IDS,
+    MAX_MEMORY_CONTENT_BYTES,
+    MAX_THREAD_SESSION_IDS,
+    PRIMARY_BOT_ID,
+    BotExchangeRecord,
+    BotMemoryEntry,
+    BotRecord,
+    BotStore,
+)
+from omnigent.stores.conversation_store import (
+    BOT_ID_LABEL_KEY,
+    BOT_SLUG_LABEL_KEY,
+    BOT_THREAD_KIND_LABEL_KEY,
+    HANDOFF_MODE_LABEL_KEY,
+    HANDOFF_SOURCE_HARNESS_LABEL_KEY,
+    HANDOFF_SOURCE_LABEL_KEY,
+    STUCK_LABEL_KEY,
+)
+from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+from omnigent.util.reasoning_effort import EFFORT_CLEAR_VALUES
+from omnigent.util.uuid import normalize_uuid
+
+_logger = logging.getLogger(__name__)
+
+_MAX_MEMORY_PATH_CHARS = 200
+_MAX_MEMORY_DESC_INPUT_CHARS = 512
+_MAX_MEMORY_DESC_STORE_CHARS = 500
+_SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_HUMAN_SCAN_LIMIT = 200
+
+
+class BotCreateRequest(BaseModel):
+    """Body of ``POST /v1/bots``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    slug: str | None = Field(default=None, max_length=48)
+    name: str = Field(min_length=1, max_length=120)
+    title: str | None = Field(default=None, max_length=200)
+    template_id: str | None = Field(default=None, max_length=64)
+    avatar_seed: str | None = Field(default=None, max_length=128)
+    instructions: str | None = Field(default=None, max_length=32_000)
+    default_agent_id: str | None = None
+    default_harness: str | None = None
+    default_model: str | None = None
+    default_reasoning_effort: str | None = None
+    execution_mode: Literal["local", "auto", "cloud"] | None = None
+    default_host_id: str | None = None
+    default_host_type: Literal["external", "managed"] | None = None
+    default_sandbox_provider: str | None = None
+    default_workspace: str | None = None
+    linked_project_ids: list[str] = Field(default_factory=list, max_length=MAX_LINKED_PROJECT_IDS)
+    allowed_peer_bot_ids: list[str] | None = None
+    max_hop_depth: int = Field(default=MAX_BOT_HOP_DEPTH, ge=0, le=10)
+
+
+class BotUpdateRequest(BaseModel):
+    """Body of ``PATCH /v1/bots/{bot_id}``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    slug: str | None = Field(default=None, max_length=48)
+    name: str | None = Field(default=None, max_length=120)
+    title: str | None = Field(default=None, max_length=200)
+    avatar_seed: str | None = Field(default=None, max_length=128)
+    instructions: str | None = Field(default=None, max_length=32_000)
+    default_agent_id: str | None = None
+    default_harness: str | None = None
+    default_model: str | None = None
+    default_reasoning_effort: str | None = None
+    execution_mode: Literal["local", "auto", "cloud"] | None = None
+    default_host_id: str | None = None
+    default_host_type: Literal["external", "managed"] | None = None
+    default_sandbox_provider: str | None = None
+    default_workspace: str | None = None
+    linked_project_ids: list[str] | None = Field(default=None, max_length=MAX_LINKED_PROJECT_IDS)
+    allowed_peer_bot_ids: list[str] | None = None
+    max_hop_depth: int | None = Field(default=None, ge=0, le=10)
+    sync_active_session: bool = True
+
+
+class BotEnsureSessionRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/ensure-session``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str | None = None
+    model_override: str | None = None
+    reasoning_effort: str | None = None
+    host_type: Literal["external", "managed"] | None = None
+    sandbox_provider: str | None = None
+    host_id: str | None = None
+    workspace: str | None = None
+    project_id: str | None = None
+    title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
+    create_topic_thread: bool = False
+
+
+class BotSwitchRuntimeRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/switch-runtime``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str | None = None
+    model_override: str | None = None
+    reasoning_effort: str | None = None
+    context_mode: Literal["status", "transcript"] = "status"
+    host_type: Literal["external", "managed"] | None = None
+    sandbox_provider: str | None = None
+    host_id: str | None = None
+    workspace: str | None = None
+    execution_mode: Literal["local", "auto", "cloud"] | None = None
+    send_immediately: bool = False
+
+
+class BotMessageRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/message``.
+
+    Caller provenance fields (source session, sender bot, hop depth) are always
+    derived server-side and never read from the request body.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    task: str = Field(min_length=1, max_length=16_000)
+    constraints: str | list[str] | None = None
+    expected_output: str | None = Field(default=None, max_length=4_000)
+    project_id: str | None = None
+    context_mode: Literal["none", "status", "transcript"] | None = "none"
+    create_topic_thread: bool = False
+
+
+class BotHandoffSessionRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/handoff-session``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    direction: Literal["session_to_bot", "bot_to_session"]
+    source_session_id: str | None = None
+    agent_id: str | None = None
+    task: str | None = Field(default=None, max_length=16_000)
+    title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
+    context_mode: Literal["status", "transcript"] = "status"
+    create_topic_thread: bool = False
+    project_id: str | None = None
+    model_override: str | None = None
+    reasoning_effort: str | None = None
+    host_type: Literal["external", "managed"] | None = None
+    sandbox_provider: str | None = None
+    host_id: str | None = None
+    workspace: str | None = None
+    send_immediately: bool = False
+
+
+class BotMemoryWriteRequest(BaseModel):
+    """Body of ``PUT /v1/bots/{bot_id}/memory``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
+    content: str = Field(max_length=MAX_MEMORY_CONTENT_BYTES)
+    description: str | None = Field(default="", max_length=_MAX_MEMORY_DESC_INPUT_CHARS)
+
+
+def _derive_slug(name: str) -> str:
+    slug = _SLUG_NON_ALNUM_RE.sub("-", name.strip().lower()).strip("-")[:48].strip("-")
+    return slug or "bot"
+
+
+def _normalize_constraints(value: str | list[str] | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    items = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+    return "\n".join(items)
+
+
+def _normalize_optional_override(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() in EFFORT_CLEAR_VALUES:
+        return None
+    return cleaned
+
+
+def _compute_bot_status(
+    conv: Conversation | None,
+) -> Literal["idle", "thinking", "working", "waiting", "blocked", "done"]:
+    if conv is None or conv.archived:
+        return "idle"
+    labels = conv.labels or {}
+    if bool(conv.blocked_on) or bool(labels.get(STUCK_LABEL_KEY)) or conv.live_status == "failed":
+        return "blocked"
+    if (conv.pending_elicitation_count or 0) > 0 or conv.live_status == "waiting":
+        return "waiting"
+    if conv.live_status == "running" or bool(conv.background_work_running):
+        return "working"
+    if conv.live_status == "thinking":
+        return "thinking"
+    if conv.live_status in ("completed", "done", "succeeded"):
+        return "done"
+    return "idle"
+
+
+def _project_session_counts(sessions: list[Conversation]) -> tuple[int, int, int]:
+    needs_attention = 0
+    working = 0
+    archived = 0
+    for conv in sessions:
+        if conv.archived:
+            archived += 1
+            continue
+        status = _compute_bot_status(conv)
+        if status in ("blocked", "waiting"):
+            needs_attention += 1
+        elif status in ("working", "thinking"):
+            working += 1
+    return needs_attention, working, archived
+
+
+def _scan_handoff_source_items(
+    conversation_store: ConversationStore,
+    source_id: str,
+) -> tuple[list[ConversationItem], bool]:
+    """Read committed source items newest-first up to ``MAX_HANDOFF_SCANNED_ITEMS``."""
+    collected_desc: list[ConversationItem] = []
+    after: str | None = None
+    scanned_truncated = False
+    while len(collected_desc) < MAX_HANDOFF_SCANNED_ITEMS:
+        remaining = MAX_HANDOFF_SCANNED_ITEMS - len(collected_desc)
+        page_limit = min(HANDOFF_PAGE_SIZE, remaining)
+        try:
+            page = conversation_store.list_items(
+                source_id,
+                limit=page_limit,
+                after=after,
+                order="desc",
+            )
+        except StaleCursorError:
+            scanned_truncated = True
+            break
+        if not page.data:
+            break
+        collected_desc.extend(page.data)
+        if not page.has_more:
+            break
+        if len(collected_desc) >= MAX_HANDOFF_SCANNED_ITEMS:
+            scanned_truncated = True
+            break
+        after = page.last_id
+        if after is None:
+            break
+    return list(reversed(collected_desc)), scanned_truncated
+
+
+def _latest_human_message_at(
+    conversation_store: ConversationStore,
+    session_id: str | None,
+) -> int | None:
+    """Return the timestamp of the newest human user turn in *session_id*."""
+    if not session_id:
+        return None
+    page = conversation_store.list_items(session_id, limit=_HUMAN_SCAN_LIMIT, order="desc")
+    for item in page.data:
+        if item.type != "message":
+            continue
+        data = item.data
+        if not isinstance(data, MessageData):
+            continue
+        if data.role != "user" or data.is_meta:
+            continue
+        if data.origin == "runtime":
+            continue
+        if data.user_authored:
+            return item.created_at
+        text = extract_item_text(data.content).lstrip()
+        if text.startswith("<omnigent_bot_envelope"):
+            continue
+        return item.created_at
+    return None
+
+
+def _build_session_create_input(
+    *,
+    agent_id: str,
+    title: str | None,
+    host_type: Literal["external", "managed"],
+    model_override: str | None = None,
+    reasoning_effort: str | None = None,
+    sandbox_provider: str | None = None,
+    host_id: str | None = None,
+    workspace: str | None = None,
+    project_id: str | None = None,
+    initial_input: SessionStartupInput | None = None,
+) -> SessionCreateInput:
+    """Build a validated session-create request respecting external/managed host rules."""
+    create_kwargs: dict[str, Any] = {
+        "agent_id": agent_id,
+        "title": title,
+        "parent_session_id": None,
+        "host_type": host_type,
+        "model_override": model_override,
+        "reasoning_effort": reasoning_effort,
+    }
+    if host_type == "managed":
+        if host_id:
+            create_kwargs["host_id"] = host_id
+        if workspace:
+            create_kwargs["workspace"] = workspace
+        if sandbox_provider:
+            create_kwargs["sandbox_provider"] = sandbox_provider
+        if initial_input is not None:
+            create_kwargs["initial_input"] = initial_input
+    try:
+        if project_id is not None:
+            return ProjectSessionCreateRequest(project_id=project_id, **create_kwargs)
+        return SessionCreateRequest(**create_kwargs)
+    except (ValidationError, ValueError) as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+
+def _append_thread_id(existing: list[str], session_id: str) -> list[str]:
+    ordered = [sid for sid in existing if sid != session_id]
+    ordered.insert(0, session_id)
+    return ordered[:MAX_THREAD_SESSION_IDS]
+
+
+def _format_memory_summary(entries: list[BotMemoryEntry]) -> str:
+    if not entries:
+        return ""
+    lines = ["## Bot Memory Index"]
+    for entry in entries[:20]:
+        desc = entry.description.strip()
+        lines.append(f"- {entry.path}: {desc}" if desc else f"- {entry.path}")
+    return "\n".join(lines)
+
+
+def _exchange_record(
+    *,
+    kind: Literal[
+        "bot_to_bot",
+        "bot_to_project",
+        "bot_to_session",
+        "session_to_bot",
+        "runtime_switch",
+    ],
+    initiator_kind: Literal["person", "bot", "routine"],
+    status: Literal[
+        "delivered",
+        "queued",
+        "completed",
+        "failed",
+        "refused",
+        "runner_unavailable",
+    ],
+    now_ts: int,
+    exchange_id: str | None = None,
+    correlation_id: str | None = None,
+    source_bot: BotRecord | None = None,
+    source_bot_id: str | None = None,
+    source_bot_name: str | None = None,
+    source_session_id: str | None = None,
+    target_bot: BotRecord | None = None,
+    target_session_id: str | None = None,
+    project_id: str | None = None,
+    project_name: str | None = None,
+    hop_depth: int = 0,
+    task: str = "",
+    constraints: str = "",
+    expected_output: str = "",
+    context_mode: str | None = None,
+    refusal_reason: str | None = None,
+    response_summary: str | None = None,
+) -> BotExchangeRecord:
+    ex_id = exchange_id or f"bex_{uuid.uuid4().hex}"
+    return BotExchangeRecord(
+        id=ex_id,
+        correlation_id=correlation_id or ex_id,
+        kind=kind,
+        initiator_kind=initiator_kind,
+        source_bot_id=source_bot.id if source_bot is not None else source_bot_id,
+        source_bot_name=source_bot.name if source_bot is not None else source_bot_name,
+        source_session_id=source_session_id,
+        target_bot_id=target_bot.id if target_bot is not None else None,
+        target_bot_name=target_bot.name if target_bot is not None else None,
+        target_session_id=target_session_id,
+        project_id=project_id,
+        project_name=project_name,
+        hop_depth=hop_depth,
+        task=task,
+        constraints=constraints,
+        expected_output=expected_output,
+        context_mode=context_mode,
+        status=status,
+        refusal_reason=refusal_reason,
+        response_summary=response_summary,
+        created_at=now_ts,
+        updated_at=now_ts,
+    )
+
+
+def create_bots_router(
+    bot_store: BotStore,
+    *,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None = None,
+    auth_provider: AuthProvider | None = None,
+    permission_store: PermissionStore | None = None,
+    project_store: ProjectStore | None = None,
+    scheduled_task_store: ScheduledTaskStore | None = None,
+) -> APIRouter:
+    """Build the ``/bots`` router; mount with ``prefix="/v1"``."""
+    router = APIRouter()
+
+    def _resolve_caller(request: Request) -> tuple[str | None, Conversation | None]:
+        user_id = require_user(request, auth_provider)
+        raw_source_id = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
+        if not raw_source_id:
+            return user_id, None
+        if user_id not in (None, RESERVED_USER_LOCAL):
+            if permission_store is None:
+                raise OmnigentError(
+                    "Bot tool calls need session permissions on this server",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            source = require_private_bound_source(
+                request, user_id, conversation_store, permission_store, owner_private=True
+            )
+            return user_id, source
+        return user_id, conversation_store.get_conversation(raw_source_id)
+
+    def _require_bot(user_id: str | None, bot_id: str) -> BotRecord:
+        bot = bot_store.get_bot(user_id, bot_id)
+        if bot is None:
+            raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+        return bot
+
+    def _resolve_agent_harness(agent_id: str | None) -> str | None:
+        if not agent_id or agent_cache is None:
+            return None
+        try:
+            agent = agent_store.get(agent_id)
+            if agent is None:
+                return None
+            spec = agent_cache.load_spec(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            )
+            executor = spec.executor
+            harness = executor.config.get("harness") or executor.type
+            return canonicalize_harness(harness) or harness
+        except (
+            KeyError,
+            AttributeError,
+            ValueError,
+            ImportError,
+            OSError,
+            RuntimeError,
+            StatementError,
+            OmnigentError,
+        ):
+            return None
+
+    def _resolve_conv_harness(conv: Conversation | None, bot: BotRecord) -> str | None:
+        if conv is not None:
+            resolved = resolve_continuation_harness(
+                conv, agent_store=agent_store, agent_cache=agent_cache
+            )
+            if resolved:
+                return resolved
+        return _resolve_agent_harness(bot.default_agent_id) or bot.default_harness
+
+    def _validate_linked_projects(user_id: str | None, project_ids: list[str]) -> list[str]:
+        if not project_ids:
+            return []
+        if project_store is None:
+            raise OmnigentError(
+                "Projects are not available on this server",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for pid in project_ids:
+            cleaned = pid.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            project = project_store.get(cleaned, user_id=user_id)
+            if project is None:
+                raise OmnigentError(f"Project {cleaned!r} not found", code=ErrorCode.NOT_FOUND)
+            seen.add(cleaned)
+            deduped.append(cleaned)
+        return deduped
+
+    async def _validate_target_agent(user_id: str | None, agent_id: str) -> str:
+        reject_proactive_agent_id(agent_id)
+        agent = await validate_session_agent(
+            user_id=user_id,
+            agent_id=agent_id,
+            agent_store=agent_store,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        )
+        return agent.id
+
+    def _resolve_fallback_agent_id() -> str:
+        page = agent_store.list(limit=20)
+        for agent in page.data:
+            if normalize_uuid(agent.id) not in PROACTIVE_AGENT_IDS:
+                return agent.id
+        raise OmnigentError(
+            "No available agent found to start a bot session",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    def _list_owned_conversations(
+        user_id: str | None,
+        *,
+        limit: int = 100,
+        project: str | None = None,
+        include_archived: bool = False,
+    ) -> list[Conversation]:
+        owned_by = user_id if permission_store is not None else None
+        page = conversation_store.list_conversations(
+            limit=limit,
+            project=project,
+            owned_by=owned_by,
+            include_archived=include_archived,
+        )
+        return list(page.data)
+
+    def _collect_bot_sessions(
+        user_id: str | None,
+        bot: BotRecord,
+        *,
+        owned_convs: list[Conversation] | None = None,
+    ) -> tuple[Conversation | None, list[Conversation]]:
+        by_id: dict[str, Conversation] = {}
+        convs = (
+            owned_convs
+            if owned_convs is not None
+            else _list_owned_conversations(user_id, limit=200)
+        )
+        for conv in convs:
+            if (
+                conv.id == bot.home_session_id
+                or conv.id in bot.thread_session_ids
+                or (conv.labels or {}).get(BOT_ID_LABEL_KEY) == bot.id
+            ):
+                by_id[conv.id] = conv
+        home_conv: Conversation | None = None
+        if bot.home_session_id:
+            home_conv = by_id.get(bot.home_session_id)
+            if home_conv is None:
+                fetched = conversation_store.get_conversation(bot.home_session_id)
+                if fetched is not None:
+                    home_conv = fetched
+                    if not fetched.archived:
+                        by_id[fetched.id] = fetched
+        for sid in bot.thread_session_ids:
+            if sid not in by_id:
+                fetched = conversation_store.get_conversation(sid)
+                if fetched is not None and not fetched.archived:
+                    by_id[fetched.id] = fetched
+        active_sessions = [c for c in by_id.values() if not c.archived]
+        active_sessions.sort(key=lambda c: (-c.updated_at, c.id))
+        return home_conv, active_sessions
+
+    def _serialize_session_summary(conv: Conversation, bot: BotRecord) -> dict[str, Any]:
+        harness = _resolve_conv_harness(conv, bot)
+        labels = conv.labels or {}
+        return {
+            "id": conv.id,
+            "title": conv.title,
+            "archived": conv.archived,
+            "live_status": conv.live_status,
+            "status": _compute_bot_status(conv),
+            "agent_id": conv.agent_id,
+            "harness": harness,
+            "model_override": conv.model_override,
+            "reported_model": conv.reported_model,
+            "reasoning_effort": conv.reasoning_effort,
+            "host_id": conv.host_id,
+            "workspace": conv.workspace,
+            "project_id": conv.project_id,
+            "thread_kind": labels.get(BOT_THREAD_KIND_LABEL_KEY),
+            "updated_at": conv.updated_at,
+            "created_at": conv.created_at,
+        }
+
+    def _serialize_bot_summary(
+        bot: BotRecord,
+        home_conv: Conversation | None,
+        active_sessions: list[Conversation],
+    ) -> dict[str, Any]:
+        data = bot.model_dump()
+        status = _compute_bot_status(home_conv)
+        resolved_harness = _resolve_conv_harness(home_conv, bot)
+        resolved_model = (
+            (home_conv.model_override or home_conv.reported_model or bot.default_model)
+            if home_conv is not None
+            else bot.default_model
+        )
+        resolved_effort = (
+            (home_conv.reasoning_effort or bot.default_reasoning_effort)
+            if home_conv is not None
+            else bot.default_reasoning_effort
+        )
+        data.update(
+            {
+                "status": status,
+                "resolved_harness": resolved_harness,
+                "resolved_model": resolved_model,
+                "resolved_reasoning_effort": resolved_effort,
+                "active_thread_count": len(active_sessions),
+                "last_activity_at": home_conv.updated_at
+                if home_conv is not None
+                else bot.updated_at,
+                "home_session_title": home_conv.title if home_conv is not None else None,
+            }
+        )
+        return data
+
+    def _build_project_digest_payload(
+        user_id: str | None,
+        bot: BotRecord,
+        project_id: str,
+        *,
+        memory_entries: list[BotMemoryEntry],
+    ) -> dict[str, Any]:
+        if project_store is None:
+            raise OmnigentError(
+                "Projects are not available on this server",
+                code=ErrorCode.NOT_FOUND,
+            )
+        project = project_store.get(project_id, user_id=user_id)
+        if project is None:
+            raise OmnigentError(f"Project {project_id!r} not found", code=ErrorCode.NOT_FOUND)
+        sessions = _list_owned_conversations(
+            user_id, limit=50, project=project.id, include_archived=True
+        )
+        digest = build_project_context_digest(project, sessions, memory_entries=memory_entries)
+        needs_attention_count, working_count, archived_count = _project_session_counts(sessions)
+        return {
+            "bot_id": bot.id,
+            "project_id": project.id,
+            "project_name": project.name,
+            "digest": digest,
+            "session_count": len(sessions),
+            "needs_attention_count": needs_attention_count,
+            "working_count": working_count,
+            "archived_count": archived_count,
+        }
+
+    def _build_handoff_context(
+        source_conv: Conversation,
+        *,
+        mode: Literal["status", "transcript"],
+    ) -> tuple[str, bool, int]:
+        source_harness = resolve_continuation_harness(
+            source_conv, agent_store=agent_store, agent_cache=agent_cache
+        )
+        items, scanned_truncated = _scan_handoff_source_items(conversation_store, source_conv.id)
+        result = build_handoff_prompt(
+            source_conv,
+            items,
+            mode=mode,
+            source_harness=source_harness,
+            scanned_truncated=scanned_truncated,
+        )
+        return result.prompt, result.truncated, result.source_item_count
+
+    async def _create_bot_session(
+        request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        *,
+        thread_kind: Literal["home", "topic", "worker"],
+        agent_id: str | None = None,
+        model_override: str | None = None,
+        reasoning_effort: str | None = None,
+        host_type: Literal["external", "managed"] | None = None,
+        sandbox_provider: str | None = None,
+        host_id: str | None = None,
+        workspace: str | None = None,
+        project_id: str | None = None,
+        title: str | None = None,
+        initial_input: SessionStartupInput | None = None,
+        handoff_source_id: str | None = None,
+        handoff_mode: str | None = None,
+        handoff_source_harness: str | None = None,
+        fallback_agent_id: str | None = None,
+    ) -> tuple[Any, str]:
+        session_create = getattr(request.app.state, "session_create", None)
+        if session_create is None:
+            raise OmnigentError(
+                "Session creation is unavailable on this server",
+                code=ErrorCode.INTERNAL_ERROR,
+            )
+        if agent_id:
+            resolved_agent_id = await _validate_target_agent(user_id, agent_id)
+        elif bot.default_agent_id:
+            resolved_agent_id = await _validate_target_agent(user_id, bot.default_agent_id)
+        else:
+            try:
+                resolved_agent_id = await asyncio.to_thread(_resolve_fallback_agent_id)
+            except OmnigentError:
+                if not fallback_agent_id:
+                    raise
+                resolved_agent_id = await _validate_target_agent(user_id, fallback_agent_id)
+
+        effective_host_type: Literal["external", "managed"] = (
+            host_type or bot.default_host_type or "external"
+        )
+        create_body = _build_session_create_input(
+            agent_id=resolved_agent_id,
+            title=title or bot.name,
+            host_type=effective_host_type,
+            model_override=model_override,
+            reasoning_effort=reasoning_effort,
+            sandbox_provider=sandbox_provider or bot.default_sandbox_provider,
+            host_id=host_id or bot.default_host_id,
+            workspace=workspace or bot.default_workspace,
+            project_id=project_id,
+            initial_input=initial_input,
+        )
+        extra_labels: dict[str, str] = {
+            BOT_ID_LABEL_KEY: bot.id,
+            BOT_SLUG_LABEL_KEY: bot.slug,
+            BOT_THREAD_KIND_LABEL_KEY: thread_kind,
+        }
+        if handoff_source_id:
+            extra_labels[HANDOFF_SOURCE_LABEL_KEY] = handoff_source_id
+        if handoff_mode:
+            extra_labels[HANDOFF_MODE_LABEL_KEY] = handoff_mode
+        if handoff_source_harness:
+            extra_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = handoff_source_harness
+
+        session_resp = await session_create(
+            request,
+            user_id,
+            create_body,
+            extra_labels=extra_labels,
+            allow_agent_caller=True,
+        )
+        return session_resp, resolved_agent_id
+
+    async def _ensure_target_session(
+        request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        *,
+        create_topic_thread: bool = False,
+        title: str | None = None,
+        fallback_agent_id: str | None = None,
+    ) -> tuple[BotRecord, str, bool]:
+        if not create_topic_thread and bot.home_session_id:
+            existing = await asyncio.to_thread(
+                conversation_store.get_conversation, bot.home_session_id
+            )
+            if existing is not None and not existing.archived:
+                return bot, existing.id, False
+        thread_kind: Literal["home", "topic"] = "topic" if create_topic_thread else "home"
+        session_resp, resolved_agent_id = await _create_bot_session(
+            request,
+            user_id,
+            bot,
+            thread_kind=thread_kind,
+            model_override=bot.default_model,
+            reasoning_effort=bot.default_reasoning_effort,
+            title=title or (f"{bot.name} thread" if create_topic_thread else bot.name),
+            fallback_agent_id=fallback_agent_id,
+        )
+        updates: dict[str, Any] = {}
+        if create_topic_thread:
+            updates["thread_session_ids"] = _append_thread_id(
+                bot.thread_session_ids, session_resp.id
+            )
+        else:
+            updates["home_session_id"] = session_resp.id
+            if not bot.default_agent_id:
+                updates["default_agent_id"] = resolved_agent_id
+        updated_bot = await asyncio.to_thread(bot_store.update_bot, user_id, bot.id, **updates)
+        return updated_bot, session_resp.id, True
+
+    async def _dispatch_bot_envelope(
+        request: Request,
+        user_id: str | None,
+        target_session_id: str,
+        envelope: str,
+        *,
+        exchange_id: str,
+    ) -> tuple[bool, str | None]:
+        dispatch = getattr(request.app.state, "session_event_dispatch", None)
+        if dispatch is None:
+            return False, "No session event dispatcher is available on this server."
+        ctx = StartupInputContext(
+            app=request.app,
+            headers=Headers({}),
+            user_id=user_id,
+            input_id=f"bot_ex_{exchange_id}",
+            # Bot-to-bot traffic must never look like a human turn for hop-depth resets.
+            user_authored=False,
+        )
+        event_body = SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": envelope}],
+            },
+        )
+        try:
+            await dispatch(ctx, target_session_id, event_body)
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
+                return False, str(exc)
+            raise
+        return True, None
+
+    # ── 1. GET /bots ─────────────────────────────────────────────
+
+    @router.get("/bots")
+    async def list_bots(request: Request) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bots = await asyncio.to_thread(bot_store.list_bots, user_id)
+        owned_convs = await asyncio.to_thread(_list_owned_conversations, user_id, limit=200)
+        enriched = []
+        for bot in bots:
+            home_conv, active_sessions = await asyncio.to_thread(
+                _collect_bot_sessions, user_id, bot, owned_convs=owned_convs
+            )
+            enriched.append(_serialize_bot_summary(bot, home_conv, active_sessions))
+        return {"bots": enriched, "primary_bot_id": PRIMARY_BOT_ID}
+
+    # ── 2. GET /bots/templates (MUST stay before /bots/{bot_id}) ─
+
+    @router.get("/bots/templates")
+    async def list_bot_templates(request: Request) -> dict[str, Any]:
+        await asyncio.to_thread(require_user, request, auth_provider)
+        return {"templates": BOT_TEMPLATES}
+
+    # ── 3. POST /bots ────────────────────────────────────────────
+
+    @router.post("/bots", status_code=201)
+    async def create_bot(request: Request, body: BotCreateRequest) -> dict[str, Any]:
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
+        template = (
+            next((t for t in BOT_TEMPLATES if t["id"] == body.template_id), None)
+            if body.template_id
+            else None
+        )
+        if body.template_id and template is None:
+            raise OmnigentError(
+                f"Unknown bot template {body.template_id!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        slug = body.slug.strip() if body.slug and body.slug.strip() else _derive_slug(body.name)
+        title = body.title if body.title is not None else (template["title"] if template else "")
+        instructions = (
+            body.instructions
+            if body.instructions is not None
+            else (template["instructions"] if template else "")
+        )
+        avatar_seed = (
+            body.avatar_seed
+            if body.avatar_seed is not None
+            else (template["avatar_seed"] if template else "orbit")
+        )
+        default_agent_id = (
+            await _validate_target_agent(user_id, body.default_agent_id)
+            if body.default_agent_id
+            else None
+        )
+        linked_projects = await asyncio.to_thread(
+            _validate_linked_projects, user_id, body.linked_project_ids
+        )
+        created_by_bot_id: str | None = None
+        if source_session is not None:
+            raw_creator = (source_session.labels or {}).get(BOT_ID_LABEL_KEY)
+            if isinstance(raw_creator, str) and BOT_ID_PATTERN.fullmatch(raw_creator):
+                created_by_bot_id = raw_creator
+
+        bot = await asyncio.to_thread(
+            bot_store.create_bot,
+            user_id,
+            slug=slug,
+            name=body.name,
+            title=title,
+            avatar_seed=avatar_seed,
+            instructions=instructions,
+            default_agent_id=default_agent_id,
+            default_harness=body.default_harness,
+            default_model=body.default_model,
+            default_reasoning_effort=body.default_reasoning_effort,
+            execution_mode=body.execution_mode or "local",
+            default_host_id=body.default_host_id,
+            default_host_type=body.default_host_type or "external",
+            default_sandbox_provider=body.default_sandbox_provider,
+            default_workspace=body.default_workspace,
+            linked_project_ids=linked_projects,
+            allowed_peer_bot_ids=body.allowed_peer_bot_ids,
+            max_hop_depth=body.max_hop_depth,
+            created_by_bot_id=created_by_bot_id,
+        )
+        return _serialize_bot_summary(bot, None, [])
+
+    # ── 4. GET /bots/{bot_id} ────────────────────────────────────
+
+    @router.get("/bots/{bot_id}")
+    async def get_bot(request: Request, bot_id: str) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        home_conv, active_sessions = await asyncio.to_thread(_collect_bot_sessions, user_id, bot)
+        memory_entries = await asyncio.to_thread(bot_store.list_memory, user_id, bot.id)
+        exchanges = await asyncio.to_thread(bot_store.list_exchanges, user_id, bot_id=bot.id)
+        linked_projects: list[dict[str, Any]] = []
+        if project_store is not None and bot.linked_project_ids:
+            for pid in bot.linked_project_ids:
+                try:
+                    digest = await asyncio.to_thread(
+                        _build_project_digest_payload,
+                        user_id,
+                        bot,
+                        pid,
+                        memory_entries=memory_entries,
+                    )
+                except OmnigentError as exc:
+                    if exc.code == ErrorCode.NOT_FOUND:
+                        continue
+                    raise
+                linked_projects.append(digest)
+        bot_session_ids = {c.id for c in active_sessions}
+        if bot.home_session_id:
+            bot_session_ids.add(bot.home_session_id)
+        routines: list[dict[str, Any]] = []
+        if scheduled_task_store is not None:
+            tasks = await asyncio.to_thread(
+                scheduled_task_store.list,
+                owner_user_id=user_id,
+                exclude_agent_ids=PROACTIVE_AGENT_IDS,
+            )
+            linked_project_set = set(bot.linked_project_ids)
+            for task in tasks:
+                if (
+                    (task.session_id and task.session_id in bot_session_ids)
+                    or (bot.default_agent_id and task.agent_id == bot.default_agent_id)
+                    or (task.project_id and task.project_id in linked_project_set)
+                ):
+                    routines.append(
+                        {
+                            "id": task.id,
+                            "name": task.name,
+                            "rrule": task.rrule,
+                            "timezone": task.timezone,
+                            "state": task.state,
+                            "agent_id": task.agent_id,
+                            "session_id": task.session_id,
+                            "project_id": task.project_id,
+                            "last_run_at": task.last_run_at,
+                            "last_run_conversation_id": task.last_run_conversation_id,
+                        }
+                    )
+        threads = [
+            _serialize_session_summary(conv, bot)
+            for conv in active_sessions
+            if conv.id != bot.home_session_id
+        ]
+        return {
+            "bot": _serialize_bot_summary(bot, home_conv, active_sessions),
+            "home_session": (
+                _serialize_session_summary(home_conv, bot) if home_conv is not None else None
+            ),
+            "threads": threads,
+            "memory": [entry.model_dump() for entry in memory_entries],
+            "linked_projects": linked_projects,
+            "recent_exchanges": [ex.model_dump() for ex in exchanges],
+            "routines": routines,
+        }
+
+    # ── 5. PATCH /bots/{bot_id} ──────────────────────────────────
+
+    @router.patch("/bots/{bot_id}")
+    async def update_bot(
+        request: Request,
+        bot_id: str,
+        body: BotUpdateRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        existing = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        fields_set = body.model_fields_set
+        updates: dict[str, Any] = {}
+        for non_null_field in (
+            "slug",
+            "name",
+            "title",
+            "avatar_seed",
+            "instructions",
+            "execution_mode",
+            "default_host_type",
+            "max_hop_depth",
+        ):
+            if non_null_field in fields_set:
+                value = getattr(body, non_null_field)
+                if value is not None:
+                    updates[non_null_field] = value
+        for nullable_field in (
+            "default_harness",
+            "default_model",
+            "default_reasoning_effort",
+            "default_host_id",
+            "default_sandbox_provider",
+            "default_workspace",
+            "allowed_peer_bot_ids",
+        ):
+            if nullable_field in fields_set:
+                updates[nullable_field] = getattr(body, nullable_field)
+        if "default_agent_id" in fields_set:
+            if body.default_agent_id is None:
+                updates["default_agent_id"] = None
+            else:
+                updates["default_agent_id"] = await _validate_target_agent(
+                    user_id, body.default_agent_id
+                )
+        if "linked_project_ids" in fields_set and body.linked_project_ids is not None:
+            updates["linked_project_ids"] = await asyncio.to_thread(
+                _validate_linked_projects, user_id, body.linked_project_ids
+            )
+
+        updated = await asyncio.to_thread(bot_store.update_bot, user_id, existing.id, **updates)
+
+        model_changed = (
+            "default_model" in updates and updated.default_model != existing.default_model
+        )
+        effort_changed = (
+            "default_reasoning_effort" in updates
+            and updated.default_reasoning_effort != existing.default_reasoning_effort
+        )
+        if (
+            body.sync_active_session
+            and updated.home_session_id
+            and (model_changed or effort_changed)
+        ):
+            conv_kwargs: dict[str, Any] = {}
+            if model_changed:
+                if updated.default_model is None:
+                    conv_kwargs["_unset_model_override"] = True
+                else:
+                    conv_kwargs["model_override"] = updated.default_model
+            if effort_changed:
+                if updated.default_reasoning_effort is None:
+                    conv_kwargs["_unset_reasoning_effort"] = True
+                else:
+                    conv_kwargs["reasoning_effort"] = updated.default_reasoning_effort
+            await asyncio.to_thread(
+                conversation_store.update_conversation_with_changes,
+                updated.home_session_id,
+                **conv_kwargs,
+            )
+
+        home_conv, active_sessions = await asyncio.to_thread(
+            _collect_bot_sessions, user_id, updated
+        )
+        return _serialize_bot_summary(updated, home_conv, active_sessions)
+
+    # ── 6. DELETE /bots/{bot_id} ─────────────────────────────────
+
+    @router.delete("/bots/{bot_id}")
+    async def delete_bot(request: Request, bot_id: str) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        if bot.is_primary or bot.id == PRIMARY_BOT_ID:
+            raise OmnigentError(
+                "The primary bot cannot be deleted",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        await asyncio.to_thread(bot_store.delete_bot, user_id, bot.id)
+        return {"deleted": True, "id": bot.id}
+
+    # ── 7. POST /bots/{bot_id}/ensure-session ────────────────────
+
+    @router.post("/bots/{bot_id}/ensure-session", status_code=201)
+    async def ensure_bot_session(
+        request: Request,
+        bot_id: str,
+        body: BotEnsureSessionRequest | None = None,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        payload = body or BotEnsureSessionRequest()
+
+        if not payload.create_topic_thread and bot.home_session_id:
+            existing = await asyncio.to_thread(
+                conversation_store.get_conversation, bot.home_session_id
+            )
+            if existing is not None and not existing.archived:
+                _, active_sessions = await asyncio.to_thread(_collect_bot_sessions, user_id, bot)
+                return {
+                    "bot": _serialize_bot_summary(bot, existing, active_sessions),
+                    "session": _serialize_session_summary(existing, bot),
+                    "session_id": existing.id,
+                    "created": False,
+                }
+
+        project_id: str | None = None
+        if payload.project_id:
+            validated = await asyncio.to_thread(
+                _validate_linked_projects, user_id, [payload.project_id]
+            )
+            project_id = validated[0]
+
+        thread_kind: Literal["home", "topic"] = "topic" if payload.create_topic_thread else "home"
+        session_resp, resolved_agent_id = await _create_bot_session(
+            request,
+            user_id,
+            bot,
+            thread_kind=thread_kind,
+            agent_id=payload.agent_id,
+            model_override=payload.model_override
+            if "model_override" in payload.model_fields_set
+            else bot.default_model,
+            reasoning_effort=payload.reasoning_effort
+            if "reasoning_effort" in payload.model_fields_set
+            else bot.default_reasoning_effort,
+            host_type=payload.host_type,
+            sandbox_provider=payload.sandbox_provider,
+            host_id=payload.host_id,
+            workspace=payload.workspace,
+            project_id=project_id,
+            title=payload.title
+            or (f"{bot.name} thread" if payload.create_topic_thread else bot.name),
+        )
+        updates: dict[str, Any] = {}
+        if payload.create_topic_thread:
+            updates["thread_session_ids"] = _append_thread_id(
+                bot.thread_session_ids, session_resp.id
+            )
+        else:
+            updates["home_session_id"] = session_resp.id
+            if not bot.default_agent_id:
+                updates["default_agent_id"] = resolved_agent_id
+        updated_bot = await asyncio.to_thread(bot_store.update_bot, user_id, bot.id, **updates)
+        home_conv, active_sessions = await asyncio.to_thread(
+            _collect_bot_sessions, user_id, updated_bot
+        )
+        return {
+            "bot": _serialize_bot_summary(updated_bot, home_conv, active_sessions),
+            "session": session_resp.model_dump(),
+            "session_id": session_resp.id,
+            "created": True,
+        }
+
+    # ── 8. POST /bots/{bot_id}/switch-runtime ────────────────────
+
+    @router.post("/bots/{bot_id}/switch-runtime", status_code=201)
+    async def switch_bot_runtime(
+        request: Request,
+        bot_id: str,
+        body: BotSwitchRuntimeRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        fields_set = body.model_fields_set
+        now_ts = int(time.time())
+
+        if body.agent_id:
+            target_agent_id = await _validate_target_agent(user_id, body.agent_id)
+        elif bot.default_agent_id:
+            target_agent_id = await _validate_target_agent(user_id, bot.default_agent_id)
+        else:
+            target_agent_id = await asyncio.to_thread(_resolve_fallback_agent_id)
+
+        target_harness = await asyncio.to_thread(_resolve_agent_harness, target_agent_id)
+        home_conv = (
+            await asyncio.to_thread(conversation_store.get_conversation, bot.home_session_id)
+            if bot.home_session_id
+            else None
+        )
+        open_home = home_conv if home_conv is not None and not home_conv.archived else None
+        current_harness = (
+            await asyncio.to_thread(
+                resolve_continuation_harness,
+                open_home,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            if open_home is not None
+            else None
+        )
+
+        next_model = (
+            _normalize_optional_override(body.model_override)
+            if "model_override" in fields_set
+            else bot.default_model
+        )
+        next_effort = (
+            _normalize_optional_override(body.reasoning_effort)
+            if "reasoning_effort" in fields_set
+            else bot.default_reasoning_effort
+        )
+        effective_host_type: Literal["external", "managed"] = (
+            body.host_type or bot.default_host_type or "external"
+        )
+        harness_for_check = (target_harness or current_harness or "").lower()
+        can_switch_in_place = (
+            open_home is not None
+            and open_home.agent_id == target_agent_id
+            and harness_for_check != "antigravity-native"
+            and (body.host_type is None or body.host_type == bot.default_host_type)
+            and body.host_id is None
+            and body.workspace is None
+            and body.sandbox_provider is None
+        )
+
+        bot_updates: dict[str, Any] = {"default_agent_id": target_agent_id}
+        if target_harness is not None:
+            bot_updates["default_harness"] = target_harness
+        if "model_override" in fields_set:
+            bot_updates["default_model"] = next_model
+        if "reasoning_effort" in fields_set:
+            bot_updates["default_reasoning_effort"] = next_effort
+        if body.execution_mode is not None:
+            bot_updates["execution_mode"] = body.execution_mode
+
+        if can_switch_in_place and open_home is not None:
+            conv_kwargs: dict[str, Any] = {}
+            if "model_override" in fields_set:
+                if next_model is None:
+                    conv_kwargs["_unset_model_override"] = True
+                else:
+                    conv_kwargs["model_override"] = next_model
+            if "reasoning_effort" in fields_set:
+                if next_effort is None:
+                    conv_kwargs["_unset_reasoning_effort"] = True
+                else:
+                    conv_kwargs["reasoning_effort"] = next_effort
+            updated_conv = open_home
+            if conv_kwargs:
+                result = await asyncio.to_thread(
+                    conversation_store.update_conversation_with_changes,
+                    open_home.id,
+                    **conv_kwargs,
+                )
+                if result is not None:
+                    updated_conv = result.conversation
+            updated_bot = await asyncio.to_thread(
+                bot_store.update_bot, user_id, bot.id, **bot_updates
+            )
+            exchange = _exchange_record(
+                kind="runtime_switch",
+                initiator_kind="person",
+                status="completed",
+                now_ts=now_ts,
+                source_session_id=open_home.id,
+                target_bot=updated_bot,
+                target_session_id=updated_conv.id,
+                context_mode=body.context_mode,
+                response_summary=f"Switched in place on {target_harness or target_agent_id}",
+            )
+            await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+            _, active_sessions = await asyncio.to_thread(
+                _collect_bot_sessions, user_id, updated_bot
+            )
+            return {
+                "bot": _serialize_bot_summary(updated_bot, updated_conv, active_sessions),
+                "session": _serialize_session_summary(updated_conv, updated_bot),
+                "session_id": updated_conv.id,
+                "handoff_prompt": None,
+                "switched_in_place": True,
+                "exchange": exchange.model_dump(),
+            }
+
+        handoff_prompt: str | None = None
+        if open_home is not None:
+            handoff_prompt, _, _ = await asyncio.to_thread(
+                _build_handoff_context, open_home, mode=body.context_mode
+            )
+
+        initial_input = (
+            SessionStartupInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": handoff_prompt}],
+                },
+            )
+            if effective_host_type == "managed" and body.send_immediately and handoff_prompt
+            else None
+        )
+        session_resp, _ = await _create_bot_session(
+            request,
+            user_id,
+            bot,
+            thread_kind="home",
+            agent_id=target_agent_id,
+            model_override=next_model,
+            reasoning_effort=next_effort,
+            host_type=effective_host_type,
+            sandbox_provider=body.sandbox_provider,
+            host_id=body.host_id,
+            workspace=body.workspace,
+            title=bot.name,
+            initial_input=initial_input,
+            handoff_source_id=open_home.id if open_home is not None else None,
+            handoff_mode=body.context_mode if open_home is not None else None,
+            handoff_source_harness=current_harness,
+        )
+        bot_updates["home_session_id"] = session_resp.id
+        bot_updates["default_host_type"] = effective_host_type
+        if open_home is not None:
+            bot_updates["thread_session_ids"] = _append_thread_id(
+                bot.thread_session_ids, open_home.id
+            )
+        if body.sandbox_provider is not None:
+            bot_updates["default_sandbox_provider"] = body.sandbox_provider
+        if body.host_id is not None:
+            bot_updates["default_host_id"] = body.host_id
+        if body.workspace is not None:
+            bot_updates["default_workspace"] = body.workspace
+
+        updated_bot = await asyncio.to_thread(bot_store.update_bot, user_id, bot.id, **bot_updates)
+        exchange = _exchange_record(
+            kind="runtime_switch",
+            initiator_kind="person",
+            status="completed",
+            now_ts=now_ts,
+            source_session_id=open_home.id if open_home is not None else None,
+            target_bot=updated_bot,
+            target_session_id=session_resp.id,
+            context_mode=body.context_mode,
+            response_summary=f"Switched runtime to {target_harness or target_agent_id}",
+        )
+        await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+        new_home_conv, active_sessions = await asyncio.to_thread(
+            _collect_bot_sessions, user_id, updated_bot
+        )
+        return {
+            "bot": _serialize_bot_summary(updated_bot, new_home_conv, active_sessions),
+            "session": session_resp.model_dump(),
+            "session_id": session_resp.id,
+            "handoff_prompt": handoff_prompt,
+            "switched_in_place": False,
+            "exchange": exchange.model_dump(),
+        }
+
+    # ── 9. POST /bots/{bot_id}/message ───────────────────────────
+
+    @router.post("/bots/{bot_id}/message", status_code=201)
+    async def message_bot(
+        request: Request,
+        bot_id: str,
+        body: BotMessageRequest,
+    ) -> dict[str, Any]:
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
+        target_bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        now_ts = int(time.time())
+        constraints = _normalize_constraints(body.constraints)
+        expected_output = (body.expected_output or "").strip()
+        context_mode = body.context_mode or "none"
+
+        source_session_id = source_session.id if source_session is not None else None
+        source_bot: BotRecord | None = None
+        initiator_kind: Literal["person", "bot"] = "person"
+        next_hop_depth = 0
+
+        if source_session is not None:
+            raw_source_bot_id = (source_session.labels or {}).get(BOT_ID_LABEL_KEY)
+            if raw_source_bot_id:
+                source_bot = await asyncio.to_thread(bot_store.get_bot, user_id, raw_source_bot_id)
+                if source_bot is not None:
+                    initiator_kind = "bot"
+                    recent_exchanges = await asyncio.to_thread(
+                        bot_store.list_exchanges, user_id, limit=200
+                    )
+                    latest_human_ts = await asyncio.to_thread(
+                        _latest_human_message_at, conversation_store, source_session_id
+                    )
+                    parent_depth = effective_parent_hop_depth(
+                        source_session_id,
+                        recent_exchanges,
+                        latest_human_message_at=latest_human_ts,
+                    )
+                    next_hop_depth = parent_depth + 1
+                    allowed, reason = validate_bot_hop(
+                        source_bot=source_bot,
+                        target_bot=target_bot,
+                        next_hop_depth=next_hop_depth,
+                        recent_exchanges=recent_exchanges,
+                        now_ts=now_ts,
+                    )
+                    if not allowed:
+                        refusal = _exchange_record(
+                            kind="bot_to_bot",
+                            initiator_kind="bot",
+                            status="refused",
+                            now_ts=now_ts,
+                            source_bot=source_bot,
+                            source_session_id=source_session_id,
+                            target_bot=target_bot,
+                            project_id=body.project_id,
+                            hop_depth=next_hop_depth,
+                            task=body.task,
+                            constraints=constraints,
+                            expected_output=expected_output,
+                            context_mode=context_mode,
+                            refusal_reason=reason,
+                        )
+                        await asyncio.to_thread(bot_store.record_exchange, user_id, refusal)
+                        code = (
+                            ErrorCode.RATE_LIMITED
+                            if reason and "rate limit" in reason.lower()
+                            else ErrorCode.INVALID_INPUT
+                        )
+                        raise OmnigentError(reason or "Bot delegation refused", code=code)
+
+        project_digest: str | None = None
+        project_name: str | None = None
+        if body.project_id:
+            target_memory = await asyncio.to_thread(bot_store.list_memory, user_id, target_bot.id)
+            digest_payload = await asyncio.to_thread(
+                _build_project_digest_payload,
+                user_id,
+                target_bot,
+                body.project_id,
+                memory_entries=target_memory,
+            )
+            project_digest = digest_payload["digest"]
+            project_name = digest_payload["project_name"]
+
+        handoff_context: str | None = None
+        if context_mode in ("status", "transcript") and source_session is not None:
+            handoff_context, _, _ = await asyncio.to_thread(
+                _build_handoff_context, source_session, mode=context_mode
+            )
+
+        updated_target, target_session_id, _ = await _ensure_target_session(
+            request,
+            user_id,
+            target_bot,
+            create_topic_thread=body.create_topic_thread,
+            title=f"{target_bot.name}: {body.task[:48].strip()}"
+            if body.create_topic_thread
+            else target_bot.name,
+        )
+
+        exchange_id = f"bex_{uuid.uuid4().hex}"
+        from_name = (
+            source_bot.name
+            if source_bot is not None
+            else ("Session" if source_session is not None else "User")
+        )
+        from_slug = (
+            source_bot.slug
+            if source_bot is not None
+            else ("session" if source_session is not None else "user")
+        )
+        max_hop = (
+            min(source_bot.max_hop_depth, MAX_BOT_HOP_DEPTH)
+            if source_bot is not None
+            else min(updated_target.max_hop_depth, MAX_BOT_HOP_DEPTH)
+        )
+        envelope = build_bot_delegation_envelope(
+            exchange_id=exchange_id,
+            correlation_id=exchange_id,
+            from_bot_name=from_name,
+            from_bot_slug=from_slug,
+            to_bot_name=updated_target.name,
+            initiator_kind=initiator_kind,
+            hop_depth=next_hop_depth,
+            max_hop_depth=max_hop,
+            task=body.task,
+            constraints=constraints,
+            expected_output=expected_output,
+            project_digest=project_digest,
+            handoff_context=handoff_context,
+        )
+
+        delivered, failure_reason = await _dispatch_bot_envelope(
+            request,
+            user_id,
+            target_session_id,
+            envelope,
+            exchange_id=exchange_id,
+        )
+        status: Literal["delivered", "runner_unavailable"] = (
+            "delivered" if delivered else "runner_unavailable"
+        )
+        exchange = _exchange_record(
+            exchange_id=exchange_id,
+            correlation_id=exchange_id,
+            kind="bot_to_bot" if source_bot is not None else "session_to_bot",
+            initiator_kind=initiator_kind,
+            status=status,
+            now_ts=now_ts,
+            source_bot=source_bot,
+            source_bot_name=None if source_bot is not None else from_name,
+            source_session_id=source_session_id,
+            target_bot=updated_target,
+            target_session_id=target_session_id,
+            project_id=body.project_id,
+            project_name=project_name,
+            hop_depth=next_hop_depth,
+            task=body.task,
+            constraints=constraints,
+            expected_output=expected_output,
+            context_mode=context_mode,
+            refusal_reason=failure_reason,
+        )
+        saved_exchange = await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+        result: dict[str, Any] = {
+            "exchange": saved_exchange.model_dump(),
+            "delivered": delivered,
+            "status": status,
+            "target_session_id": target_session_id,
+            "handoff_prompt": envelope,
+        }
+        if not delivered:
+            result["message"] = "Attach a host or sandbox to this bot to deliver the message."
+        return result
+
+    # ── 10. POST /bots/{bot_id}/handoff-session ──────────────────
+
+    @router.post("/bots/{bot_id}/handoff-session", status_code=201)
+    async def handoff_bot_session(
+        request: Request,
+        bot_id: str,
+        body: BotHandoffSessionRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        now_ts = int(time.time())
+
+        if body.direction == "session_to_bot":
+            if not body.source_session_id:
+                raise OmnigentError(
+                    "source_session_id is required for session_to_bot handoff",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            source_conv = await require_access(
+                user_id,
+                body.source_session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                read_conversation=True,
+            )
+            if source_conv is None:
+                source_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, body.source_session_id
+                )
+                if source_conv is None:
+                    raise OmnigentError(
+                        f"Session {body.source_session_id!r} not found",
+                        code=ErrorCode.NOT_FOUND,
+                    )
+            handoff_context, _, _ = await asyncio.to_thread(
+                _build_handoff_context, source_conv, mode=body.context_mode
+            )
+            task_text = (
+                body.task.strip()
+                if body.task and body.task.strip()
+                else f"Continue work handed off from session {source_conv.title or source_conv.id}"
+            )
+            updated_bot, target_session_id, _ = await _ensure_target_session(
+                request,
+                user_id,
+                bot,
+                create_topic_thread=body.create_topic_thread,
+                title=body.title
+                or (
+                    f"Handoff: {source_conv.title or source_conv.id}"
+                    if body.create_topic_thread
+                    else bot.name
+                ),
+                fallback_agent_id=source_conv.agent_id,
+            )
+            exchange_id = f"bex_{uuid.uuid4().hex}"
+            envelope = build_bot_delegation_envelope(
+                exchange_id=exchange_id,
+                correlation_id=exchange_id,
+                from_bot_name="Session",
+                from_bot_slug="session",
+                to_bot_name=updated_bot.name,
+                initiator_kind="person",
+                hop_depth=0,
+                max_hop_depth=min(updated_bot.max_hop_depth, MAX_BOT_HOP_DEPTH),
+                task=task_text,
+                handoff_context=handoff_context,
+            )
+            delivered, failure_reason = await _dispatch_bot_envelope(
+                request,
+                user_id,
+                target_session_id,
+                envelope,
+                exchange_id=exchange_id,
+            )
+            status: Literal["delivered", "runner_unavailable"] = (
+                "delivered" if delivered else "runner_unavailable"
+            )
+            exchange = _exchange_record(
+                exchange_id=exchange_id,
+                correlation_id=exchange_id,
+                kind="session_to_bot",
+                initiator_kind="person",
+                status=status,
+                now_ts=now_ts,
+                source_bot_name="Session",
+                source_session_id=source_conv.id,
+                target_bot=updated_bot,
+                target_session_id=target_session_id,
+                project_id=source_conv.project_id,
+                hop_depth=0,
+                task=task_text,
+                context_mode=body.context_mode,
+                refusal_reason=failure_reason,
+            )
+            saved_exchange = await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+            home_conv, active_sessions = await asyncio.to_thread(
+                _collect_bot_sessions, user_id, updated_bot
+            )
+            result: dict[str, Any] = {
+                "bot": _serialize_bot_summary(updated_bot, home_conv, active_sessions),
+                "session_id": target_session_id,
+                "delivered": delivered,
+                "status": status,
+                "handoff_prompt": envelope,
+                "exchange": saved_exchange.model_dump(),
+            }
+            if not delivered:
+                result["message"] = "Attach a host or sandbox to this bot to deliver the message."
+            return result
+
+        # direction == "bot_to_session"
+        project_id: str | None = None
+        if body.project_id:
+            validated = await asyncio.to_thread(
+                _validate_linked_projects, user_id, [body.project_id]
+            )
+            project_id = validated[0]
+
+        source_conv: Conversation | None = None
+        source_session_id = body.source_session_id or bot.home_session_id
+        if body.source_session_id:
+            source_conv = await require_access(
+                user_id,
+                body.source_session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                read_conversation=True,
+            )
+        elif bot.home_session_id:
+            source_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, bot.home_session_id
+            )
+
+        sections: list[str] = []
+        if body.task and body.task.strip():
+            sections.append(f"## Task\n{body.task.strip()}")
+        if source_conv is not None:
+            handoff_text, _, _ = await asyncio.to_thread(
+                _build_handoff_context, source_conv, mode=body.context_mode
+            )
+            sections.append(handoff_text)
+        memory_entries = await asyncio.to_thread(bot_store.list_memory, user_id, bot.id)
+        mem_summary = _format_memory_summary(memory_entries)
+        if mem_summary:
+            sections.append(mem_summary)
+        handoff_prompt = "\n\n".join(sections)
+
+        effective_host_type: Literal["external", "managed"] = (
+            body.host_type or bot.default_host_type or "external"
+        )
+        initial_input = (
+            SessionStartupInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": handoff_prompt}],
+                },
+            )
+            if effective_host_type == "managed" and body.send_immediately and handoff_prompt
+            else None
+        )
+        source_harness = (
+            await asyncio.to_thread(
+                resolve_continuation_harness,
+                source_conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            if source_conv is not None
+            else None
+        )
+        worker_title = body.title or (
+            f"{bot.name}: {body.task[:48].strip()}"
+            if body.task and body.task.strip()
+            else f"{bot.name} worker"
+        )
+        session_resp, _ = await _create_bot_session(
+            request,
+            user_id,
+            bot,
+            thread_kind="worker",
+            agent_id=body.agent_id,
+            model_override=body.model_override
+            if "model_override" in body.model_fields_set
+            else bot.default_model,
+            reasoning_effort=body.reasoning_effort
+            if "reasoning_effort" in body.model_fields_set
+            else bot.default_reasoning_effort,
+            host_type=effective_host_type,
+            sandbox_provider=body.sandbox_provider,
+            host_id=body.host_id,
+            workspace=body.workspace,
+            project_id=project_id,
+            title=worker_title,
+            initial_input=initial_input,
+            handoff_source_id=source_conv.id if source_conv is not None else None,
+            handoff_mode=body.context_mode if source_conv is not None else None,
+            handoff_source_harness=source_harness,
+        )
+        updated_bot = await asyncio.to_thread(
+            bot_store.update_bot,
+            user_id,
+            bot.id,
+            thread_session_ids=_append_thread_id(bot.thread_session_ids, session_resp.id),
+        )
+        exchange = _exchange_record(
+            kind="bot_to_session",
+            initiator_kind="person",
+            status="delivered",
+            now_ts=now_ts,
+            source_bot=updated_bot,
+            source_session_id=source_session_id,
+            target_session_id=session_resp.id,
+            project_id=project_id,
+            task=(body.task or "").strip(),
+            context_mode=body.context_mode,
+        )
+        saved_exchange = await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+        home_conv, active_sessions = await asyncio.to_thread(
+            _collect_bot_sessions, user_id, updated_bot
+        )
+        return {
+            "bot": _serialize_bot_summary(updated_bot, home_conv, active_sessions),
+            "session": session_resp.model_dump(),
+            "session_id": session_resp.id,
+            "handoff_prompt": handoff_prompt,
+            "exchange": saved_exchange.model_dump(),
+        }
+
+    # ── 11. GET /bots/{bot_id}/projects/{project_id}/context ─────
+
+    @router.get("/bots/{bot_id}/projects/{project_id}/context")
+    async def get_bot_project_context(
+        request: Request,
+        bot_id: str,
+        project_id: str,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        memory_entries = await asyncio.to_thread(bot_store.list_memory, user_id, bot.id)
+        return await asyncio.to_thread(
+            _build_project_digest_payload,
+            user_id,
+            bot,
+            project_id,
+            memory_entries=memory_entries,
+        )
+
+    # ── 12. GET / PUT / DELETE /bots/{bot_id}/memory ─────────────
+
+    @router.get("/bots/{bot_id}/memory")
+    async def get_bot_memory(
+        request: Request,
+        bot_id: str,
+        path: str | None = Query(default=None, max_length=_MAX_MEMORY_PATH_CHARS),
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        entries = await asyncio.to_thread(bot_store.list_memory, user_id, bot.id)
+        if path is not None:
+            normalized = path.strip()
+            match = next((e for e in entries if e.path == normalized), None)
+            if match is None:
+                raise OmnigentError(f"Memory entry {path!r} not found", code=ErrorCode.NOT_FOUND)
+            return match.model_dump()
+        return {"entries": [entry.model_dump() for entry in entries]}
+
+    @router.put("/bots/{bot_id}/memory")
+    async def put_bot_memory(
+        request: Request,
+        bot_id: str,
+        body: BotMemoryWriteRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        clamped_desc = (body.description or "").strip()[:_MAX_MEMORY_DESC_STORE_CHARS]
+        entry = await asyncio.to_thread(
+            bot_store.put_memory,
+            user_id,
+            bot.id,
+            body.path,
+            body.content,
+            clamped_desc,
+        )
+        return entry.model_dump()
+
+    @router.delete("/bots/{bot_id}/memory")
+    async def delete_bot_memory(
+        request: Request,
+        bot_id: str,
+        path: str = Query(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS),
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        deleted = await asyncio.to_thread(bot_store.delete_memory, user_id, bot.id, path)
+        return {"deleted": deleted}
+
+    # ── 13. GET /bots/{bot_id}/exchanges ─────────────────────────
+
+    @router.get("/bots/{bot_id}/exchanges")
+    async def list_bot_exchanges(
+        request: Request,
+        bot_id: str,
+        scope: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        filter_bot_id = None if (bot.is_primary and scope == "all") else bot.id
+        exchanges = await asyncio.to_thread(
+            bot_store.list_exchanges, user_id, bot_id=filter_bot_id, limit=limit
+        )
+        return {"exchanges": [ex.model_dump() for ex in exchanges]}
+
+    return router

@@ -210,6 +210,35 @@ class ToolManager:
         self._register_memory_tools()
         self._register_space_tools()
         self._register_browser_tools()
+        self._register_bot_tools()
+
+    def _register_bot_tools(self) -> None:
+        """
+        Auto-register the ``sys_bot_*`` tools for Omnigent Bots.
+
+        Registered unconditionally (schema-only); the runner dispatches them
+        to the Omnigent server's ``/v1/bots`` REST endpoints.
+        """
+        from omnigent.tools.builtins.bots import (
+            SysBotCreateTool,
+            SysBotListTool,
+            SysBotMemoryReadTool,
+            SysBotMemoryWriteTool,
+            SysBotMessageTool,
+            SysBotProjectContextTool,
+            SysBotUpdateTool,
+        )
+
+        for tool in (
+            SysBotListTool(),
+            SysBotCreateTool(),
+            SysBotUpdateTool(),
+            SysBotMessageTool(),
+            SysBotProjectContextTool(),
+            SysBotMemoryReadTool(),
+            SysBotMemoryWriteTool(),
+        ):
+            self._tools[tool.name()] = tool
 
     def _register_policy_tools(self) -> None:
         """

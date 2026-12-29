@@ -122,6 +122,8 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Persistent Bots (/v1/bots) are enabled for the current user. */
+  bots?: boolean;
   /** Memory is available to the current user. */
   memory?: boolean;
   /** The memory backend supports ranked search. */
@@ -669,6 +671,7 @@ function parseBranding(raw: unknown): Branding | null {
 
 /** Sentinel used when the probe fails — accounts and release features are off. */
 export const FALLBACK_SERVER_INFO: ServerInfo = {
+  bots: false,
   sibling_session_destinations: "any_host",
   session_bundle_workspaces: false,
   accounts_enabled: false,
@@ -928,6 +931,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       const smartRoutingEnabled = data.smart_routing_enabled === true;
       const harnessInstallEnabled = data.harness_install_enabled === true;
       cachedServerInfo = {
+        bots: data.bots === true,
         memory: data.memory === true,
         memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,

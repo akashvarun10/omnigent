@@ -159,6 +159,15 @@ HANDOFF_SOURCE_LABEL_KEY = "omnigent.handed_off_from"
 HANDOFF_MODE_LABEL_KEY = "omnigent.handoff.mode"
 HANDOFF_SOURCE_HARNESS_LABEL_KEY = "omnigent.handoff.source_harness"
 
+# Server-owned bot identity and delegation provenance labels. Clients, bundles,
+# and policies cannot write any key matching ``BOT_LABEL_PREFIX`` (case-folded).
+BOT_LABEL_PREFIX = "omnigent.bot."
+BOT_ID_LABEL_KEY = "omnigent.bot.id"
+BOT_SLUG_LABEL_KEY = "omnigent.bot.slug"
+BOT_THREAD_KIND_LABEL_KEY = "omnigent.bot.thread_kind"
+BOT_EXCHANGE_ID_LABEL_KEY = "omnigent.bot.exchange_id"
+BOT_HOP_DEPTH_LABEL_KEY = "omnigent.bot.hop_depth"
+
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the
 # clone at fork time when the source had one. A native harness launching
@@ -585,6 +594,12 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
     # The fork's run was never interrupted.
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    # Forks must not inherit bot identity or delegation provenance.
+    BOT_ID_LABEL_KEY,
+    BOT_SLUG_LABEL_KEY,
+    BOT_THREAD_KIND_LABEL_KEY,
+    BOT_EXCHANGE_ID_LABEL_KEY,
+    BOT_HOP_DEPTH_LABEL_KEY,
 }
 
 

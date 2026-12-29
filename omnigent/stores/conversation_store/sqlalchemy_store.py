@@ -141,6 +141,7 @@ from omnigent.stores.conversation_store import (
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     AUTO_COMPACT_WINDOW_LABEL_KEY,
+    BOT_LABEL_PREFIX,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -11134,6 +11135,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(LOOP_TIMER_LABEL_PREFIX)
                 and not key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX)
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
+                # A fork never inherits bot identity or delegation labels.
+                and not key.casefold().startswith(BOT_LABEL_PREFIX)
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))
             }
             # The fork's history is its source tree's, whose root carries every mark and the
