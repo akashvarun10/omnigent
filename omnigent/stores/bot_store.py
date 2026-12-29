@@ -127,6 +127,7 @@ _UPDATABLE_BOT_FIELDS = frozenset(
         "use_shared_profile",
         "playbook_write_approval",
         "dream_enabled",
+        "hindsight_recall_mode",
     }
 )
 
@@ -158,6 +159,7 @@ class BotRecord(BaseModel):
     use_shared_profile: bool = True
     playbook_write_approval: bool = True
     dream_enabled: bool = True
+    hindsight_recall_mode: Literal["off", "tools", "prefetch", "hybrid"] = "off"
     created_by_bot_id: str | None = None
     created_at: int
     updated_at: int
@@ -2034,6 +2036,216 @@ class BotStore:
 
         return run_write_transaction(self._session_immediate, "undo_bot_dream_run", write)
 
+    # ── Phase 4: Export / Import Bundles ─────────────────────────
+
+    def export_bot_memory_bundle(self, user_id: str | None, bot_id: str) -> dict[str, Any]:
+        """Export a bot's full multi-tier memory state as a portable JSON bundle."""
+        bot = self.get_bot_readonly(user_id, bot_id)
+        if bot is None:
+            raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+        core = self.get_core_memory_readonly(user_id, bot.id)
+        profile = self.get_shared_profile_readonly(user_id)
+        entries = self.list_memory_readonly(user_id, bot.id)
+        dream_runs = self.list_dream_runs(user_id, bot.id, limit=30)
+        return {
+            "version": "bots.memory.v2",
+            "exported_at": int(time.time()),
+            "bot": {
+                "id": bot.id,
+                "slug": bot.slug,
+                "name": bot.name,
+                "title": bot.title,
+                "use_shared_profile": bot.use_shared_profile,
+                "playbook_write_approval": bot.playbook_write_approval,
+                "dream_enabled": bot.dream_enabled,
+                "hindsight_recall_mode": bot.hindsight_recall_mode,
+            },
+            "shared_profile": {
+                "entries": list(profile.entries),
+                "updated_at": profile.updated_at,
+            },
+            "core_memory": {
+                "entries": list(core.entries),
+                "updated_at": core.updated_at,
+            },
+            "entries": [entry.model_dump() for entry in entries],
+            "dream_summary": {
+                "total_runs": len(dream_runs),
+                "last_run_at": dream_runs[0].finished_at if dream_runs else None,
+            },
+        }
+
+    def import_bot_memory_bundle(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        bundle: dict[str, Any],
+        *,
+        replace_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Import a portable memory bundle with full BotMemoryGuard & playbook validation."""
+        bot = self.get_bot_readonly(user_id, bot_id)
+        if bot is None:
+            raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+        if not isinstance(bundle, dict):
+            raise OmnigentError(
+                "Import bundle must be a JSON object", code=ErrorCode.INVALID_INPUT
+            )
+
+        imported_core = 0
+        imported_profile = 0
+        imported_entries = 0
+        skipped: list[dict[str, str]] = []
+
+        # 1. Core memory entries (validated through BotMemoryGuard via put_core_memory).
+        core_raw = bundle.get("core_memory")
+        core_list = (
+            core_raw.get("entries")
+            if isinstance(core_raw, dict)
+            else (core_raw if isinstance(core_raw, list) else None)
+        )
+        if isinstance(core_list, list):
+            existing_core = (
+                []
+                if replace_existing
+                else list(self.get_core_memory_readonly(user_id, bot.id).entries)
+            )
+            merged_core = list(existing_core)
+            seen_core = {c.strip().casefold() for c in merged_core}
+            for item in core_list:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                cleaned = item.strip()
+                if cleaned.casefold() in seen_core:
+                    continue
+                try:
+                    validate_memory_text(cleaned, field_name="core_memory")
+                    candidate = [*merged_core, cleaned]
+                    self.put_core_memory(user_id, bot.id, candidate)
+                    merged_core = candidate
+                    seen_core.add(cleaned.casefold())
+                    imported_core += 1
+                except OmnigentError as exc:
+                    skipped.append({"target": "core_memory", "reason": str(exc)})
+
+        # 2. Shared profile entries (optional).
+        profile_raw = bundle.get("shared_profile")
+        profile_list = (
+            profile_raw.get("entries")
+            if isinstance(profile_raw, dict)
+            else (profile_raw if isinstance(profile_raw, list) else None)
+        )
+        if isinstance(profile_list, list):
+            existing_profile = (
+                [] if replace_existing else list(self.get_shared_profile_readonly(user_id).entries)
+            )
+            merged_profile = list(existing_profile)
+            seen_profile = {p.strip().casefold() for p in merged_profile}
+            for item in profile_list:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                cleaned = item.strip()
+                if cleaned.casefold() in seen_profile:
+                    continue
+                try:
+                    validate_memory_text(cleaned, field_name="shared_profile")
+                    candidate = [*merged_profile, cleaned]
+                    self.put_shared_profile(user_id, candidate)
+                    merged_profile = candidate
+                    seen_profile.add(cleaned.casefold())
+                    imported_profile += 1
+                except OmnigentError as exc:
+                    skipped.append({"target": "shared_profile", "reason": str(exc)})
+
+        # 3. Topic & playbook entries (validated via put_memory -> guard + playbook check).
+        raw_entries = bundle.get("entries")
+        if isinstance(raw_entries, list):
+            if replace_existing:
+                for existing in self.list_memory_readonly(user_id, bot.id):
+                    self.delete_memory(user_id, bot.id, existing.path)
+            for item in raw_entries:
+                if not isinstance(item, dict):
+                    continue
+                path = item.get("path")
+                content = item.get("content")
+                if not isinstance(path, str) or not isinstance(content, str):
+                    skipped.append(
+                        {"target": str(path or "<entry>"), "reason": "Missing path/content"}
+                    )
+                    continue
+                desc = item.get("description")
+                kind = item.get("kind")
+                status = item.get("status")
+                pinned = bool(item.get("pinned", False))
+                try:
+                    self.put_memory(
+                        user_id,
+                        bot.id,
+                        path,
+                        content,
+                        desc if isinstance(desc, str) else "",
+                        kind=kind if kind in ("topic", "fact", "playbook", "working") else None,
+                        status=status if status in ("active", "staged", "archived") else None,
+                        source_kind="user",
+                        pinned=pinned,
+                    )
+                    imported_entries += 1
+                except OmnigentError as exc:
+                    skipped.append({"target": path, "reason": str(exc)})
+
+        return {
+            "imported_core": imported_core,
+            "imported_profile": imported_profile,
+            "imported_entries": imported_entries,
+            "skipped": skipped,
+        }
+
+
+def render_bot_memory_markdown(bundle: dict[str, Any]) -> str:
+    """Render an exported bot memory bundle as a human-readable Markdown document."""
+    bot_meta = bundle.get("bot") if isinstance(bundle.get("bot"), dict) else {}
+    bot_name = str(bot_meta.get("name") or bot_meta.get("id") or "Bot")
+    lines: list[str] = [
+        f"# {bot_name} — Memory Export",
+        "",
+        f"- **Schema**: `{bundle.get('version', 'bots.memory.v2')}`",
+        f"- **Exported At (epoch)**: `{bundle.get('exported_at', 0)}`",
+        f"- **Hindsight Mode**: `{bot_meta.get('hindsight_recall_mode', 'off')}`",
+        "",
+        "## Core Memory",
+        "",
+    ]
+    core_entries = (bundle.get("core_memory") or {}).get("entries") or []
+    if core_entries:
+        lines.extend(f"- {entry}" for entry in core_entries)
+    else:
+        lines.append("_No core memory entries._")
+
+    lines.extend(["", "## Shared User Profile", ""])
+    profile_entries = (bundle.get("shared_profile") or {}).get("entries") or []
+    if profile_entries:
+        lines.extend(f"- {entry}" for entry in profile_entries)
+    else:
+        lines.append("_No shared profile entries._")
+
+    lines.extend(["", "## Topics & Playbooks", ""])
+    entries = bundle.get("entries") or []
+    if entries:
+        for entry in entries:
+            path = entry.get("path", "")
+            kind = entry.get("kind", "topic")
+            status = entry.get("status", "active")
+            pinned = " · pinned" if entry.get("pinned") else ""
+            lines.append(f"### `{path}` ({kind} · {status}{pinned})")
+            if entry.get("description"):
+                lines.append(f"_{entry['description']}_")
+            lines.append("")
+            lines.append(str(entry.get("content") or ""))
+            lines.append("")
+    else:
+        lines.append("_No topic or playbook entries._")
+    return "\n".join(lines).rstrip() + "\n"
+
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows
 _stores: dict[str, BotStore] = {}
@@ -2092,4 +2304,5 @@ __all__ = [
     "BotStore",
     "clear_bot_store_cache",
     "open_bot_store",
+    "render_bot_memory_markdown",
 ]
