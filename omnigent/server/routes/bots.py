@@ -37,6 +37,7 @@ from omnigent.server.bot_context import (
     effective_parent_hop_depth,
     validate_bot_hop,
 )
+from omnigent.server.bot_dream import BotDreamConsolidator
 from omnigent.server.bot_memory_guard import (
     BOT_CORE_CHAR_LIMIT,
     SHARED_PROFILE_CHAR_LIMIT,
@@ -152,6 +153,7 @@ class BotUpdateRequest(BaseModel):
     max_hop_depth: int | None = Field(default=None, ge=0, le=10)
     use_shared_profile: bool | None = None
     playbook_write_approval: bool | None = None
+    dream_enabled: bool | None = None
     sync_active_session: bool = True
 
 
@@ -1283,6 +1285,7 @@ def create_bots_router(
             "max_hop_depth",
             "use_shared_profile",
             "playbook_write_approval",
+            "dream_enabled",
         ):
             if non_null_field in fields_set:
                 value = getattr(body, non_null_field)
@@ -2451,5 +2454,55 @@ def create_bots_router(
             bot_store.list_exchanges, user_id, bot_id=filter_bot_id, limit=limit
         )
         return {"exchanges": [ex.model_dump() for ex in exchanges]}
+
+    # ── 14. Offline /dream consolidation & audit log (Phase 3) ───
+
+    @router.post("/bots/{bot_id}/dream")
+    async def run_bot_dream(
+        request: Request,
+        bot_id: str,
+        trigger: Literal["manual", "scheduled"] = Query(default="manual"),
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        consolidator = BotDreamConsolidator(
+            bot_store=bot_store,
+            conversation_store=conversation_store,
+        )
+        run_record = await asyncio.to_thread(
+            consolidator.run, user_id, bot.id, trigger=trigger
+        )
+        return {"run": run_record.model_dump()}
+
+    @router.get("/bots/{bot_id}/dream-runs")
+    async def list_bot_dream_runs(
+        request: Request,
+        bot_id: str,
+        limit: int = Query(default=20, ge=1, le=30),
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        runs = await asyncio.to_thread(
+            bot_store.list_dream_runs, user_id, bot.id, limit=limit
+        )
+        return {"runs": [run.model_dump() for run in runs]}
+
+    @router.post("/bots/{bot_id}/dream-runs/{run_id}/undo")
+    async def undo_bot_dream_run(
+        request: Request,
+        bot_id: str,
+        run_id: str,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        undone = await asyncio.to_thread(
+            bot_store.undo_dream_run, user_id, bot.id, run_id
+        )
+        if undone is None:
+            raise OmnigentError(
+                f"Dream run {run_id!r} not found or already undone",
+                code=ErrorCode.NOT_FOUND,
+            )
+        return {"run": undone.model_dump()}
 
     return router

@@ -3798,6 +3798,20 @@ def create_app(
             if bot_store is not None
             else None
         )
+        from omnigent.server.bot_memory_hooks import BotMemorySessionHooks
+        from omnigent.server.session_hooks import register_session_hooks
+
+        unregister_bot_hooks = (
+            register_session_hooks(
+                BotMemorySessionHooks(
+                    bot_store=bot_store,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                )
+            )
+            if bot_store is not None
+            else None
+        )
         # Offered only to Factory sessions; the gateway asks the gate on every call.
         unregister_factory_tools = (
             app.state.factory.register_tool_provider(FactoryTools(app.state.factory))
@@ -3851,6 +3865,8 @@ def create_app(
                 await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            if unregister_bot_hooks is not None:
+                unregister_bot_hooks()
             if unregister_bot_instructions is not None:
                 unregister_bot_instructions()
             if unregister_factory_instructions is not None:

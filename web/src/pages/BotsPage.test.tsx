@@ -85,6 +85,9 @@ vi.mock("@/hooks/useBots", () => ({
   useReviewBotPlaybook: () => ({ mutateAsync: vi.fn(), isPending: false }),
   usePinBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useUndoBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useBotDreamRuns: () => ({ data: [], isLoading: false }),
+  useTriggerBotDream: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useUndoBotDreamRun: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({

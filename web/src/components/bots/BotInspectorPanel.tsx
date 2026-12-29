@@ -16,6 +16,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { CLAUDE_NATIVE_EFFORTS, PI_NATIVE_EFFORTS } from "@/components/HarnessConfigControls";
 import { BotActivityStrip } from "@/components/bots/BotActivityStrip";
 import { BOT_AVATAR_PRESETS, BOT_STATUS_VISUALS, BotAvatar } from "@/components/bots/BotAvatar";
+import { BotMemoryDreamLog } from "@/components/bots/BotMemoryDreamLog";
 import { BotPlaybookReviewCard } from "@/components/bots/BotPlaybookReviewCard";
 import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
 import { Badge } from "@/components/ui/badge";
@@ -33,6 +34,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import {
+  useBotDreamRuns,
   useBots,
   useDeleteBot,
   useDeleteBotMemory,
@@ -43,6 +45,8 @@ import {
   useRecallBotMemory,
   useRefreshBotSnapshot,
   useReviewBotPlaybook,
+  useTriggerBotDream,
+  useUndoBotDreamRun,
   useUndoBotMemory,
   useUpdateBot,
 } from "@/hooks/useBots";
@@ -102,7 +106,7 @@ export interface BotInspectorPanelProps {
 }
 
 type InspectorTab = "home" | "memory" | "routines" | "setup";
-type MemorySubTab = "core" | "profile" | "topics" | "playbooks";
+type MemorySubTab = "core" | "profile" | "topics" | "playbooks" | "dream";
 
 const PLAYBOOK_STARTER_TEMPLATE =
   "## When to Use\nDescribe when to invoke this workflow.\n\n" +
@@ -133,6 +137,7 @@ export function BotInspectorPanel({
   const sharedProfile = sharedProfileRaw ?? emptyCuratedState(DEFAULT_PROFILE_CHAR_LIMIT);
   const useSharedProfile = bot.use_shared_profile ?? true;
   const playbookWriteApproval = bot.playbook_write_approval ?? true;
+  const dreamEnabled = bot.dream_enabled ?? true;
 
   const topicEntries = useMemo(
     () => memory.filter((entry) => entry.kind !== "playbook"),
@@ -165,6 +170,7 @@ export function BotInspectorPanel({
   const projectsQuery = useProjects({ enabled: tab === "setup" });
   const agentsQuery = useAvailableAgents({ enabled: tab === "setup" });
   const hostsQuery = useHosts({ enabled: tab === "setup" });
+  const dreamRunsQuery = useBotDreamRuns(bot.id, tab === "memory" && memorySubTab === "dream");
 
   const updateBotMutation = useUpdateBot();
   const deleteBotMutation = useDeleteBot();
@@ -173,6 +179,9 @@ export function BotInspectorPanel({
   const putCoreMemoryMutation = usePutBotCoreMemory();
   const putSharedProfileMutation = usePutSharedBotProfile();
   const refreshSnapshotMutation = useRefreshBotSnapshot();
+  const triggerDreamMutation = useTriggerBotDream();
+  const undoDreamRunMutation = useUndoBotDreamRun();
+  const [undoingDreamRunId, setUndoingDreamRunId] = useState<string | null>(null);
   const recallMutation = useRecallBotMemory();
   const reviewPlaybookMutation = useReviewBotPlaybook();
   const pinMemoryMutation = usePinBotMemory();
@@ -748,7 +757,7 @@ export function BotInspectorPanel({
           <div
             role="tablist"
             aria-label="Bot memory sections"
-            className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-card/40 p-1"
+            className="grid grid-cols-5 gap-1 rounded-lg border border-border bg-card/40 p-1"
           >
             <button
               type="button"
@@ -757,7 +766,7 @@ export function BotInspectorPanel({
               data-testid="bot-memory-subtab-core"
               onClick={() => setMemorySubTab("core")}
               className={cn(
-                "rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
+                "rounded-md px-1 py-1 text-[11px] font-medium transition-colors",
                 memorySubTab === "core"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -772,7 +781,7 @@ export function BotInspectorPanel({
               data-testid="bot-memory-subtab-profile"
               onClick={() => setMemorySubTab("profile")}
               className={cn(
-                "rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
+                "rounded-md px-1 py-1 text-[11px] font-medium transition-colors",
                 memorySubTab === "profile"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -787,7 +796,7 @@ export function BotInspectorPanel({
               data-testid="bot-memory-subtab-topics"
               onClick={() => setMemorySubTab("topics")}
               className={cn(
-                "rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
+                "rounded-md px-1 py-1 text-[11px] font-medium transition-colors",
                 memorySubTab === "topics"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -802,7 +811,7 @@ export function BotInspectorPanel({
               data-testid="bot-memory-subtab-playbooks"
               onClick={() => setMemorySubTab("playbooks")}
               className={cn(
-                "relative rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors",
+                "relative rounded-md px-1 py-1 text-[11px] font-medium transition-colors",
                 memorySubTab === "playbooks"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -810,10 +819,25 @@ export function BotInspectorPanel({
             >
               Playbooks
               {stagedPlaybookCount > 0 && (
-                <span className="ml-1 inline-flex rounded-full bg-amber-500/20 px-1 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                <span className="ml-0.5 inline-flex rounded-full bg-amber-500/20 px-1 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
                   {stagedPlaybookCount}
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={memorySubTab === "dream"}
+              data-testid="bot-memory-subtab-dream"
+              onClick={() => setMemorySubTab("dream")}
+              className={cn(
+                "rounded-md px-1 py-1 text-[11px] font-medium transition-colors",
+                memorySubTab === "dream"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Dream
             </button>
           </div>
 
@@ -1345,6 +1369,52 @@ export function BotInspectorPanel({
                 </div>
               </form>
             </div>
+          )}
+
+          {memorySubTab === "dream" && (
+            <BotMemoryDreamLog
+              botName={bot.name}
+              dreamEnabled={dreamEnabled}
+              runs={dreamRunsQuery.data ?? []}
+              isLoading={dreamRunsQuery.isLoading}
+              isDreaming={triggerDreamMutation.isPending}
+              isUpdatingToggle={updateBotMutation.isPending}
+              isUndoingRunId={undoingDreamRunId}
+              onToggleDreamEnabled={(enabled) => {
+                void updateBotMutation
+                  .mutateAsync({ botId: bot.id, payload: { dream_enabled: enabled } })
+                  .then(() =>
+                    toast.success(
+                      enabled ? "Automatic /dream enabled." : "Automatic /dream paused.",
+                    ),
+                  )
+                  .catch((err: unknown) =>
+                    toast.error(err instanceof Error ? err.message : "Could not update /dream."),
+                  );
+              }}
+              onDreamNow={() => {
+                void triggerDreamMutation
+                  .mutateAsync({ botId: bot.id, trigger: "manual" })
+                  .then((run) =>
+                    toast.success(
+                      `Dream finished: ${run.entries_changed} changed / ${run.entries_checked} checked.`,
+                    ),
+                  )
+                  .catch((err: unknown) =>
+                    toast.error(err instanceof Error ? err.message : "Dream consolidation failed."),
+                  );
+              }}
+              onUndoRun={(runId) => {
+                setUndoingDreamRunId(runId);
+                void undoDreamRunMutation
+                  .mutateAsync({ botId: bot.id, runId })
+                  .then(() => toast.success("Reverted dream run changes."))
+                  .catch((err: unknown) =>
+                    toast.error(err instanceof Error ? err.message : "Could not undo dream run."),
+                  )
+                  .finally(() => setUndoingDreamRunId(null));
+              }}
+            />
           )}
 
           <div className="mt-1 flex flex-col gap-2 rounded-lg border border-border bg-card/40 p-3">
