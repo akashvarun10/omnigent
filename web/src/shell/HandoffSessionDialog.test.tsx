@@ -26,6 +26,7 @@ import { useSession } from "@/hooks/useSession";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { clearSessionDrafts, getSessionDraft } from "@/lib/sessionDrafts";
 import { takeListedForkSources } from "@/lib/forkSources";
 import { ON_DEMAND_EXECUTION_STORAGE_KEY } from "@/lib/onDemandExecution";
 import {
@@ -198,6 +199,7 @@ function renderDialog(
 }
 
 beforeEach(() => {
+  clearSessionDrafts();
   localStorage.clear();
   handoffSessionMock.mockReset();
   fetchSessionRepositoryBranchesMock.mockReset().mockResolvedValue({ repositories: [] });
@@ -337,6 +339,12 @@ describe("HandoffSessionDialog", () => {
 
   it("submits handoff with on-demand cloud labels, launches runner, posts prompt, updates caches, and navigates", async () => {
     localStorage.setItem(ON_DEMAND_EXECUTION_STORAGE_KEY, "auto");
+    let finishLaunch!: () => void;
+    launchRunnerMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishLaunch = () => resolve({ runnerId: "run_1" });
+      }),
+    );
     const createdSession: Session = {
       id: "conv_handoff_1",
       agentId: "ag_codex_native",
@@ -395,6 +403,9 @@ describe("HandoffSessionDialog", () => {
     expect(handoffBody).not.toHaveProperty("workspace");
 
     expect(launchRunnerMock).toHaveBeenCalledWith("host_1", "conv_handoff_1", "/Users/a/repo");
+    expect(postEventMock).not.toHaveBeenCalled();
+    finishLaunch();
+    await waitFor(() => expect(postEventMock).toHaveBeenCalledOnce());
     expect(postEventMock).toHaveBeenCalledWith(
       "conv_handoff_1",
       {
@@ -484,51 +495,56 @@ describe("HandoffSessionDialog", () => {
     expect(navigateMock).not.toHaveBeenCalled();
   });
 
-  it("surfaces toast.error when background launchRunner or postEvent fails", async () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const createdSession: Session = {
-        id: "conv_handoff_bg_fail",
-        agentId: "ag_codex_native",
-        agentName: "codex-native-ui",
-        status: "idle",
-        createdAt: 400,
-        title: "Handoff: Fix auth flow",
-        workspace: "/Users/a/repo",
-        hostId: "host_1",
-        items: [],
-        pendingElicitations: [],
-      };
-      handoffSessionMock.mockResolvedValue({
-        session: createdSession,
-        handoffPrompt: "Recap prompt",
-        truncated: false,
-        omittedItems: 0,
-        sourceItemCount: 2,
-        mode: "status",
-      });
-      launchRunnerMock.mockRejectedValue(new Error("Runner crashed"));
-      postEventMock.mockRejectedValue(new Error("Prompt rejected"));
+  it.each(["launch", "send", "rejected", "denied"] as const)(
+    "keeps the handoff prompt as a draft after a %s failure",
+    async (failure) => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const createdSession: Session = {
+          id: "conv_handoff_bg_fail",
+          agentId: "ag_codex_native",
+          agentName: "codex-native-ui",
+          status: "idle",
+          createdAt: 400,
+          title: "Handoff: Fix auth flow",
+          workspace: "/Users/a/repo",
+          hostId: "host_1",
+          items: [],
+          pendingElicitations: [],
+        };
+        handoffSessionMock.mockResolvedValue({
+          session: createdSession,
+          handoffPrompt: "Recap prompt",
+          truncated: false,
+          omittedItems: 0,
+          sourceItemCount: 2,
+          mode: "status",
+        });
+        if (failure === "launch") launchRunnerMock.mockRejectedValue(new Error("Runner crashed"));
+        else if (failure === "send") postEventMock.mockRejectedValue(new Error("Prompt rejected"));
+        else
+          postEventMock.mockResolvedValue({
+            queued: failure === "rejected",
+            [failure]: true,
+            reason: "Prompt rejected",
+          });
 
-      renderDialog({
-        sourceWorkspace: "/Users/a/repo",
-        sourceHostId: "host_1",
-      });
+        renderDialog({
+          sourceWorkspace: "/Users/a/repo",
+          sourceHostId: "host_1",
+        });
 
-      fireEvent.click(screen.getByTestId("handoff-session-submit"));
+        fireEvent.click(screen.getByTestId("handoff-session-submit"));
 
-      await waitFor(() => {
-        expect(toast.error).toHaveBeenCalledWith(
-          "Couldn't start the runner for the handed-off session.",
-          { description: "Runner crashed" },
-        );
-        expect(toast.error).toHaveBeenCalledWith(
-          "Couldn't send the handoff prompt automatically.",
-          { description: "Prompt rejected" },
-        );
-      });
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
+        await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_handoff_bg_fail"));
+        expect(postEventMock).toHaveBeenCalledTimes(failure === "launch" ? 0 : 1);
+        expect(getSessionDraft(createdSession.id)?.text).toBe("Recap prompt");
+        expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("draft"), {
+          description: failure === "launch" ? "Runner crashed" : "Prompt rejected",
+        });
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
 });

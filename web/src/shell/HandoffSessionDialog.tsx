@@ -80,6 +80,7 @@ import {
   SANDBOX_WORKSPACE_LENGTH_MESSAGE,
   splitSandboxWorkspace,
 } from "@/lib/sandboxRepositories";
+import { setSessionDraft } from "@/lib/sessionDrafts";
 import { conversationRowFromSession, insertCreatedRowIntoCaches } from "@/lib/sessionListCache";
 import {
   fetchSessionRepositoryBranches,
@@ -929,56 +930,58 @@ function HandoffSessionForm({
         });
       }
 
-      if (isCodingSource && !sandboxSelected && selectedHostId) {
-        const trimmedBranch = branchName.trim();
-        addRecent(workspaceTrimmed);
-        const launchPath = recreateSourceWorktree ? workspaceTrimmed : effectiveWorkspace;
-        const hasWorktreeOptions =
-          trimmedBranch !== "" && (!usingSourceWorktree || recreateSourceWorktree);
-        if (hasWorktreeOptions) {
-          const baseOnSource =
-            onSourceHost &&
-            (workspaceTrimmed === sourceRepo || workspaceTrimmed === sourceWorkspaceNorm);
-          void launchRunner(
-            selectedHostId,
-            result.session.id,
-            launchPath,
-            recreateSourceWorktree
-              ? { branchName: trimmedBranch, existingBranch: true }
-              : {
-                  branchName: trimmedBranch,
-                  baseBranch: baseOnSource && sourceBranch ? sourceBranch : undefined,
-                },
-          ).catch((e) => {
-            console.warn(`Handoff ${result.session.id}: background runner launch failed`, e);
-            toast.error("Couldn't start the runner for the handed-off session.", {
-              description: e instanceof Error ? e.message : undefined,
-            });
-          });
-        } else {
-          void launchRunner(selectedHostId, result.session.id, launchPath).catch((e) => {
-            console.warn(`Handoff ${result.session.id}: background runner launch failed`, e);
-            toast.error("Couldn't start the runner for the handed-off session.", {
-              description: e instanceof Error ? e.message : undefined,
-            });
-          });
+      // The server can wait for a connecting runner only after launch binds its ID.
+      try {
+        if (isCodingSource && !sandboxSelected && selectedHostId) {
+          const trimmedBranch = branchName.trim();
+          addRecent(workspaceTrimmed);
+          const launchPath = recreateSourceWorktree ? workspaceTrimmed : effectiveWorkspace;
+          const hasWorktreeOptions =
+            trimmedBranch !== "" && (!usingSourceWorktree || recreateSourceWorktree);
+          if (hasWorktreeOptions) {
+            const baseOnSource =
+              onSourceHost &&
+              (workspaceTrimmed === sourceRepo || workspaceTrimmed === sourceWorkspaceNorm);
+            await launchRunner(
+              selectedHostId,
+              result.session.id,
+              launchPath,
+              recreateSourceWorktree
+                ? { branchName: trimmedBranch, existingBranch: true }
+                : {
+                    branchName: trimmedBranch,
+                    baseBranch: baseOnSource && sourceBranch ? sourceBranch : undefined,
+                  },
+            );
+          } else {
+            await launchRunner(selectedHostId, result.session.id, launchPath);
+          }
         }
-      }
 
-      if (sendImmediately && !sandboxSelected) {
-        void postEvent(
-          result.session.id,
-          {
-            type: "message",
-            data: { role: "user", content: [{ type: "input_text", text: result.handoffPrompt }] },
-          },
-          { holdWhenHostOffline: true },
-        ).catch((e) => {
-          console.warn(`Handoff ${result.session.id}: initial prompt postEvent failed`, e);
-          toast.error("Couldn't send the handoff prompt automatically.", {
-            description: e instanceof Error ? e.message : undefined,
-          });
-        });
+        if (sendImmediately && !sandboxSelected) {
+          const delivery = await postEvent(
+            result.session.id,
+            {
+              type: "message",
+              data: { role: "user", content: [{ type: "input_text", text: result.handoffPrompt }] },
+            },
+            { holdWhenHostOffline: true },
+          );
+          if (delivery.rejected || delivery.denied) {
+            throw new Error(delivery.reason || "The new session could not accept the handoff.");
+          }
+        }
+      } catch (err) {
+        // The session already exists. Open it for recovery instead of creating a duplicate.
+        if (sendImmediately) {
+          setSessionDraft(result.session.id, { text: result.handoffPrompt, files: [] });
+        }
+        toast.error(
+          sendImmediately
+            ? "Handoff incomplete. The prompt is saved as a draft."
+            : "Couldn't start the runner for the handed-off session.",
+          { description: err instanceof Error ? err.message : undefined },
+        );
       }
 
       rememberForkSource(result.session.id, sourceSessionId);
