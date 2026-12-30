@@ -4297,6 +4297,10 @@ async def _auto_create_hermes_terminal(
     # cursor (clear_hermes_bridge_state above) starts it at that row's first row.
     launch_epoch_s = time.time()
     hermes_args = [*(launch_config.terminal_launch_args or [])]
+    if launch_config.model_override and not any(
+        arg in ("-m", "--model") or arg.startswith("--model=") for arg in hermes_args
+    ):
+        hermes_args.append(f"--model={launch_config.model_override}")
     # Resolve the per-session HERMES_HOME early: the fork block below needs it
     # to place the cloned state.db, and the env block after needs it for the
     # HERMES_HOME env var.

@@ -1607,9 +1607,10 @@ class HostMcpServersResultFrame:
 
 @dataclass
 class HostPluginsFrame:
-    """Server → host: list installed Claude plugins."""
+    """Server → host: list configured plugins for one runtime."""
 
     request_id: str
+    harness: str = "claude"
 
 
 @dataclass
@@ -2888,7 +2889,11 @@ def encode_host_frame(frame: HostFrame) -> str:
         )
     if isinstance(frame, HostPluginsFrame):
         return _encode_payload(
-            {"kind": HostFrameKind.PLUGINS.value, "request_id": frame.request_id}
+            {
+                "kind": HostFrameKind.PLUGINS.value,
+                "request_id": frame.request_id,
+                **({"harness": frame.harness} if frame.harness != "claude" else {}),
+            }
         )
     if isinstance(frame, HostPluginsResultFrame):
         return _encode_payload(
@@ -3730,7 +3735,10 @@ def _decode_known_host_frame(
         case HostFrameKind.MCP_SERVERS_RESULT:
             return _decode_mcp_servers_result(msg)
         case HostFrameKind.PLUGINS:
-            return HostPluginsFrame(request_id=_required_str(msg, "request_id"))
+            return HostPluginsFrame(
+                request_id=_required_str(msg, "request_id"),
+                harness=_optional_nullable_str(msg, "harness") or "claude",
+            )
         case HostFrameKind.PLUGINS_RESULT:
             return _decode_plugins_result(msg)
         case HostFrameKind.SKILL_CONTENT:

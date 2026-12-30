@@ -31,13 +31,12 @@ import { BOTS_QUERY_KEY, botQueryKey, useSwitchBotRuntime } from "@/hooks/useBot
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import type { BotExecutionMode, BotSummary, SwitchBotRuntimeResult } from "@/lib/botsApi";
-import { harnessFamily } from "@/lib/forkHarness";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import {
   getOnDemandExecutionEligibility,
   type OnDemandExecutionMode,
 } from "@/lib/onDemandExecution";
-import { launchRunner, postEvent } from "@/lib/sessionsApi";
+import { deliverBotInput } from "@/lib/botDelivery";
 
 const DEFAULT_EFFORT_SENTINEL = "__default__";
 
@@ -73,8 +72,9 @@ export function BotRuntimeSwitchDialog({
   const [reasoningEffort, setReasoningEffort] = useState<string>(currentEffort);
   const [contextMode, setContextMode] = useState<"status" | "transcript">("status");
   const [executionMode, setExecutionMode] = useState<OnDemandExecutionMode>(bot.execution_mode);
-  const [hostId, setHostId] = useState<string>(bot.default_host_id ?? "");
+  const [hostId, setHostId] = useState<string>(homeHostId ?? bot.default_host_id ?? "");
   const [workspace, setWorkspace] = useState<string>(bot.default_workspace ?? "");
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const currentAgent =
@@ -84,6 +84,7 @@ export function BotRuntimeSwitchDialog({
         agent.harness === currentHarness ||
         nativeCodingAgentForAvailableAgent(agent)?.harness === currentHarness,
     );
+  const fallback = selectableAgents.find((agent) => agent.id === bot.fallback_agent_id);
   const resolvedAgentId = pickedAgentId || currentAgent?.id || selectableAgents[0]?.id || "";
   const targetAgent = useMemo<AvailableAgent | null>(
     () => selectableAgents.find((agent) => agent.id === resolvedAgentId) ?? null,
@@ -96,10 +97,11 @@ export function BotRuntimeSwitchDialog({
       currentHarness,
     [targetAgent, currentHarness],
   );
-  const currentFamily = harnessFamily(currentHarness);
-  const targetFamily = harnessFamily(targetHarness);
-  const isCrossHarness = Boolean(currentHarness && targetHarness && currentFamily !== targetFamily);
+  const isCrossHarness = Boolean(
+    currentHarness && targetHarness && currentHarness !== targetHarness,
+  );
 
+  const needsRelaunch = targetHarness === "antigravity-native" || targetHarness === "hermes-native";
   const eligibility = useMemo(
     () =>
       getOnDemandExecutionEligibility({
@@ -137,6 +139,8 @@ export function BotRuntimeSwitchDialog({
 
   async function handleSubmit(event: FormEvent): Promise<void> {
     event.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     setError(null);
     const nextHostType: "external" | "managed" =
       effectiveExecutionMode === "cloud" ? "managed" : "external";
@@ -165,45 +169,43 @@ export function BotRuntimeSwitchDialog({
         },
       });
 
+      let delivered = true;
       if (!result.switched_in_place && nextHostType !== "managed" && result.handoff_prompt) {
-        const launchHostId = result.session.host_id ?? resolvedHostId ?? bot.default_host_id;
-        const launchWorkspace =
-          result.session.workspace ?? resolvedWorkspace ?? bot.default_workspace;
-        if (launchHostId && launchWorkspace) {
-          void launchRunner(launchHostId, result.session_id, launchWorkspace).catch((e) => {
-            toast.error("Couldn't start the runner for the switched bot session.", {
-              description: e instanceof Error ? e.message : undefined,
-            });
+        try {
+          await deliverBotInput(
+            result.session_id,
+            {
+              ...result.session,
+              host_id: result.session.host_id ?? resolvedHostId,
+              workspace: result.session.workspace ?? resolvedWorkspace,
+            },
+            result.handoff_prompt,
+          );
+        } catch (deliveryError) {
+          delivered = false;
+          toast.error("Runtime switched. Handoff incomplete.", {
+            description: deliveryError instanceof Error ? deliveryError.message : undefined,
           });
         }
-        void postEvent(
-          result.session_id,
-          {
-            type: "message",
-            data: { role: "user", content: [{ type: "input_text", text: result.handoff_prompt }] },
-          },
-          { holdWhenHostOffline: true },
-        ).catch((e) => {
-          toast.error("Couldn't deliver the handoff context to the new runtime.", {
-            description: e instanceof Error ? e.message : undefined,
-          });
-        });
       }
 
       void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: botQueryKey(bot.id) });
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
 
-      toast.success(
-        result.switched_in_place
-          ? `Updated ${bot.name} runtime`
-          : `Switched ${bot.name} to ${targetAgent?.display_name ?? targetHarness ?? "new runtime"}`,
-      );
+      if (delivered)
+        toast.success(
+          result.switched_in_place
+            ? `Updated ${bot.name} runtime`
+            : `Switched ${bot.name} to ${targetAgent?.display_name ?? targetHarness ?? "new runtime"}`,
+        );
       onSwitched?.(result);
       onOpenChange(false);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not switch runtime.";
       setError(message);
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -255,7 +257,7 @@ export function BotRuntimeSwitchDialog({
               </div>
             </div>
             <Badge variant={isCrossHarness ? "default" : "secondary"} className="text-[11px]">
-              {isCrossHarness ? "Cross-harness" : "In place"}
+              {isCrossHarness ? "Cross-harness" : needsRelaunch ? "New thread" : "In place"}
             </Badge>
           </div>
 
@@ -263,6 +265,20 @@ export function BotRuntimeSwitchDialog({
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">Target harness</span>
+              {fallback && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setPickedAgentId(fallback.id);
+                    setModelOverride(bot.fallback_model ?? "");
+                    setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
+                  }}
+                >
+                  Use fallback · {fallback.display_name}
+                </Button>
+              )}
               <OnDemandExecutionPicker
                 value={effectiveExecutionMode}
                 onChange={(mode) => {
@@ -414,15 +430,11 @@ export function BotRuntimeSwitchDialog({
               type="button"
               variant="outline"
               onClick={() => onOpenChange(false)}
-              disabled={switchMutation.isPending}
+              disabled={submitting}
             >
               Cancel
             </Button>
-            <Button
-              type="submit"
-              loading={switchMutation.isPending}
-              data-testid="bot-runtime-switch-submit"
-            >
+            <Button type="submit" loading={submitting} data-testid="bot-runtime-switch-submit">
               {isCrossHarness ? "Switch harness" : "Apply runtime"}
             </Button>
           </DialogFooter>

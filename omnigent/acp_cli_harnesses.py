@@ -90,6 +90,16 @@ class AcpCliHarness:
 # Keyed by canonical harness id. Keep keys sorted; each row's registrations
 # derive from here (see the module docstring for the full list).
 ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
+    "antigravity-acp": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "Antigravity (ACP)",
+            "agy",
+            None,
+            install_hint="Install the Antigravity CLI",
+            auth_hint="Run agy to sign in",
+        ),
+        args=("acp",),
+    ),
     # Grok Build (xAI's ``grok`` CLI) drives ``grok agent stdio``. Ships via a
     # curl installer (not npm) and authenticates through its own ``grok login``
     # (xAI OAuth, device-code capable) or ``XAI_API_KEY``; Omnigent stores no
@@ -109,6 +119,16 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         args=("agent", "stdio"),
         aliases=("grok-build",),
         env_passthrough=("XAI_API_KEY",),
+    ),
+    "hermes-acp": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "Hermes (ACP)",
+            "hermes",
+            None,
+            install_hint="Install Hermes Agent",
+            auth_hint="Run hermes setup",
+        ),
+        args=("acp",),
     ),
     # jcode (https://jcode.sh) drives ``jcode acp``. Ships via a curl
     # installer (not npm) and owns its provider/model config in

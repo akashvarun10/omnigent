@@ -1,3 +1,6 @@
+import { BotModelPicker } from "@/components/bots/BotModelPicker";
+import { useScheduledHarnessSettings } from "@/components/scheduled/useScheduledHarnessSettings";
+import { useHosts } from "@/hooks/useHosts";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { ShuffleIcon, SparklesIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -108,6 +111,14 @@ export function CreateBotDialog({
     [selectedHarness, selectedAgent?.name],
   );
   const effectiveExecutionMode: BotExecutionMode = eligibility.eligible ? executionMode : "local";
+  const { data: hosts } = useHosts({ enabled: open });
+  const settings = useScheduledHarnessSettings(
+    selectedAgent ?? undefined,
+    hosts?.find((h) => h.status === "online"),
+    effectiveExecutionMode === "cloud",
+    modelOverride,
+    open,
+  );
   const effortOptions = useMemo(() => effortOptionsForHarness(selectedHarness), [selectedHarness]);
 
   function resetForm(): void {
@@ -388,6 +399,7 @@ export function CreateBotDialog({
                     value={resolvedAgentId || undefined}
                     onValueChange={(value) => {
                       setSelectedAgentId(value);
+                      setModelOverride("");
                       setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
                     }}
                   >
@@ -409,11 +421,11 @@ export function CreateBotDialog({
 
                 <label className="flex flex-col gap-1.5">
                   <span className="text-xs font-medium text-muted-foreground">Model override</span>
-                  <Input
+                  <BotModelPicker
                     value={modelOverride}
-                    onChange={(e) => setModelOverride(e.target.value)}
-                    placeholder="Harness default"
-                    data-testid="create-bot-model-input"
+                    onChange={setModelOverride}
+                    models={settings.models}
+                    message={settings.blockedReason ?? settings.catalogMessage}
                   />
                 </label>
 
