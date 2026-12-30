@@ -86,7 +86,11 @@ describe("WorktreeCheckpointButton", () => {
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         "/v1/sessions/sess-1/checkpoints/1735400000000-deadbeef/restore",
-        { method: "POST" },
+        {
+          method: "POST",
+          retryRateLimited: true,
+          replaces: "session:sess-1:checkpoint",
+        },
       );
     });
     expect(await screen.findByText("Restored deadbee")).toBeInTheDocument();
@@ -117,6 +121,8 @@ describe("WorktreeCheckpointButton", () => {
     expect(screen.getByText("cafebab")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith("/v1/sessions/sess-1/checkpoints", {
       method: "POST",
+      retryRateLimited: true,
+      replaces: "session:sess-1:checkpoint",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ label: "Pre-refactor" }),
     });

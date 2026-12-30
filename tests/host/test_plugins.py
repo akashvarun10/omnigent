@@ -117,3 +117,27 @@ def test_missing_and_bounded_metadata(tmp_path: Path, monkeypatch: pytest.Monkey
     assert len(plugin["description"]) == MAX_PLUGIN_DESCRIPTION
     assert plugin["version"] is None
     assert plugin["enabled"] is False
+
+
+def test_marketplace_filters_unsafe_names_and_private_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.plugins import marketplace_plugins
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    path = tmp_path / "plugins/marketplaces/demo/.claude-plugin/marketplace.json"
+    _json(
+        path,
+        {
+            "name": "demo",
+            "plugins": [
+                {"name": "editor", "source": "secret-download-location"},
+                {"name": "--unsafe"},
+                {"name": "formatter"},
+            ],
+        },
+    )
+    rows = marketplace_plugins("claude", "")
+    assert [row["name"] for row in rows] == ["editor", "formatter"]
+    assert "secret-download-location" not in json.dumps(rows)
+    assert marketplace_plugins("claude", "EDIT") == rows[:1]

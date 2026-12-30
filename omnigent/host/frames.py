@@ -87,6 +87,7 @@ CAP_CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
 CAP_MCP_INVENTORY = "mcp_inventory"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
+CAP_PLUGIN_MARKETPLACE = "plugin_marketplace"
 CAP_SKILL_CONTENT = "skill_content"
 CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
@@ -148,6 +149,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_FILESYSTEM_ATTACHMENTS,
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_PLUGINS,
+    CAP_PLUGIN_MARKETPLACE,
     CAP_SKILL_CONTENT,
     CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
@@ -1611,6 +1613,7 @@ class HostPluginsFrame:
 
     request_id: str
     harness: str = "claude"
+    marketplace_query: str | None = None
 
 
 @dataclass
@@ -2893,6 +2896,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": HostFrameKind.PLUGINS.value,
                 "request_id": frame.request_id,
                 **({"harness": frame.harness} if frame.harness != "claude" else {}),
+                **(
+                    {"marketplace_query": frame.marketplace_query}
+                    if frame.marketplace_query is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostPluginsResultFrame):
@@ -3738,6 +3746,7 @@ def _decode_known_host_frame(
             return HostPluginsFrame(
                 request_id=_required_str(msg, "request_id"),
                 harness=_optional_nullable_str(msg, "harness") or "claude",
+                marketplace_query=_optional_nullable_str(msg, "marketplace_query"),
             )
         case HostFrameKind.PLUGINS_RESULT:
             return _decode_plugins_result(msg)

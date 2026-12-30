@@ -28,6 +28,23 @@ const templatesMock: BotTemplate[] = [
 ];
 
 vi.mock("@/hooks/useBots", () => ({
+  useBots: () => ({
+    data: [
+      {
+        id: "source",
+        name: "Editor",
+        instructions: "Review text",
+        title: "Editor",
+        avatar_seed: "lens",
+        execution_mode: "local",
+        max_hop_depth: 2,
+        default_agent_id: "agent-claude",
+        default_model: "opus",
+        home_session_id: "sensitive",
+        mcp_registry_services: ["mail"],
+      },
+    ],
+  }),
   useBotTemplates: () => ({ data: templatesMock, isLoading: false }),
   useCreateBot: () => ({
     mutateAsync: createBotMock,
@@ -87,6 +104,21 @@ afterEach(() => {
 });
 
 describe("CreateBotDialog", () => {
+  it("copies an existing role without copying access or sessions", async () => {
+    createBotMock.mockResolvedValue({ id: "bot_copy" });
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Copy role from bot"), { target: { value: "source" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create bot" }));
+    await waitFor(() => expect(createBotMock).toHaveBeenCalled());
+    const payload = createBotMock.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      name: "Editor copy",
+      instructions: "Review text",
+      default_model: "opus",
+    });
+    expect(payload).not.toHaveProperty("home_session_id");
+    expect(payload).not.toHaveProperty("mcp_registry_services");
+  });
   it("prefills fields from a template and creates a bot navigating to its page", async () => {
     const created: BotSummary = {
       id: "bot_reviewer",

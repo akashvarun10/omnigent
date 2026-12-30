@@ -2366,7 +2366,7 @@ function BotsSidebarRoster({
 }: {
   isBotsPage: boolean;
   activeBotRouteId: string | null;
-  onNavClick: () => void;
+  onNavClick: (event: MouseEvent<HTMLAnchorElement>) => void;
   onCreateBot: () => void;
 }) {
   const [expanded, setExpanded] = useState(true);

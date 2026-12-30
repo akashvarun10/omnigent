@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
@@ -32,7 +32,7 @@ class CreateCheckpointRequest(BaseModel):
     label: str | None = Field(default=None, max_length=200)
 
 
-def _raise_checkpoint_error(exc: CheckpointError) -> None:
+def _raise_checkpoint_error(exc: CheckpointError) -> NoReturn:
     """Translate domain checkpoint errors into canonical ``OmnigentError`` responses."""
     if isinstance(exc, (CheckpointValidationError, NotAGitRepoError)):
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc

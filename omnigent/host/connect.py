@@ -5110,10 +5110,14 @@ class HostProcess:
 
     def _handle_plugins(self, frame: HostPluginsFrame) -> HostPluginsResultFrame:
         """Read installed plugin metadata off the event loop."""
-        from omnigent.host.plugins import discover_runtime_plugins
+        from omnigent.host.plugins import discover_runtime_plugins, marketplace_plugins
 
         try:
-            plugins = discover_runtime_plugins(frame.harness)
+            plugins = (
+                marketplace_plugins(frame.harness, frame.marketplace_query)
+                if frame.marketplace_query is not None
+                else discover_runtime_plugins(frame.harness)
+            )
         except Exception:  # noqa: BLE001 — do not log host file contents
             return HostPluginsResultFrame(
                 request_id=frame.request_id, status="failed", error="plugin inventory failed"

@@ -170,8 +170,8 @@ function renderDialog(
   const invalidateSpy = vi.spyOn(client, "invalidateQueries");
   const onOpenChange = vi.fn();
   const initialCache: ConversationsInfiniteData = {
-    pages: [{ data: [], has_more: false }],
-    pageParams: [null],
+    pages: [{ data: [], first_id: null, last_id: null, has_more: false }],
+    pageParams: [undefined],
   };
   client.setQueryData(["conversations", "", false], initialCache);
 
@@ -230,6 +230,10 @@ beforeEach(() => {
       hostId: "host_1",
       items: [],
       pendingElicitations: [],
+      permissionLevel: null,
+      parentSessionId: null,
+      subAgentName: null,
+      kind: "default",
     } satisfies Session,
     isLoading: false,
     error: null,
@@ -356,6 +360,10 @@ describe("HandoffSessionDialog", () => {
       hostId: "host_1",
       items: [],
       pendingElicitations: [],
+      permissionLevel: null,
+      parentSessionId: null,
+      subAgentName: null,
+      kind: "default",
     };
     handoffSessionMock.mockResolvedValue({
       session: createdSession,
@@ -441,6 +449,10 @@ describe("HandoffSessionDialog", () => {
       title: "Handoff: Fix auth flow",
       items: [],
       pendingElicitations: [],
+      permissionLevel: null,
+      parentSessionId: null,
+      subAgentName: null,
+      kind: "default",
     };
     handoffSessionMock.mockResolvedValue({
       session: managedSession,
@@ -511,6 +523,10 @@ describe("HandoffSessionDialog", () => {
           hostId: "host_1",
           items: [],
           pendingElicitations: [],
+          permissionLevel: null,
+          parentSessionId: null,
+          subAgentName: null,
+          kind: "default",
         };
         handoffSessionMock.mockResolvedValue({
           session: createdSession,

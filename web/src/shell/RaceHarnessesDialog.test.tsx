@@ -96,6 +96,10 @@ function makeSession(id: string, agentId: string, labels: Record<string, string>
     title: `Race · ${agentId}`,
     labels,
     items: [],
+    permissionLevel: null,
+    parentSessionId: null,
+    subAgentName: null,
+    kind: "default",
   };
 }
 
