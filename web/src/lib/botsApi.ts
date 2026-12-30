@@ -34,6 +34,11 @@ export interface BotRecord {
   default_workspace: string | null;
   home_session_id: string | null;
   thread_session_ids: string[];
+  session_policies?: {
+    name: string;
+    handler: string;
+    factory_params?: Record<string, unknown> | null;
+  }[];
   preferred_skills?: string[];
   mcp_registry_services?: string[];
   fallback_agent_id?: string | null;
@@ -232,6 +237,11 @@ export interface UpdateBotPayload {
   default_host_type?: "external" | "managed" | null;
   default_sandbox_provider?: string | null;
   default_workspace?: string | null;
+  session_policies?: {
+    name: string;
+    handler: string;
+    factory_params?: Record<string, unknown> | null;
+  }[];
   preferred_skills?: string[];
   mcp_registry_services?: string[];
   fallback_agent_id?: string | null;
@@ -370,6 +380,7 @@ export async function listBotTemplates(signal?: AbortSignal): Promise<BotTemplat
 export async function createBot(payload: CreateBotPayload): Promise<BotSummary> {
   const res = await authenticatedFetch("/v1/bots", {
     method: "POST",
+    retryRateLimited: true,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -387,6 +398,8 @@ export async function getBot(botId: string, signal?: AbortSignal): Promise<BotDe
 export async function updateBot(botId: string, payload: UpdateBotPayload): Promise<BotSummary> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}`, {
     method: "PATCH",
+    retryRateLimited: true,
+    replaces: `bot:${botId}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -396,6 +409,8 @@ export async function updateBot(botId: string, payload: UpdateBotPayload): Promi
 export async function deleteBot(botId: string): Promise<{ deleted: boolean; id: string }> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}`, {
     method: "DELETE",
+    retryRateLimited: true,
+    replaces: `bot:${botId}`,
   });
   return readJsonOrThrow<{ deleted: boolean; id: string }>(res);
 }
@@ -406,6 +421,8 @@ export async function ensureBotSession(
 ): Promise<EnsureBotSessionResult> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/ensure-session`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:session`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -418,6 +435,8 @@ export async function switchBotRuntime(
 ): Promise<SwitchBotRuntimeResult> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/switch-runtime`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:runtime`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -430,6 +449,8 @@ export async function messageBot(
 ): Promise<MessageBotResult> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(targetBotId)}/message`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${targetBotId}:message`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -442,6 +463,8 @@ export async function handoffBotSession(
 ): Promise<HandoffBotSessionResult> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/handoff-session`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:handoff`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -478,6 +501,8 @@ export async function putBotMemory(
 ): Promise<BotMemoryEntry> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory`, {
     method: "PUT",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -488,7 +513,7 @@ export async function deleteBotMemory(botId: string, path: string): Promise<{ de
   const params = new URLSearchParams({ path });
   const res = await authenticatedFetch(
     `/v1/bots/${encodeURIComponent(botId)}/memory?${params.toString()}`,
-    { method: "DELETE" },
+    { method: "DELETE", retryRateLimited: true, replaces: `bot:${botId}:memory` },
   );
   return readJsonOrThrow<{ deleted: boolean }>(res);
 }
@@ -521,6 +546,8 @@ export async function putSharedBotProfile(
 ): Promise<BotCuratedMemoryState> {
   const res = await authenticatedFetch("/v1/bots/shared-profile", {
     method: "PUT",
+    retryRateLimited: true,
+    replaces: "bot:shared-profile",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -544,6 +571,8 @@ export async function putBotCoreMemory(
 ): Promise<BotCuratedMemoryState> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/core`, {
     method: "PUT",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:core`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -556,6 +585,8 @@ export async function refreshBotSnapshot(
 ): Promise<RefreshBotSnapshotResult> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/snapshot/refresh`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:snapshot`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });
@@ -593,6 +624,8 @@ export async function patchBotMemory(
 ): Promise<Record<string, unknown>> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/patch`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -621,6 +654,8 @@ export async function setBotSessionNoMemory(
     `/v1/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/no-memory`,
     {
       method: "PUT",
+      retryRateLimited: true,
+      replaces: `bot:${botId}:memory`,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled }),
     },
@@ -634,6 +669,8 @@ export async function reviewBotPlaybook(
 ): Promise<BotMemoryEntry> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/playbooks/review`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -646,6 +683,8 @@ export async function pinBotMemory(
 ): Promise<BotMemoryEntry> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/pin`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -655,6 +694,8 @@ export async function pinBotMemory(
 export async function undoBotMemory(botId: string, path: string): Promise<BotMemoryEntry> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/undo`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ path }),
   });
@@ -689,7 +730,7 @@ export async function triggerBotDream(
 ): Promise<BotDreamRunRecord> {
   const res = await authenticatedFetch(
     `/v1/bots/${encodeURIComponent(botId)}/dream?trigger=${encodeURIComponent(trigger)}`,
-    { method: "POST" },
+    { method: "POST", retryRateLimited: true, replaces: `bot:${botId}:dream` },
   );
   const body = await readJsonOrThrow<{ run: BotDreamRunRecord }>(res);
   return body.run;
@@ -711,7 +752,7 @@ export async function listBotDreamRuns(
 export async function undoBotDreamRun(botId: string, runId: string): Promise<BotDreamRunRecord> {
   const res = await authenticatedFetch(
     `/v1/bots/${encodeURIComponent(botId)}/dream-runs/${encodeURIComponent(runId)}/undo`,
-    { method: "POST" },
+    { method: "POST", retryRateLimited: true, replaces: `bot:${botId}:dream` },
   );
   const body = await readJsonOrThrow<{ run: BotDreamRunRecord }>(res);
   return body.run;
@@ -803,6 +844,8 @@ export async function importBotMemory(
 ): Promise<BotMemoryImportResult> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/memory/import`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });

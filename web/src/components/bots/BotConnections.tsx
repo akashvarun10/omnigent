@@ -1,3 +1,8 @@
+import { pluginCommands } from "@/lib/pluginCommands";
+import { copyText } from "@/lib/clipboard";
+import { toast } from "sonner";
+import { AutomationPoliciesField } from "@/components/scheduled/AutomationPoliciesField";
+import type { ScheduledTaskPolicy } from "@/lib/scheduledTasksApi";
 import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { getOmnigentServerIdentity } from "@/lib/host";
@@ -47,14 +52,27 @@ interface PluginRow {
 function PluginInventory({ host }: { host?: Host }) {
   const [runtime, setRuntime] = useState("claude");
   const [query, setQuery] = useState("");
+  const [browse, setBrowse] = useState(false);
+  const [term, setTerm] = useState("");
+  const [selected, setSelected] = useState<PluginRow | null>(null);
+  const marketplace = browse && (runtime === "codex" || runtime === "claude");
+  const manual = browse && !marketplace;
+  const commandRows = selected
+    ? pluginCommands(runtime, selected.name, selected.marketplace, !browse, selected.enabled)
+    : [];
   const inventory = useQuery({
-    queryKey: ["bot-plugin-inventory", getOmnigentServerIdentity(), host?.host_id, runtime],
-    enabled: host?.status === "online",
-    retry: false,
+    queryKey: [
+      "bot-plugin-inventory",
+      getOmnigentServerIdentity(),
+      host?.host_id,
+      runtime,
+      marketplace ? term : null,
+    ],
+    enabled: host?.status === "online" && !manual,
     staleTime: 30000,
     queryFn: async ({ signal }) => {
       const response = await authenticatedFetch(
-        `/v1/hosts/${encodeURIComponent(host!.host_id)}/plugins?harness=${runtime}`,
+        `/v1/hosts/${encodeURIComponent(host!.host_id)}/plugins?harness=${runtime}${marketplace ? "&marketplace_query=" + encodeURIComponent(term) : ""}`,
         { signal },
       );
       if (!response.ok) throw new Error("Could not read plugins. Check the CLI and host version.");
@@ -62,15 +80,29 @@ function PluginInventory({ host }: { host?: Host }) {
       return result.plugins;
     },
   });
-  const matches = inventory.data?.filter((p) => p.name.toLowerCase().includes(query.toLowerCase()));
+  const matches = marketplace
+    ? inventory.data
+    : inventory.data?.filter((p) => p.name.toLowerCase().includes(query.toLowerCase()));
   return (
     <section className="space-y-2 border-b pb-3">
       <div className="flex items-center justify-between">
         <h3 className="font-medium">Host plugins</h3>
         <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            setBrowse(!browse);
+            setSelected(null);
+            setTerm("");
+            setQuery("");
+          }}
+        >
+          {browse ? "Show installed" : "Browse marketplace"}
+        </Button>
+        <Button
           variant="ghost"
           size="sm"
-          disabled={host?.status !== "online" || inventory.isFetching}
+          disabled={manual || host?.status !== "online" || inventory.isFetching}
           onClick={() => void inventory.refetch()}
         >
           <RefreshCwIcon className="size-3" />
@@ -84,6 +116,8 @@ function PluginInventory({ host }: { host?: Host }) {
           value={runtime}
           onChange={(e) => {
             setRuntime(e.target.value);
+            setSelected(null);
+            setTerm("");
             setQuery("");
           }}
         >
@@ -94,39 +128,116 @@ function PluginInventory({ host }: { host?: Host }) {
           ))}
         </select>
         <Input
-          placeholder="Search plugins…"
+          maxLength={128}
+          placeholder={
+            manual ? "Plugin ID" : marketplace ? "Search cached marketplaces…" : "Search plugins…"
+          }
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && marketplace) setTerm(query.trim());
+          }}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setSelected(null);
+          }}
         />
+        {browse && (
+          <Button
+            size="sm"
+            onClick={() => {
+              if (manual) {
+                const parts = query.trim().split("@");
+                if (
+                  parts.length > 2 ||
+                  (parts.length === 2 && (!parts[1] || runtime === "hermes"))
+                ) {
+                  toast.error("Check the plugin ID.");
+                  return;
+                }
+                const [name, marketplaceName = ""] = parts;
+                setSelected({ name, marketplace: marketplaceName, enabled: false });
+              } else {
+                setTerm(query.trim());
+                setSelected(null);
+              }
+            }}
+          >
+            {manual ? "Preview" : "Search"}
+          </Button>
+        )}
       </div>
-      <div className="max-h-48 overflow-auto text-xs">
-        {host?.status !== "online"
-          ? "Connect a host to check plugins."
-          : inventory.isError
-            ? inventory.error.message
-            : inventory.isPending
-              ? "Loading plugins…"
-              : !matches?.length
-                ? "No matching plugins."
-                : matches.map((plugin) => (
-                    <div
-                      key={plugin.id ?? plugin.name + plugin.marketplace}
-                      className="flex items-center justify-between gap-2 border-b border-border/50 py-2 last:border-0"
-                    >
-                      <span className="min-w-0 truncate">
-                        {plugin.name}{" "}
-                        <span className="text-muted-foreground">
-                          {plugin.version ?? plugin.marketplace}
-                        </span>
-                      </span>
-                      <span
-                        className={plugin.enabled ? "text-foreground" : "text-muted-foreground"}
+      {manual ? (
+        <p className="text-xs text-muted-foreground">
+          {runtime === "hermes"
+            ? "Find a curated plugin with hermes plugins browse."
+            : "Enter a trusted Antigravity plugin ID or name@marketplace."}
+        </p>
+      ) : (
+        <div className="max-h-48 overflow-auto text-xs">
+          {host?.status !== "online"
+            ? "Connect a host to check plugins."
+            : inventory.isError
+              ? inventory.error.message
+              : inventory.isPending
+                ? "Loading plugins…"
+                : !matches?.length
+                  ? "No matching plugins."
+                  : matches.map((plugin) => (
+                      <button
+                        type="button"
+                        onClick={() => setSelected(plugin)}
+                        key={plugin.id ?? plugin.name + plugin.marketplace}
+                        className="flex w-full items-center justify-between gap-2 border-b border-border/50 px-1 py-2 text-left last:border-0 hover:bg-muted"
                       >
-                        {plugin.enabled ? "Enabled" : "Disabled"}
-                      </span>
-                    </div>
-                  ))}
-      </div>
+                        <span className="min-w-0 truncate">
+                          {plugin.name}{" "}
+                          <span className="text-muted-foreground">
+                            {plugin.version ?? plugin.marketplace}
+                          </span>
+                        </span>
+                        <span
+                          className={plugin.enabled ? "text-foreground" : "text-muted-foreground"}
+                        >
+                          {marketplace
+                            ? "Preview install"
+                            : plugin.enabled
+                              ? "Enabled"
+                              : "Disabled"}
+                        </span>
+                      </button>
+                    ))}
+        </div>
+      )}
+      {marketplace && matches?.length === 128 && (
+        <p className="text-xs">Showing the first 128 results. Search to narrow this list.</p>
+      )}
+      {selected && (
+        <div className="space-y-1 rounded-lg bg-muted/50 p-3 text-xs">
+          <p className="font-medium">Review host commands</p>
+          <p className="text-muted-foreground">
+            Run only trusted commands on the host. Changes affect other sessions using this CLI.
+            Refresh after running.
+          </p>
+          {!commandRows.length && <p>No compatible command for this plugin ID.</p>}
+          {commandRows.map((row) => (
+            <div key={row.action} className="flex items-center justify-between gap-2">
+              <code className="break-all">{row.command}</code>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  void copyText(row.command).then(
+                    () => toast.success("Command copied"),
+                    () => toast.error("Copy failed"),
+                  )
+                }
+              >
+                Copy
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
@@ -195,6 +306,14 @@ export function BotConnections({
   const enabled = info !== "loading" && !!info.enabled_connections?.includes("mcp");
   const catalog = useMcpRegistryCatalog(enabled);
   const [services, setServices] = useState(bot.mcp_registry_services ?? []);
+  const [policies, setPolicies] = useState<ScheduledTaskPolicy[]>(() =>
+    (bot.session_policies ?? []).map((p) => ({
+      name: p.name,
+      handler: p.handler,
+      factoryParams: p.factory_params ?? undefined,
+    })),
+  );
+  const [policyChanged, setPolicyChanged] = useState(false);
   const [preferred, setPreferred] = useState(bot.preferred_skills ?? []);
   const [fallback, setFallback] = useState(bot.fallback_agent_id ?? "");
   const [model, setModel] = useState(bot.fallback_model ?? "");
@@ -241,6 +360,15 @@ export function BotConnections({
           ...(JSON.stringify(services) !== JSON.stringify(bot.mcp_registry_services ?? [])
             ? { mcp_registry_services: services }
             : {}),
+          ...(policyChanged
+            ? {
+                session_policies: policies.map((p) => ({
+                  name: p.name,
+                  handler: p.handler,
+                  factory_params: p.factoryParams,
+                })),
+              }
+            : {}),
           preferred_skills: preferred,
           fallback_agent_id: fallback || null,
           fallback_model: model || null,
@@ -270,7 +398,7 @@ export function BotConnections({
         </DialogHeader>
         <Tabs defaultValue="health">
           <TabsList className="w-full">
-            {["Health", "Plugins", "Skills", "Fallback"].map((t) => (
+            {["Health", "Plugins", "Skills", "Policies", "Fallback"].map((t) => (
               <TabsTrigger className="flex-1" key={t} value={t.toLowerCase()}>
                 {t}
               </TabsTrigger>
@@ -331,6 +459,22 @@ export function BotConnections({
             <p className="text-xs text-muted-foreground">
               Only selected registry services are requested for new sessions. Native CLI plugins
               remain managed by their runtime.
+            </p>
+          </TabsContent>
+          <TabsContent value="policies" className="space-y-3">
+            <AutomationPoliciesField
+              target="bot"
+              policies={policies}
+              onPoliciesChange={(next) => {
+                setPolicyChanged(true);
+                setPolicies(next);
+              }}
+              hint="Policies apply before the first input in new threads. Existing threads keep their current policies."
+            />
+            <p className="text-xs text-muted-foreground">
+              Use Allowed Tools to restrict tool names, Block Specific Skills to exclude skills, or
+              require approval for file and shell operations. Enforcement depends on the runtime's
+              policy hooks.
             </p>
           </TabsContent>
           <TabsContent value="skills" className="space-y-3">

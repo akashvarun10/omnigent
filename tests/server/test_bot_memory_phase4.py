@@ -39,7 +39,7 @@ class _FakeHindsightStore:
     def __init__(self) -> None:
         self.puts: list[tuple[MemoryActor, str, str]] = []
 
-    def put(self, actor: MemoryActor, path: str, content: str) -> None:
+    def write(self, actor: MemoryActor, path: str, content: str) -> None:
         self.puts.append((actor, path, content))
 
     def search(self, actor: MemoryActor, query: str, *, limit: int = 5) -> list[MemoryHit]:
@@ -109,29 +109,36 @@ def test_hindsight_provider_bank_isolation_and_delegation() -> None:
     local_only = BotMemoryProvider()
     local_status = local_only.status("alice@example.com", "bot_jarvis", "off")
     assert local_status["provider"] == "local"
-    assert local_only.sync_entry(
-        "alice@example.com", "bot_jarvis", path="topics/a.md", content="hi", recall_mode="off"
-    ) is False
+    assert (
+        local_only.sync_entry(
+            "alice@example.com", "bot_jarvis", path="topics/a.md", content="hi", recall_mode="off"
+        )
+        is False
+    )
 
     # Configured provider respects mode ("off" is no-op; "hybrid" syncs & prefetches).
     fake = _FakeHindsightStore()
     provider = BotMemoryProvider(store=fake)  # type: ignore[arg-type]
     assert provider.is_available is True
-    assert provider.sync_entry(
-        _OWNER, "bot_jarvis", path="topics/a.md", content="ignored", recall_mode="off"
-    ) is False
+    assert (
+        provider.sync_entry(
+            _OWNER, "bot_jarvis", path="topics/a.md", content="ignored", recall_mode="off"
+        )
+        is False
+    )
     assert fake.puts == []
 
-    assert provider.sync_entry(
-        _OWNER,
-        "bot_jarvis",
-        path="topics/zephyr.md",
-        content="We standardized on Zephyr telemetry for bots.",
-        recall_mode="hybrid",
-    ) is True
-    hits = provider.prefetch(
-        _OWNER, "bot_jarvis", query="zephyr", recall_mode="hybrid", limit=5
+    assert (
+        provider.sync_entry(
+            _OWNER,
+            "bot_jarvis",
+            path="topics/zephyr.md",
+            content="We standardized on Zephyr telemetry for bots.",
+            recall_mode="hybrid",
+        )
+        is True
     )
+    hits = provider.prefetch(_OWNER, "bot_jarvis", query="zephyr", recall_mode="hybrid", limit=5)
     assert len(hits) == 1
     assert hits[0]["path"] == "topics/zephyr.md"
     assert hits[0]["source"] == "hindsight"

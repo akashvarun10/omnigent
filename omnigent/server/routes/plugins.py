@@ -6,10 +6,11 @@ import asyncio
 import secrets
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.host.frames import (
+    CAP_PLUGIN_MARKETPLACE,
     CAP_PLUGINS,
     HostPluginsFrame,
     HostPluginsResultFrame,
@@ -79,7 +80,10 @@ def create_plugins_router(
 
     @router.get("/hosts/{host_id}/plugins")
     async def get_plugins(
-        request: Request, host_id: str, harness: PluginHarness = "claude"
+        request: Request,
+        host_id: str,
+        harness: PluginHarness = "claude",
+        marketplace_query: str | None = Query(None, max_length=128),
     ) -> PluginsResponse:
         """List configured plugins. The caller must own the host."""
         user_id = require_user(request, auth_provider)
@@ -91,8 +95,16 @@ def create_plugins_router(
             raise host_absent_error(host)
         if CAP_PLUGINS not in conn.hello.capabilities:
             raise HTTPException(status_code=501, detail="update the host to see installed plugins")
+        if marketplace_query is not None and (
+            CAP_PLUGIN_MARKETPLACE not in conn.hello.capabilities
+            or harness not in ("claude", "codex")
+        ):
+            raise HTTPException(status_code=501, detail="Marketplace discovery unavailable")
         result = await request_host_plugins(
-            host_registry=host_registry, host_conn=conn, harness=harness
+            host_registry=host_registry,
+            host_conn=conn,
+            harness=harness,
+            marketplace_query=marketplace_query,
         )
         if result.status != "ok" or result.plugins is None:
             raise HTTPException(status_code=502, detail="host plugin inventory failed")
@@ -111,7 +123,11 @@ def create_plugins_router(
 
 
 async def request_host_plugins(
-    *, host_registry: HostRegistry, host_conn: HostConnection, harness: PluginHarness = "claude"
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    harness: PluginHarness = "claude",
+    marketplace_query: str | None = None,
 ) -> HostPluginsResultFrame:
     """Request plugins over the host tunnel, with bounded waiting and cleanup."""
     request_id = secrets.token_hex(8)
@@ -120,7 +136,11 @@ async def request_host_plugins(
     try:
         host_registry.send_text(
             host_conn,
-            encode_host_frame(HostPluginsFrame(request_id=request_id, harness=harness)),
+            encode_host_frame(
+                HostPluginsFrame(
+                    request_id=request_id, harness=harness, marketplace_query=marketplace_query
+                )
+            ),
         )
         return await asyncio.wait_for(future, timeout=_PLUGINS_TIMEOUT_S)
     except ConnectionError as exc:

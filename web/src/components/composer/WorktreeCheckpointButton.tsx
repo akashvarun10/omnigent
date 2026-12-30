@@ -122,6 +122,8 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
         `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
         {
           method: "POST",
+          retryRateLimited: true,
+          replaces: `session:${sessionId}:checkpoint`,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ label: label.trim() || undefined }),
         },
@@ -155,7 +157,7 @@ export function WorktreeCheckpointButton({ sessionId }: WorktreeCheckpointButton
     try {
       const res = await authenticatedFetch(
         `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpoint.id)}/restore`,
-        { method: "POST" },
+        { method: "POST", retryRateLimited: true, replaces: `session:${sessionId}:checkpoint` },
       );
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
       if (!res.ok) {

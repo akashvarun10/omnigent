@@ -224,8 +224,9 @@ export function SessionHarnessIcon({
   withFallback = false,
 }: {
   conversation: Conversation;
-  testId: string;
+  testId?: string;
   withFallback?: boolean;
+  color?: boolean;
 }) {
   const nativeAgent = nativeCodingAgentForWrapper(conversation.labels?.[WRAPPER_LABEL_KEY]);
   const ColorIcon = nativeAgent ? TOOLTIP_COLOR_ICONS[nativeAgent.iconKind] : undefined;

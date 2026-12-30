@@ -5908,6 +5908,13 @@ def create_app(
         # Still report the list, so admin chrome shows even if promotion failed.
         return {"user_id": user_id, "is_admin": flagged or listed}
 
+    from omnigent.server.startup_inputs import StartupDispatch
+
+    def _register_startup_dispatch(handler: StartupDispatch) -> None:
+        app.state.session_event_dispatch = handler
+        if factory_inputs is not None:
+            factory_inputs.dispatch = handler
+
     app.include_router(
         create_sessions_router(
             conversation_store,
@@ -5943,12 +5950,7 @@ def create_app(
             project_store=project_store,
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
-            register_startup_dispatch=lambda handler: (
-                setattr(app.state, "session_event_dispatch", handler),
-                setattr(factory_inputs, "dispatch", handler)
-                if factory_inputs is not None
-                else None,
-            ),
+            register_startup_dispatch=_register_startup_dispatch,
             register_initial_file_upload=lambda handler: setattr(
                 app.state, "initial_file_upload", handler
             ),

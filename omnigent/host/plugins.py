@@ -158,3 +158,73 @@ def discover_runtime_plugins(harness: str) -> list[dict[str, object]]:
     else:
         raise ValueError("Unsupported plugin runtime")
     return rows
+
+
+def marketplace_plugins(harness: str, query: str) -> list[dict[str, object]]:
+    """Search cached marketplace manifests without fetching or executing packages."""
+    import re
+
+    if harness == "claude":
+        ctx = skill_source_context_from_env(roots=(), harness="claude-native")
+        base = ctx.claude_config_dir or ctx.home / ".claude"
+        catalogs = [(base / "plugins" / "marketplaces", ".claude-plugin/marketplace.json")]
+    elif harness == "codex":
+        from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+        base = _codex_home_config_source_from_env() / ".tmp"
+        catalogs = [
+            (base / key, ".agents/plugins/marketplace.json")
+            for key in ("marketplaces", "bundled-marketplaces")
+        ]
+    else:
+        raise ValueError("Runtime does not expose a local marketplace")
+    safe = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
+    rows: dict[str, dict[str, object]] = {}
+    for root, manifest in catalogs:
+        if not root.is_dir():
+            continue
+        for directory in sorted(root.iterdir())[:MAX_PLUGINS]:
+            path = directory / manifest
+            if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+                continue
+            if path.stat().st_size > 4_000_000:
+                continue
+            data = _read_json(path) or {}
+            market = data.get("name")
+            entries = data.get("plugins")
+            if (
+                not isinstance(market, str)
+                or not safe.fullmatch(market)
+                or not isinstance(entries, list)
+            ):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get("name")
+                if not isinstance(name, str) or not safe.fullmatch(name):
+                    continue
+                policy = entry.get("policy")
+                if isinstance(policy, dict) and policy.get("installation") in (
+                    "NOT_AVAILABLE",
+                    "DISABLED",
+                ):
+                    continue
+                key = f"{name}@{market}"
+                if query.casefold() not in key.casefold():
+                    continue
+                rows[key] = {
+                    "id": _plugin_asset_id(key, "plugin"),
+                    "name": name,
+                    "marketplace": market,
+                    "harness": harness,
+                    "description": _text(entry.get("description"), MAX_PLUGIN_DESCRIPTION),
+                    "enabled": False,
+                    "skills": [],
+                    "mcp_servers": [],
+                    "has_hooks": False,
+                    "has_commands": False,
+                }
+                if len(rows) >= MAX_PLUGINS:
+                    return list(rows.values())
+    return list(rows.values())

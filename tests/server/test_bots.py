@@ -1203,3 +1203,36 @@ def test_parallel_tasks_require_bound_worktrees() -> None:
     first = build("host")
     assert first.git.branch_name != build("host").git.branch_name
     assert first.mcp_registry_services == ["docs"]
+
+
+async def test_bot_policies_are_validated_and_applied_to_new_threads(
+    bots_env: dict[str, Any],
+) -> None:
+    from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+
+    client = bots_env["client"]
+    store = SqlAlchemyPolicyStore(bots_env["db_uri"])
+    bots_env["app"].state.policy_store = store
+    agent = await create_test_agent(client, name="guarded", user=_OWNER)
+    url = f"/v1/bots/{PRIMARY_BOT_ID}"
+    policy = {"name": "Ask", "handler": "omnigent.policies.builtins.safety.ask_on_os_tools"}
+    invalid = await client.patch(
+        url,
+        headers=_OWNER_HEADERS,
+        json={"session_policies": [{**policy, "handler": "unknown.test"}]},
+    )
+    assert invalid.status_code == 400
+    saved = await client.patch(url, headers=_OWNER_HEADERS, json={"session_policies": [policy]})
+    assert saved.status_code == 200, saved.text
+    assert [item["name"] for item in saved.json()["session_policies"]] == ["Ask"]
+    fetched = await client.get(url, headers=_OWNER_HEADERS)
+    assert [item["name"] for item in fetched.json()["bot"]["session_policies"]] == ["Ask"]
+    started = await client.post(
+        url + "/ensure-session", headers=_OWNER_HEADERS, json={"agent_id": agent["id"]}
+    )
+    assert started.status_code == 201, started.text
+    session_id = started.json()["session_id"]
+    assert [row.name for row in store.list_for_session(session_id)] == ["Ask"]
+    cleared = await client.patch(url, headers=_OWNER_HEADERS, json={"session_policies": []})
+    assert cleared.status_code == 200
+    assert [row.name for row in store.list_for_session(session_id)] == ["Ask"]

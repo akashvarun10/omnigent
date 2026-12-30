@@ -110,7 +110,7 @@ class BotMemoryProvider:
             return False
         actor = bot_memory_actor(owner_id, bot_id)
         try:
-            store.put(actor, path, content)
+            store.write(actor, path, content)
             return True
         except (OmnigentError, OSError, RuntimeError) as exc:
             _logger.warning("Failed to sync bot memory %s to Hindsight: %s", path, exc)

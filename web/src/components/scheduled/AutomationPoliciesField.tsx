@@ -10,6 +10,7 @@ interface AutomationPoliciesFieldProps {
   onPoliciesChange: (policies: ScheduledTaskPolicy[]) => void;
   /** Shown under the policies, e.g. to say a new automation starts with them. */
   hint?: string;
+  target?: "automation" | "bot";
 }
 
 /**
@@ -20,6 +21,7 @@ export function AutomationPoliciesField({
   policies,
   onPoliciesChange,
   hint,
+  target = "automation",
 }: AutomationPoliciesFieldProps) {
   const { data: registry = [], isError: registryFailed, refetch } = usePolicyRegistry();
   const [addOpen, setAddOpen] = useState(false);
@@ -60,8 +62,9 @@ export function AutomationPoliciesField({
         </ul>
       ) : (
         <p className="text-sm text-muted-foreground">
-          None. Each session a run starts, and each session it launches, gets the policies added
-          here before its prompt is sent.
+          {target === "bot"
+            ? "No additional policies. New bot threads will use the server and agent defaults."
+            : "None. Each session a run starts, and each session it launches, gets the policies added here before its prompt is sent."}
         </p>
       )}
       {registryFailed && (
@@ -81,11 +84,15 @@ export function AutomationPoliciesField({
         registry={registry}
         open={addOpen}
         onOpenChange={setAddOpen}
-        description="Choose a policy for every session this automation's runs start."
+        description={
+          target === "bot"
+            ? "Choose a policy for new bot threads."
+            : "Choose a policy for every session this automation's runs start."
+        }
         error={addError}
         onAdd={(policy, done) => {
           if (policies.some((other) => other.name === policy.name)) {
-            setAddError(`This automation already has a policy named "${policy.name}".`);
+            setAddError(`This ${target} already has a policy named "${policy.name}".`);
             return;
           }
           setAddError(null);

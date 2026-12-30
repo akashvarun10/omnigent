@@ -29,7 +29,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
-import { useBotTemplates, useCreateBot } from "@/hooks/useBots";
+import { useBots, useBotTemplates, useCreateBot } from "@/hooks/useBots";
 import { useProjects } from "@/hooks/useConversations";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import type { BotExecutionMode, BotSummary, BotTemplate } from "@/lib/botsApi";
@@ -66,6 +66,7 @@ export function CreateBotDialog({
   const navigate = useNavigate();
   const createBotMutation = useCreateBot();
   const { data: templates } = useBotTemplates(open);
+  const { data: roleSources } = useBots({ enabled: open });
   const { data: agents } = useAvailableAgents({ enabled: open });
   const { data: projects } = useProjects({ enabled: open });
 
@@ -239,6 +240,40 @@ export function CreateBotDialog({
           className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden"
         >
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1 [scrollbar-width:thin]">
+            {roleSources && roleSources.length > 0 && (
+              <div className="space-y-1">
+                <select
+                  className="w-full rounded-lg border bg-background p-2 text-sm"
+                  aria-label="Copy role from bot"
+                  value=""
+                  onChange={(event) => {
+                    const source = roleSources.find((b) => b.id === event.target.value);
+                    if (!source) return;
+                    setSelectedTemplateId("blank");
+                    setName(source.name.slice(0, 115) + " copy");
+                    setTitle(source.title);
+                    setInstructions(source.instructions);
+                    setAvatarSeed(source.avatar_seed);
+                    setSelectedAgentId(source.default_agent_id ?? "");
+                    setModelOverride(source.default_model ?? "");
+                    setReasoningEffort(source.default_reasoning_effort ?? DEFAULT_EFFORT_SENTINEL);
+                    setExecutionMode(source.execution_mode);
+                    setMaxHopDepth(source.max_hop_depth);
+                  }}
+                >
+                  <option value="">Copy role from an existing bot…</option>
+                  {roleSources.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-muted-foreground">
+                  Copies role and runtime settings only. Memory, access, policies and connections
+                  stay separate.
+                </p>
+              </div>
+            )}
             {/* Role template strip */}
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted-foreground">Start from template</span>

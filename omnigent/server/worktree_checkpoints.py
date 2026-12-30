@@ -202,7 +202,9 @@ def create_checkpoint(
             commit_args.extend(["-p", head_proc.stdout.strip()])
         commit_args.extend(["-m", clean_label])
 
-        commit_sha = _run_git(repo_root, commit_args, env=_commit_env(os.environ)).stdout.strip()
+        commit_sha = _run_git(
+            repo_root, commit_args, env=_commit_env(dict(os.environ))
+        ).stdout.strip()
 
     timestamp_ms = int(time.time() * 1000)
     short_id = secrets.token_hex(4)

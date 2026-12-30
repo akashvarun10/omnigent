@@ -54,6 +54,7 @@ from omnigent.debug_logging import (
 )
 
 if TYPE_CHECKING:
+    from omnigent.entities.scheduled_task import ScheduledTaskPolicy
     from omnigent.server.scheduled.task_policies import LaunchTree
 
 from omnigent.entities import (
@@ -2658,6 +2659,7 @@ def register_core_routes(
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
         extra_labels: Mapping[str, str] | None = None,
+        bot_policies: tuple[ScheduledTaskPolicy, ...] = (),
         force_approval_required: bool = False,
         activity: ActivityLog,
     ) -> SessionResponse:
@@ -2856,6 +2858,25 @@ def register_core_routes(
                         app_state=request.app.state,
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
+                if bot_policies:
+                    # Same transaction boundary as automation policy setup. A failed
+                    # registration or write aborts creation before startup input.
+                    from omnigent.server.routes.session_policies import (
+                        require_registered_policy_handler,
+                    )
+                    from omnigent.server.scheduled.task_policies import sync_task_policies
+
+                    for policy in bot_policies:
+                        params = policy.factory_params
+                        await require_registered_policy_handler(
+                            policy.handler, dict(params) if params is not None else None
+                        )
+                    await sync_task_policies(
+                        getattr(request.app.state, "policy_store", None),
+                        f"bot-session-{resp.id}",
+                        bot_policies,
+                        resp.id,
+                    )
                 if launch_tree is not None:
                     from omnigent.server.scheduled.task_policies import (
                         set_launched_session_policies,
@@ -3047,6 +3068,7 @@ def register_core_routes(
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
         extra_labels: Mapping[str, str] | None = None,
+        bot_policies: tuple[ScheduledTaskPolicy, ...] = (),
         allow_agent_caller: bool = False,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
@@ -3080,6 +3102,7 @@ def register_core_routes(
             level_cap=level_cap,
             role_session=role_session,
             extra_labels=extra_labels,
+            bot_policies=bot_policies,
         )
         if role_session is not None:
             # The receiver shields request cancellation and owns cancellation at shutdown.

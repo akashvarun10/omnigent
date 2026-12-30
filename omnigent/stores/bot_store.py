@@ -30,6 +30,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.bot_memory_guard import (
@@ -112,6 +113,7 @@ _UPDATABLE_BOT_FIELDS = frozenset(
         "instructions",
         "default_agent_id",
         "default_harness",
+        "session_policies",
         "preferred_skills",
         "mcp_registry_services",
         "fallback_agent_id",
@@ -157,6 +159,7 @@ class BotRecord(BaseModel):
     default_workspace: str | None = None
     home_session_id: str | None = None
     thread_session_ids: list[str] = Field(default_factory=list)
+    session_policies: list[ScheduledTaskPolicy] = Field(default_factory=list)
     preferred_skills: list[str] = Field(default_factory=list)
     mcp_registry_services: list[str] = Field(default_factory=list)
     fallback_agent_id: str | None = None
@@ -1229,7 +1232,7 @@ class BotStore:
                     SqlPreference.key == key,
                 )
             )
-            return bool(result.rowcount)
+            return bool(getattr(result, "rowcount", 0))
 
         return run_write_transaction(self._session_immediate, "delete_bot_session_snapshot", write)
 
@@ -1322,8 +1325,10 @@ class BotStore:
                     f"Bot memory cannot exceed {MAX_MEMORY_ENTRIES_PER_BOT} entries",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            resolved_kind = kind if kind is not None else (
-                existing.kind if existing is not None else inferred_kind
+            resolved_kind = (
+                kind
+                if kind is not None
+                else (existing.kind if existing is not None else inferred_kind)
             )
             if resolved_kind == "playbook":
                 validate_playbook_template(cleaned_content)

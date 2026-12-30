@@ -464,8 +464,10 @@ export function HarnessUsageDashboard({ entry }: { entry?: SettingsEntry }) {
     void load(false);
   }, [load]);
 
-  const refreshProps = entry ? settingsControlProps(entry, "refresh") : {};
-  const retryProps = entry ? settingsControlProps(entry, "retry") : {};
+  const usageEntry = entry as
+    (SettingsEntry & { parts: { refresh: string; retry: string } }) | undefined;
+  const refreshProps = usageEntry ? settingsControlProps(usageEntry, "refresh") : {};
+  const retryProps = usageEntry ? settingsControlProps(usageEntry, "retry") : {};
 
   const harnesses = data?.harnesses ?? [];
   const totalActive = harnesses.reduce((sum, h) => sum + h.active_sessions, 0);

@@ -22,6 +22,7 @@ from starlette.datastructures import Headers
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ConversationItem, MessageData
+from omnigent.entities.scheduled_task import MAX_SCHEDULED_TASK_POLICIES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.planes.session_harness import resolve_continuation_harness
@@ -55,6 +56,8 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
 )
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.server.routes.session_policies import require_registered_policy_handler
 from omnigent.server.schemas import (
     MAX_MCP_REGISTRY_SERVICES,
     USER_SESSION_TITLE_MAX_CHARS,
@@ -160,6 +163,9 @@ class BotUpdateRequest(BaseModel):
     default_host_type: Literal["external", "managed"] | None = None
     default_sandbox_provider: str | None = None
     default_workspace: str | None = None
+    session_policies: list[ScheduledTaskPolicy] | None = Field(
+        default=None, max_length=MAX_SCHEDULED_TASK_POLICIES
+    )
     preferred_skills: list[Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.:/-]{1,128}$")]] | None = (
         Field(default=None, max_length=40)
     )
@@ -931,7 +937,11 @@ def create_bots_router(
                     return path
 
         # Only the selected host knows which directory its daemon calls home.
-        conn = host_registry.get(host_id) if host_registry else None
+        if host_registry is None:
+            raise OmnigentError(
+                "Reconnect the bot's host and try again.", code=ErrorCode.INVALID_INPUT
+            )
+        conn = host_registry.get(host_id)
         if conn is None:
             raise OmnigentError(
                 "Reconnect the bot's host and try again.", code=ErrorCode.INVALID_INPUT
@@ -1035,6 +1045,7 @@ def create_bots_router(
             user_id,
             create_body,
             extra_labels=extra_labels,
+            bot_policies=tuple(bot.session_policies),
             allow_agent_caller=True,
         )
         return session_resp, resolved_agent_id
@@ -1437,6 +1448,31 @@ def create_bots_router(
         ):
             if nullable_field in fields_set:
                 updates[nullable_field] = getattr(body, nullable_field)
+        if body.session_policies is not None:
+            if request_from_agent(request):
+                raise OmnigentError(
+                    "Only a person can change bot policies", code=ErrorCode.FORBIDDEN
+                )
+            if body.session_policies and getattr(request.app.state, "policy_store", None) is None:
+                raise OmnigentError(
+                    "Session policies are unavailable on this server", code=ErrorCode.INVALID_INPUT
+                )
+            names: set[str] = set()
+            for policy in body.session_policies:
+                if not policy.name.strip() or len(policy.name) > 128 or policy.name in names:
+                    raise OmnigentError(
+                        "Use unique policy names of 1 to 128 characters",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                names.add(policy.name)
+                await require_registered_policy_handler(
+                    policy.handler,
+                    dict(policy.factory_params) if policy.factory_params is not None else None,
+                )
+            from omnigent.stores.scheduled_task_store import encode_task_policies
+
+            await asyncio.to_thread(encode_task_policies, tuple(body.session_policies))
+            updates["session_policies"] = body.session_policies
         if body.mcp_registry_services is not None:
             from omnigent.server.routes.session_mcp_servers import _require_registry_service
 
@@ -2634,9 +2670,7 @@ def create_bots_router(
             bot_store=bot_store,
             conversation_store=conversation_store,
         )
-        run_record = await asyncio.to_thread(
-            consolidator.run, user_id, bot.id, trigger=trigger
-        )
+        run_record = await asyncio.to_thread(consolidator.run, user_id, bot.id, trigger=trigger)
         return {"run": run_record.model_dump()}
 
     @router.get("/bots/{bot_id}/dream-runs")
@@ -2647,9 +2681,7 @@ def create_bots_router(
     ) -> dict[str, Any]:
         user_id, _ = await asyncio.to_thread(_resolve_caller, request)
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
-        runs = await asyncio.to_thread(
-            bot_store.list_dream_runs, user_id, bot.id, limit=limit
-        )
+        runs = await asyncio.to_thread(bot_store.list_dream_runs, user_id, bot.id, limit=limit)
         return {"runs": [run.model_dump() for run in runs]}
 
     @router.post("/bots/{bot_id}/dream-runs/{run_id}/undo")
@@ -2660,9 +2692,7 @@ def create_bots_router(
     ) -> dict[str, Any]:
         user_id, _ = await asyncio.to_thread(_resolve_caller, request)
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
-        undone = await asyncio.to_thread(
-            bot_store.undo_dream_run, user_id, bot.id, run_id
-        )
+        undone = await asyncio.to_thread(bot_store.undo_dream_run, user_id, bot.id, run_id)
         if undone is None:
             raise OmnigentError(
                 f"Dream run {run_id!r} not found or already undone",
@@ -2736,10 +2766,10 @@ def create_bots_router(
             snap_stale = (
                 compute_snapshot_stale(
                     snap,
-                    core=core,
-                    shared_profile=profile if bot.use_shared_profile else None,
-                    entries=entries,
-                    use_shared_profile=bot.use_shared_profile,
+                    bot=bot,
+                    core_memory=core,
+                    shared_profile=profile if bot.use_shared_profile else BotCuratedMemory(),
+                    memory_entries=entries,
                 )
                 if snap is not None
                 else False
