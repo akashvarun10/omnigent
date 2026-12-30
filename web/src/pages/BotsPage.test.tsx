@@ -60,6 +60,7 @@ const jarvisDetail: BotDetail = {
   routines: [],
 };
 
+const switchRuntime = vi.fn();
 const ensureSessionMock = vi.fn();
 const postEventMock = vi.fn();
 
@@ -72,7 +73,7 @@ vi.mock("@/hooks/useBots", () => ({
   useCreateBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useUpdateBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useDeleteBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
-  useSwitchBotRuntime: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useSwitchBotRuntime: () => ({ mutateAsync: switchRuntime, isPending: false }),
   useMessageBot: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useHandoffBotSession: () => ({ mutateAsync: vi.fn(), isPending: false }),
   usePutBotMemory: () => ({ mutateAsync: vi.fn(), isPending: false }),
@@ -94,11 +95,31 @@ vi.mock("@/hooks/useBots", () => ({
 }));
 
 vi.mock("@/hooks/useAvailableAgents", () => ({
-  useAvailableAgents: () => ({ data: [] }),
+  useAvailableAgents: () => ({
+    data: [
+      {
+        id: "claude",
+        name: "claude-native",
+        harness: "claude-native",
+        display_name: "Claude Code",
+      },
+      { id: "pi", name: "pi-native", harness: "pi-native", display_name: "Pi" },
+    ],
+  }),
 }));
 vi.mock("@/hooks/useHosts", () => ({
-  useHosts: () => ({ data: [] }),
+  useHosts: () => ({ data: [{ host_id: "mac", status: "online", name: "Mac" }] }),
+  useHostModelOptions: (host: string, harness: string, enabled: boolean) => ({
+    data:
+      enabled && host === "mac" && harness === "pi-native"
+        ? [
+            { id: "provider/alpha", displayName: "Alpha" },
+            { id: "provider/beta", displayName: "Beta" },
+          ]
+        : undefined,
+  }),
 }));
+
 vi.mock("@/hooks/useProjects", () => ({
   useProjects: () => ({ data: [] }),
 }));
@@ -141,6 +162,7 @@ function renderPage(initialEntry = "/bots") {
 }
 
 beforeEach(() => {
+  switchRuntime.mockReset();
   navigateMock.mockReset();
   ensureSessionMock.mockReset();
   postEventMock.mockReset();
@@ -195,6 +217,35 @@ describe("BotsPage", () => {
         },
         { holdWhenHostOffline: true },
       );
+    });
+  });
+
+  it("clears the prior override and submits a searched Pi model by ID", async () => {
+    switchRuntime.mockResolvedValue({ switched_in_place: false, session_id: "pi-session" });
+    renderPage();
+    fireEvent.click(screen.getByTestId("bot-switch-runtime-button"));
+    const trigger = screen.getByTestId("bot-runtime-switch-harness-select");
+    fireEvent.pointerDown(trigger, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: /Pi/ }));
+    const picker = screen.getByTestId("bot-runtime-switch-model-select");
+    expect(picker.textContent).toBe("Harness default");
+    fireEvent.click(picker);
+    expect(screen.getByText("Alpha")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("Search models or enter an ID…"), {
+      target: { value: "beta" },
+    });
+    expect(screen.queryByText("Alpha")).toBeNull();
+    fireEvent.click(screen.getByText("Beta"));
+    fireEvent.click(screen.getByTestId("bot-runtime-switch-submit"));
+    expect(switchRuntime).toHaveBeenCalledWith({
+      botId: jarvisBot.id,
+      payload: expect.objectContaining({
+        agent_id: "pi",
+        host_id: "mac",
+        model_override: "provider/beta",
+        reasoning_effort: null,
+      }),
     });
   });
 
