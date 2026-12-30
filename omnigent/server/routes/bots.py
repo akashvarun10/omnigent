@@ -490,11 +490,11 @@ def _build_session_create_input(
         "model_override": model_override,
         "reasoning_effort": reasoning_effort,
     }
+    if host_id:
+        create_kwargs["host_id"] = host_id
+    if workspace:
+        create_kwargs["workspace"] = workspace
     if host_type == "managed":
-        if host_id:
-            create_kwargs["host_id"] = host_id
-        if workspace:
-            create_kwargs["workspace"] = workspace
         if sandbox_provider:
             create_kwargs["sandbox_provider"] = sandbox_provider
         if initial_input is not None:
@@ -597,9 +597,42 @@ def create_bots_router(
     permission_store: PermissionStore | None = None,
     project_store: ProjectStore | None = None,
     scheduled_task_store: ScheduledTaskStore | None = None,
+    host_store: Any | None = None,
+    host_registry: Any | None = None,
 ) -> APIRouter:
     """Build the ``/bots`` router; mount with ``prefix="/v1"``."""
     router = APIRouter()
+
+    def _resolve_online_external_host_id(
+        request: Request,
+        user_id: str | None,
+        preferred_host_id: str | None = None,
+    ) -> str | None:
+        """Return an online non-sandbox host ID for external bot launches, or None if offline."""
+        if host_store is None:
+            return None
+        from omnigent.db.utils import now_epoch
+        from omnigent.server.host_liveness import host_is_live, resolve_host_liveness_window_s
+
+        owner = user_id or RESERVED_USER_LOCAL
+        try:
+            hosts = host_store.list_hosts(owner)
+        except Exception:  # noqa: BLE001
+            return None
+        now = now_epoch()
+        ttl_s = resolve_host_liveness_window_s(
+            getattr(request.app.state, "host_liveness_ttl_s", None)
+        )
+        online_ids: list[str] = []
+        for host in hosts:
+            if getattr(host, "sandbox_provider", None) is not None:
+                continue
+            connected = host_registry is not None and host_registry.get(host.host_id) is not None
+            if connected or host_is_live(host, now=now, ttl_s=ttl_s):
+                online_ids.append(str(host.host_id))
+        if preferred_host_id is not None:
+            return preferred_host_id if preferred_host_id in online_ids else None
+        return online_ids[0] if online_ids else None
 
     def _resolve_caller(request: Request) -> tuple[str | None, Conversation | None]:
         user_id = require_user(request, auth_provider)
@@ -900,6 +933,14 @@ def create_bots_router(
         effective_host_type: Literal["external", "managed"] = (
             host_type or bot.default_host_type or "external"
         )
+        effective_host_id = host_id or bot.default_host_id
+        effective_workspace = workspace or bot.default_workspace
+        if effective_host_type == "external":
+            effective_host_id = await asyncio.to_thread(
+                _resolve_online_external_host_id, request, user_id, effective_host_id
+            )
+            if effective_host_id is None:
+                effective_workspace = None
         create_body = _build_session_create_input(
             agent_id=resolved_agent_id,
             title=title or bot.name,
@@ -907,8 +948,8 @@ def create_bots_router(
             model_override=model_override,
             reasoning_effort=reasoning_effort,
             sandbox_provider=sandbox_provider or bot.default_sandbox_provider,
-            host_id=host_id or bot.default_host_id,
-            workspace=workspace or bot.default_workspace,
+            host_id=effective_host_id,
+            workspace=effective_workspace,
             project_id=project_id,
             initial_input=initial_input,
         )
@@ -947,7 +988,19 @@ def create_bots_router(
                 conversation_store.get_conversation, bot.home_session_id
             )
             if existing is not None and not existing.archived:
-                return bot, existing.id, False
+                needs_host_rebind = (
+                    existing.host_id is None
+                    and existing.runner_id is None
+                    and await asyncio.to_thread(
+                        _resolve_online_external_host_id,
+                        request,
+                        user_id,
+                        bot.default_host_id,
+                    )
+                    is not None
+                )
+                if not needs_host_rebind:
+                    return bot, existing.id, False
         thread_kind: Literal["home", "topic"] = "topic" if create_topic_thread else "home"
         session_resp, resolved_agent_id = await _create_bot_session(
             request,
@@ -1394,13 +1447,25 @@ def create_bots_router(
                 conversation_store.get_conversation, bot.home_session_id
             )
             if existing is not None and not existing.archived:
-                _, active_sessions = await asyncio.to_thread(_collect_bot_sessions, user_id, bot)
-                return {
-                    "bot": _serialize_bot_summary(bot, existing, active_sessions),
-                    "session": _serialize_session_summary(existing, bot),
-                    "session_id": existing.id,
-                    "created": False,
-                }
+                can_bind_host = (
+                    await asyncio.to_thread(
+                        _resolve_online_external_host_id,
+                        request,
+                        user_id,
+                        payload.host_id or bot.default_host_id,
+                    )
+                    is not None
+                )
+                if not (existing.host_id is None and existing.runner_id is None and can_bind_host):
+                    _, active_sessions = await asyncio.to_thread(
+                        _collect_bot_sessions, user_id, bot
+                    )
+                    return {
+                        "bot": _serialize_bot_summary(bot, existing, active_sessions),
+                        "session": _serialize_session_summary(existing, bot),
+                        "session_id": existing.id,
+                        "created": False,
+                    }
 
         project_id: str | None = None
         if payload.project_id:

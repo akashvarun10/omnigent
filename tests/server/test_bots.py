@@ -1044,3 +1044,21 @@ async def test_require_private_bound_source_multi_user_isolation(bots_env: dict[
         json={"slug": "should-fail-shared", "name": "Fail"},
     )
     assert shared_call.status_code == 403
+
+
+def test_external_host_id_and_workspace_preserved_for_bot_sessions() -> None:
+    """External (local) bot sessions must forward host_id and workspace to session_create."""
+    from omnigent.server.routes.bots import _build_session_create_input
+
+    req = _build_session_create_input(
+        agent_id="claude-native-ui",
+        title="Jarvis",
+        host_type="external",
+        host_id="host_abc123",
+        workspace="/Users/example/project",
+        sandbox_provider="modal",
+    )
+    assert req.host_type == "external"
+    assert req.host_id == "host_abc123"
+    assert req.workspace == "/Users/example/project"
+    assert req.sandbox_provider is None
