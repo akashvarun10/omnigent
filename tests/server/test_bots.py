@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -16,6 +18,7 @@ from fastapi import FastAPI
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host.frames import HostHelloFrame
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -49,6 +52,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.conftest import ControllableMockClient, _app_client
@@ -82,6 +86,7 @@ def _make_auth_app(db_uri: str, tmp_path: Path) -> tuple[FastAPI, dict[str, Any]
         comment_store=comment_store,
         permission_store=perm_store,
         project_store=project_store,
+        host_store=HostStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
     )
     return app, {
@@ -355,6 +360,87 @@ async def test_ensure_session_owner_grant_and_external_contract(bots_env: dict[s
     assert topic_conv is not None
     assert topic_conv.labels[BOT_THREAD_KIND_LABEL_KEY] == "topic"
     assert topic.json()["bot"]["home_session_id"] == session_id
+
+
+@pytest.mark.parametrize(
+    ("requested", "default", "linked", "expected"),
+    [
+        (None, None, False, "/home/example"),
+        (None, None, True, "/project"),
+        (None, "/default", True, "/default"),
+        ("/requested", "/default", True, "/requested"),
+    ],
+)
+async def test_ensure_session_binds_online_host_once(
+    bots_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str | None,
+    default: str | None,
+    linked: bool,
+    expected: str,
+) -> None:
+    client = bots_env["client"]
+    state = bots_env["app"].state
+    agent = await create_test_agent(client, name="bot-agent", user=_OWNER)
+    url = f"/v1/bots/{PRIMARY_BOT_ID}/ensure-session"
+    payload = {"agent_id": agent["id"]}
+    unbound = await client.post(url, headers=_OWNER_HEADERS, json=payload)
+    assert unbound.json()["session"]["host_id"] is None
+
+    host_id = uuid.uuid4().hex
+    if linked:
+        project = bots_env["project_store"].create(
+            uuid.uuid4().hex, "Example", _OWNER, config={"workspace": "/project"}
+        )
+        patch = await client.patch(
+            f"/v1/bots/{PRIMARY_BOT_ID}",
+            headers=_OWNER_HEADERS,
+            json={"linked_project_ids": [project.id], "default_workspace": default},
+        )
+        assert patch.status_code == 200, patch.text
+    if requested:
+        payload["workspace"] = requested
+    state.host_store.upsert_on_connect(host_id, "bot-host", _OWNER)
+    registry = state.host_registry
+    registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="bot-host"),
+        owner=_OWNER,
+    )
+    paths = []
+    launches = []
+
+    def reply(conn: Any, data: str) -> None:
+        frame = json.loads(data)
+        request_id = frame["request_id"]
+        if frame["kind"] == "host.stat":
+            paths.append(frame["path"])
+            conn.pending_stats[request_id].set_result(
+                {
+                    "status": "ok",
+                    "exists": True,
+                    "type": "directory",
+                    "canonical_path": "/home/example" if frame["path"] == "~" else frame["path"],
+                }
+            )
+        elif frame["kind"] == "host.launch_runner":
+            launches.append(request_id)
+            conn.pending_launches[request_id].set_result(
+                {"status": "launched", "runner_id": "runner_from_host"}
+            )
+
+    monkeypatch.setattr(registry, "send_text", reply)
+    bound = await client.post(url, headers=_OWNER_HEADERS, json=payload)
+    assert bound.status_code == 201, bound.text
+    session = bound.json()["session"]
+    assert session["host_id"] == host_id
+    assert session["workspace"] == expected
+    assert session["runner_id"]
+    reuse = await client.post(url, headers=_OWNER_HEADERS, json={})
+    assert reuse.json()["session"]["runner_id"] == session["runner_id"]
+    assert paths == ([expected] if linked else ["~", expected])
+    assert len(launches) == 1
 
 
 async def test_live_model_sync_and_switch_runtime(bots_env: dict[str, Any]) -> None:

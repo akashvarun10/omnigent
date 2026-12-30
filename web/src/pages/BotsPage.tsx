@@ -476,7 +476,7 @@ export function BotsPage() {
         });
         setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: result.session_id }));
 
-        if (result.session.host_id) {
+        if (result.session.host_id && !result.session.runner_id) {
           try {
             await launchRunner(
               result.session.host_id,
@@ -507,9 +507,9 @@ export function BotsPage() {
           }
         }
       } catch (err) {
-        setStartError(
-          err instanceof Error ? err.message : "Couldn't start a session for this bot.",
-        );
+        const message = err instanceof Error ? err.message : "Couldn't start a session for this bot.";
+        setStartError(message);
+        toast.error(message);
       } finally {
         setStartingChat(false);
       }

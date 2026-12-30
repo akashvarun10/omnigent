@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import StatementError
 from starlette.datastructures import Headers
 
+from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ConversationItem, MessageData
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness
@@ -48,7 +49,12 @@ from omnigent.server.bot_memory_guard import (
 from omnigent.server.bot_memory_provider import BotMemoryProvider, HindsightRecallMode
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS, reject_proactive_agent_id
 from omnigent.server.routes._auth_helpers import require_access, require_user
-from omnigent.server.routes._session_create_validation import validate_session_agent
+from omnigent.server.routes._host_launch import resolve_host_liveness_window_s
+from omnigent.server.routes._session_create_validation import (
+    _require_absolute_host_workspace,
+    validate_session_agent,
+)
+from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
 from omnigent.server.schemas import (
     USER_SESSION_TITLE_MAX_CHARS,
     ProjectSessionCreateRequest,
@@ -89,6 +95,7 @@ from omnigent.stores.conversation_store import (
     HANDOFF_SOURCE_LABEL_KEY,
     STUCK_LABEL_KEY,
 )
+from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -611,8 +618,6 @@ def create_bots_router(
         """Return an online non-sandbox host ID for external bot launches, or None if offline."""
         if host_store is None:
             return None
-        from omnigent.db.utils import now_epoch
-        from omnigent.server.host_liveness import host_is_live, resolve_host_liveness_window_s
 
         owner = user_id or RESERVED_USER_LOCAL
         try:
@@ -801,6 +806,7 @@ def create_bots_router(
             "reported_model": conv.reported_model,
             "reasoning_effort": conv.reasoning_effort,
             "host_id": conv.host_id,
+            "runner_id": conv.runner_id,
             "workspace": conv.workspace,
             "project_id": conv.project_id,
             "thread_kind": labels.get(BOT_THREAD_KIND_LABEL_KEY),
@@ -891,6 +897,36 @@ def create_bots_router(
         )
         return result.prompt, result.truncated, result.source_item_count
 
+    async def _default_bot_workspace(
+        user_id: str | None, bot: BotRecord, host_id: str, project_id: str | None
+    ) -> str:
+        project_id = project_id or next(iter(bot.linked_project_ids), None)
+        if project_id and project_store is not None:
+            project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+            config = project.config if project else {}
+            if config.get("host_type") != "managed" and config.get("host_id") in (None, host_id):
+                path = config.get("workspace")
+                if isinstance(path, str) and path:
+                    return path
+
+        # Only the selected host knows which directory its daemon calls home.
+        conn = host_registry.get(host_id) if host_registry else None
+        if conn is None:
+            raise OmnigentError(
+                "Reconnect the bot's host and try again.", code=ErrorCode.INVALID_INPUT
+            )
+        try:
+            stat = await _ask_host_stat(host_registry=host_registry, host_conn=conn, path="~")
+        except WorkspaceValidationError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        home = stat.get("canonical_path")
+        if not stat.get("exists") or stat.get("type") != "directory" or not isinstance(home, str):
+            raise OmnigentError(
+                "Could not resolve the host's home directory. Set a bot workspace.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        return home
+
     async def _create_bot_session(
         request: Request,
         user_id: str | None,
@@ -941,6 +977,11 @@ def create_bots_router(
             )
             if effective_host_id is None:
                 effective_workspace = None
+            else:
+                effective_workspace = _require_absolute_host_workspace(
+                    effective_workspace
+                    or await _default_bot_workspace(user_id, bot, effective_host_id, project_id)
+                )
         create_body = _build_session_create_input(
             agent_id=resolved_agent_id,
             title=title or bot.name,
