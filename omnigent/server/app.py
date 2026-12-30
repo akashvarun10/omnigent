@@ -6229,6 +6229,8 @@ def create_app(
                 permission_store=permission_store,
                 project_store=project_store,
                 scheduled_task_store=scheduled_task_store,
+                host_store=host_store,
+                host_registry=host_registry,
             ),
             prefix="/v1",
             tags=["bots"],
