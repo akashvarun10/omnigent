@@ -124,12 +124,12 @@ function ActiveBotSessionHeaderPicker({
   const modelLabel = bot.resolved_model ?? bot.default_model;
 
   return (
-    <div className="flex min-w-0 items-center gap-1.5">
+    <div className="flex min-w-0 max-w-full items-center gap-1.5">
       {sessionId ? (
         <BoundBotSessionHarnessPicker sessionId={sessionId} />
       ) : (
         <span
-          className="hidden items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs text-muted-foreground sm:inline-flex"
+          className="hidden max-w-full items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs text-muted-foreground @2xl:inline-flex"
           data-testid="bot-runtime-pill"
         >
           <ComposerAgentIcon
@@ -153,7 +153,7 @@ function ActiveBotSessionHeaderPicker({
         title="Switch harness or runtime"
       >
         <ArrowRightLeftIcon aria-hidden="true" className="size-3.5" />
-        <span className="hidden lg:inline">Switch harness…</span>
+        <span className="hidden @7xl:inline">Switch harness…</span>
       </Button>
     </div>
   );
@@ -165,7 +165,10 @@ function BoundBotSessionHarnessPicker({ sessionId }: { sessionId: string }) {
   const runnerOnline = useSessionRunnerOnline(sessionId);
   if (!session) return null;
   return (
-    <div className="hidden sm:flex sm:items-center" data-testid="bot-inline-harness-picker">
+    <div
+      className="hidden w-64 max-w-full min-w-0 items-center @2xl:flex @5xl:w-80"
+      data-testid="bot-inline-harness-picker"
+    >
       <BotSessionHarnessPicker
         sessionId={sessionId}
         session={session}
@@ -541,13 +544,13 @@ export function BotsPage() {
       data-testid="bots-page"
     >
       {/* Main calm Craft/Grok workspace column */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Sticky minimal header matching Omnigent's glass chrome */}
         <header
           data-testid="bots-header"
-          className="session-header-glass relative z-10 flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-4 py-2.5"
+          className="session-header-glass relative z-10 flex min-w-0 shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border/70 px-3 py-2.5 @2xl:px-4"
         >
-          <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex min-w-0 max-w-full items-center gap-2.5">
             <BotAvatar
               seed={bot.avatar_seed}
               name={bot.name}
@@ -562,7 +565,7 @@ export function BotsPage() {
                 {bot.is_primary && (
                   <span
                     data-testid="bot-chief-of-staff-badge"
-                    className="hidden shrink-0 items-center gap-1 rounded-full border border-brand-accent/30 bg-brand-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-brand-accent xl:inline-flex"
+                    className="hidden shrink-0 items-center gap-1 rounded-full border border-brand-accent/30 bg-brand-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-brand-accent @7xl:inline-flex"
                   >
                     <SparklesIcon aria-hidden="true" className="size-2.5" />
                     Chief of Staff
@@ -580,7 +583,7 @@ export function BotsPage() {
                 <button
                   type="button"
                   data-testid="bot-thread-switcher"
-                  className="ml-1 hidden cursor-pointer items-center gap-1 rounded-full border border-border bg-card/80 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted/60 md:inline-flex"
+                  className="ml-1 hidden cursor-pointer items-center gap-1 rounded-full border border-border bg-card/80 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted/60 @3xl:inline-flex"
                 >
                   <span className="max-w-36 truncate">{activeThreadLabel}</span>
                   <ChevronDownIcon aria-hidden="true" className="size-3 text-muted-foreground" />
@@ -634,7 +637,7 @@ export function BotsPage() {
             </DropdownMenu>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
             <ActiveBotSessionHeaderPicker
               sessionId={activeSessionId}
               bot={bot}
@@ -647,10 +650,11 @@ export function BotsPage() {
                 size="sm"
                 onClick={() => setCreateDialogOpen(true)}
                 data-testid="bot-header-create-bot"
+                title="New bot"
                 className="h-7 gap-1 px-2 text-xs"
               >
                 <PlusIcon aria-hidden="true" className="size-3.5" />
-                <span className="hidden sm:inline">New bot</span>
+                <span className="hidden @4xl:inline">New bot</span>
               </Button>
             )}
             {activeSessionId && (
@@ -697,7 +701,7 @@ export function BotsPage() {
                 ) : (
                   <UnlockIcon aria-hidden="true" className="size-3.5" />
                 )}
-                <span className="hidden lg:inline">
+                <span className="hidden @7xl:inline">
                   {activeSessionNoMemory ? "No memory" : "Memory on"}
                 </span>
               </Button>
@@ -715,17 +719,18 @@ export function BotsPage() {
               title="Delegate to another bot or spawn a worker"
             >
               <SendToBackIcon aria-hidden="true" className="size-3.5" />
-              <span className="hidden md:inline">Delegate</span>
+              <span className="hidden @4xl:inline">Delegate</span>
             </Button>
             <Button
               variant="ghost"
               size="sm"
               aria-label="Connections"
+              title="Connections"
               className="h-7 gap-1 px-2 text-xs text-muted-foreground"
               onClick={() => setConnectionsOpen(true)}
             >
               <PlugIcon className="size-3.5" />
-              <span className="hidden lg:inline">Connections</span>
+              <span className="hidden @7xl:inline">Connections</span>
             </Button>
             <Button
               type="button"
