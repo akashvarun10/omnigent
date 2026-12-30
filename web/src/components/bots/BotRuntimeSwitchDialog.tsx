@@ -1,9 +1,10 @@
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRightLeftIcon } from "lucide-react";
 import { toast } from "sonner";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
-import { CLAUDE_NATIVE_EFFORTS, PI_NATIVE_EFFORTS } from "@/components/HarnessConfigControls";
+import { BotModelPicker } from "@/components/bots/BotModelPicker";
+import { useScheduledHarnessSettings } from "@/components/scheduled/useScheduledHarnessSettings";
 import { BotAvatar } from "@/components/bots/BotAvatar";
 import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
 import { Badge } from "@/components/ui/badge";
@@ -40,13 +41,9 @@ import { launchRunner, postEvent } from "@/lib/sessionsApi";
 
 const DEFAULT_EFFORT_SENTINEL = "__default__";
 
-function effortOptionsForHarness(harness: string | null | undefined) {
-  if (harness === "pi-native" || harness === "pi") return PI_NATIVE_EFFORTS;
-  return CLAUDE_NATIVE_EFFORTS;
-}
-
 export interface BotRuntimeSwitchDialogProps {
   bot: BotSummary;
+  homeHostId?: string | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSwitched?: (result: SwitchBotRuntimeResult) => void;
@@ -54,6 +51,7 @@ export interface BotRuntimeSwitchDialogProps {
 
 export function BotRuntimeSwitchDialog({
   bot,
+  homeHostId,
   open,
   onOpenChange,
   onSwitched,
@@ -79,28 +77,14 @@ export function BotRuntimeSwitchDialog({
   const [workspace, setWorkspace] = useState<string>(bot.default_workspace ?? "");
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    setError(null);
-    setModelOverride(bot.resolved_model ?? bot.default_model ?? "");
-    setReasoningEffort(
-      bot.resolved_reasoning_effort ?? bot.default_reasoning_effort ?? DEFAULT_EFFORT_SENTINEL,
-    );
-    setContextMode("status");
-    setExecutionMode(bot.execution_mode);
-    setHostId(bot.default_host_id ?? "");
-    setWorkspace(bot.default_workspace ?? "");
-    const matching = selectableAgents.find(
+  const currentAgent =
+    selectableAgents.find((agent) => agent.id === bot.default_agent_id) ??
+    selectableAgents.find(
       (agent) =>
-        agent.id === bot.default_agent_id ||
-        agent.harness === (bot.resolved_harness ?? bot.default_harness) ||
-        nativeCodingAgentForAvailableAgent(agent)?.harness ===
-          (bot.resolved_harness ?? bot.default_harness),
+        agent.harness === currentHarness ||
+        nativeCodingAgentForAvailableAgent(agent)?.harness === currentHarness,
     );
-    setPickedAgentId(matching?.id ?? selectableAgents[0]?.id ?? "");
-  }, [open, bot, selectableAgents]);
-
-  const resolvedAgentId = pickedAgentId || bot.default_agent_id || selectableAgents[0]?.id || "";
+  const resolvedAgentId = pickedAgentId || currentAgent?.id || selectableAgents[0]?.id || "";
   const targetAgent = useMemo<AvailableAgent | null>(
     () => selectableAgents.find((agent) => agent.id === resolvedAgentId) ?? null,
     [selectableAgents, resolvedAgentId],
@@ -125,21 +109,42 @@ export function BotRuntimeSwitchDialog({
     [targetHarness, targetAgent?.name],
   );
   const effectiveExecutionMode: BotExecutionMode = eligibility.eligible ? executionMode : "local";
-  const effortOptions = useMemo(() => effortOptionsForHarness(targetHarness), [targetHarness]);
   const onlineHosts = useMemo(() => (hosts ?? []).filter((h) => h.status === "online"), [hosts]);
+
+  const catalogHostId = isCrossHarness ? hostId : homeHostId || bot.default_host_id;
+  const catalogHost = catalogHostId
+    ? hosts?.find((host) => host.host_id === catalogHostId)
+    : onlineHosts[0];
+  const settings = useScheduledHarnessSettings(
+    targetAgent ?? undefined,
+    catalogHost,
+    effectiveExecutionMode === "cloud",
+    modelOverride,
+    open,
+  );
+
+  function changeModel(value: string) {
+    setModelOverride(value);
+    if (!settings.effortsForModel(value).some((option) => option.value === reasoningEffort)) {
+      setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
+    }
+  }
+
+  function resetOverrides() {
+    setModelOverride("");
+    setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
+  }
 
   async function handleSubmit(event: FormEvent): Promise<void> {
     event.preventDefault();
     setError(null);
     const nextHostType: "external" | "managed" =
       effectiveExecutionMode === "cloud" ? "managed" : "external";
-    const trimmedHostId = hostId.trim();
     const trimmedWorkspace = workspace.trim();
     // Omit host_id/workspace unless changing host or switching cross-harness so
     // the backend keeps same-harness model/effort updates strictly in place.
     const includeHostOverrides = isCrossHarness && nextHostType === "external";
-    const resolvedHostId =
-      trimmedHostId || bot.default_host_id || onlineHosts[0]?.host_id || undefined;
+    const resolvedHostId = catalogHost?.host_id ?? bot.default_host_id ?? undefined;
     const resolvedWorkspace = trimmedWorkspace || bot.default_workspace || undefined;
 
     try {
@@ -260,7 +265,10 @@ export function BotRuntimeSwitchDialog({
               <span className="text-xs font-medium text-muted-foreground">Target harness</span>
               <OnDemandExecutionPicker
                 value={effectiveExecutionMode}
-                onChange={setExecutionMode}
+                onChange={(mode) => {
+                  setExecutionMode(mode);
+                  resetOverrides();
+                }}
                 eligibility={eligibility}
                 testIdPrefix="bot-runtime-switch"
               />
@@ -270,7 +278,7 @@ export function BotRuntimeSwitchDialog({
               value={resolvedAgentId || undefined}
               onValueChange={(value) => {
                 setPickedAgentId(value);
-                setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
+                resetOverrides();
               }}
             >
               <SelectTrigger className="w-full" data-testid="bot-runtime-switch-harness-select">
@@ -290,15 +298,15 @@ export function BotRuntimeSwitchDialog({
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex flex-col gap-1.5">
+            <div className="flex min-w-0 flex-col gap-1.5">
               <span className="text-xs font-medium text-muted-foreground">Model override</span>
-              <Input
+              <BotModelPicker
                 value={modelOverride}
-                onChange={(e) => setModelOverride(e.target.value)}
-                placeholder="Harness default"
-                data-testid="bot-runtime-switch-model-input"
+                onChange={changeModel}
+                models={settings.models}
+                message={settings.blockedReason ?? settings.catalogMessage}
               />
-            </label>
+            </div>
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted-foreground">Reasoning effort</span>
               <Select value={reasoningEffort} onValueChange={setReasoningEffort}>
@@ -307,7 +315,7 @@ export function BotRuntimeSwitchDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value={DEFAULT_EFFORT_SENTINEL}>Default</SelectItem>
-                  {effortOptions.map((option) => (
+                  {settings.efforts.map((option) => (
                     <SelectItem key={option.value} value={option.value}>
                       {option.label}
                     </SelectItem>
@@ -360,7 +368,13 @@ export function BotRuntimeSwitchDialog({
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-muted-foreground">Host</span>
-                <Select value={hostId || undefined} onValueChange={setHostId}>
+                <Select
+                  value={catalogHost?.host_id}
+                  onValueChange={(id) => {
+                    setHostId(id);
+                    resetOverrides();
+                  }}
+                >
                   <SelectTrigger className="w-full" data-testid="bot-runtime-switch-host-select">
                     <SelectValue placeholder="Default host" />
                   </SelectTrigger>

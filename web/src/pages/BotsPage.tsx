@@ -825,14 +825,18 @@ export function BotsPage() {
 
       {/* Dialogs */}
       <CreateBotDialog open={createDialogOpen} onOpenChange={setCreateDialogOpen} />
-      <BotRuntimeSwitchDialog
-        bot={bot}
-        open={switchDialogOpen}
-        onOpenChange={setSwitchDialogOpen}
-        onSwitched={(result) => {
-          setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: result.session_id }));
-        }}
-      />
+      {switchDialogOpen && (
+        <BotRuntimeSwitchDialog
+          bot={bot}
+          key={bot.id}
+          homeHostId={homeSession?.host_id}
+          open
+          onOpenChange={setSwitchDialogOpen}
+          onSwitched={(result) => {
+            setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: result.session_id }));
+          }}
+        />
+      )}
       <BotMessageDialog
         bot={bot}
         open={messageDialogOpen}
