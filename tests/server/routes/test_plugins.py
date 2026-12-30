@@ -186,3 +186,23 @@ async def test_disconnect_after_sending_fails_fast() -> None:
         await asyncio.wait_for(task, 2)  # well under the 15s timeout
     assert exc_info.value.status_code == 502
     assert conn.pending_plugins == {}
+
+
+@pytest.mark.parametrize("harness", ["codex", "antigravity", "hermes"])
+async def test_runtime_plugin_inventory(plugins_app, harness: str) -> None:
+    app, registry, _ = plugins_app
+    conn = _register(registry, CAP_PLUGINS)
+    async with _client(app) as client:
+        task = asyncio.create_task(
+            client.get(_URL, params={"harness": harness}, headers={"x-test-user": "owner"})
+        )
+        frame = await sent_to_host(conn, task)
+        assert isinstance(frame, HostPluginsFrame)
+        assert frame.harness == harness
+        result = HostPluginsResultFrame(
+            frame.request_id, "ok", plugins=[{**_PLUGINS[0], "harness": harness}]
+        )
+        conn.pending_plugins[frame.request_id].set_result(result)
+        response = await task
+    assert response.status_code == 200
+    assert response.json()["plugins"][0]["harness"] == harness

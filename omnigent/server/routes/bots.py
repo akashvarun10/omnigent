@@ -13,7 +13,7 @@ import logging
 import re
 import time
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -56,11 +56,14 @@ from omnigent.server.routes._session_create_validation import (
 )
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
 from omnigent.server.schemas import (
+    MAX_MCP_REGISTRY_SERVICES,
     USER_SESSION_TITLE_MAX_CHARS,
+    McpRegistryServiceId,
     ProjectSessionCreateRequest,
     SessionCreateInput,
     SessionCreateRequest,
     SessionEventInput,
+    SessionGitOptions,
     SessionStartupInput,
 )
 from omnigent.server.session_handoff import (
@@ -157,6 +160,14 @@ class BotUpdateRequest(BaseModel):
     default_host_type: Literal["external", "managed"] | None = None
     default_sandbox_provider: str | None = None
     default_workspace: str | None = None
+    preferred_skills: list[Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.:/-]{1,128}$")]] | None = (
+        Field(default=None, max_length=40)
+    )
+    mcp_registry_services: list[McpRegistryServiceId] | None = Field(
+        default=None, max_length=MAX_MCP_REGISTRY_SERVICES
+    )
+    fallback_agent_id: str | None = None
+    fallback_model: str | None = Field(default=None, max_length=256)
     linked_project_ids: list[str] | None = Field(default=None, max_length=MAX_LINKED_PROJECT_IDS)
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int | None = Field(default=None, ge=0, le=10)
@@ -224,6 +235,7 @@ class BotMessageRequest(BaseModel):
     expected_output: str | None = Field(default=None, max_length=4_000)
     project_id: str | None = None
     context_mode: Literal["none", "status", "transcript"] | None = "none"
+    isolated_worktree: bool = False
     create_topic_thread: bool = False
 
 
@@ -487,16 +499,25 @@ def _build_session_create_input(
     workspace: str | None = None,
     project_id: str | None = None,
     initial_input: SessionStartupInput | None = None,
+    isolated_worktree: bool = False,
+    mcp_registry_services: list[str] | None = None,
 ) -> SessionCreateInput:
     """Build a validated session-create request respecting external/managed host rules."""
     create_kwargs: dict[str, Any] = {
         "agent_id": agent_id,
         "title": title,
         "parent_session_id": None,
+        "mcp_registry_services": mcp_registry_services or [],
         "host_type": host_type,
         "model_override": model_override,
         "reasoning_effort": reasoning_effort,
     }
+    if isolated_worktree:
+        if not host_id or not workspace or host_type != "external":
+            raise OmnigentError(
+                "An isolated task needs a connected Git workspace.", code=ErrorCode.INVALID_INPUT
+            )
+        create_kwargs["git"] = SessionGitOptions(branch_name=f"bot-task-{uuid.uuid4().hex[:12]}")
     if host_id:
         create_kwargs["host_id"] = host_id
     if workspace:
@@ -932,6 +953,7 @@ def create_bots_router(
         user_id: str | None,
         bot: BotRecord,
         *,
+        isolated_worktree: bool = False,
         thread_kind: Literal["home", "topic", "worker"],
         agent_id: str | None = None,
         model_override: str | None = None,
@@ -983,6 +1005,8 @@ def create_bots_router(
                     or await _default_bot_workspace(user_id, bot, effective_host_id, project_id)
                 )
         create_body = _build_session_create_input(
+            isolated_worktree=isolated_worktree,
+            mcp_registry_services=bot.mcp_registry_services,
             agent_id=resolved_agent_id,
             title=title or bot.name,
             host_type=effective_host_type,
@@ -1020,6 +1044,7 @@ def create_bots_router(
         user_id: str | None,
         bot: BotRecord,
         *,
+        isolated_worktree: bool = False,
         create_topic_thread: bool = False,
         title: str | None = None,
         fallback_agent_id: str | None = None,
@@ -1047,6 +1072,7 @@ def create_bots_router(
             request,
             user_id,
             bot,
+            isolated_worktree=isolated_worktree,
             thread_kind=thread_kind,
             model_override=bot.default_model,
             reasoning_effort=bot.default_reasoning_effort,
@@ -1092,7 +1118,9 @@ def create_bots_router(
             },
         )
         try:
-            await dispatch(ctx, target_session_id, event_body)
+            result = await dispatch(ctx, target_session_id, event_body)
+            if isinstance(result, dict) and (result.get("rejected") or result.get("denied")):
+                return False, str(result.get("reason") or "The runner declined the task.")
         except OmnigentError as exc:
             if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
                 return False, str(exc)
@@ -1409,6 +1437,23 @@ def create_bots_router(
         ):
             if nullable_field in fields_set:
                 updates[nullable_field] = getattr(body, nullable_field)
+        if body.mcp_registry_services is not None:
+            from omnigent.server.routes.session_mcp_servers import _require_registry_service
+
+            for service_id in body.mcp_registry_services:
+                _require_registry_service(request, service_id, user_id)
+            updates["mcp_registry_services"] = list(dict.fromkeys(body.mcp_registry_services))
+        if body.preferred_skills is not None:
+            updates["preferred_skills"] = list(dict.fromkeys(body.preferred_skills))
+        if "fallback_agent_id" in fields_set:
+            updates["fallback_agent_id"] = (
+                await _validate_target_agent(user_id, body.fallback_agent_id)
+                if body.fallback_agent_id
+                else None
+            )
+            updates["fallback_model"] = body.fallback_model if body.fallback_agent_id else None
+        elif "fallback_model" in fields_set:
+            updates["fallback_model"] = body.fallback_model if existing.fallback_agent_id else None
         if "default_agent_id" in fields_set:
             if body.default_agent_id is None:
                 updates["default_agent_id"] = None
@@ -1611,7 +1656,7 @@ def create_bots_router(
         can_switch_in_place = (
             open_home is not None
             and open_home.agent_id == target_agent_id
-            and harness_for_check != "antigravity-native"
+            and harness_for_check not in ("antigravity-native", "hermes-native")
             and (body.host_type is None or body.host_type == bot.default_host_type)
             and body.host_id is None
             and body.workspace is None
@@ -1894,9 +1939,10 @@ def create_bots_router(
             request,
             user_id,
             target_bot,
-            create_topic_thread=body.create_topic_thread,
+            create_topic_thread=body.create_topic_thread or body.isolated_worktree,
+            isolated_worktree=body.isolated_worktree,
             title=f"{target_bot.name}: {body.task[:48].strip()}"
-            if body.create_topic_thread
+            if body.create_topic_thread or body.isolated_worktree
             else target_bot.name,
         )
 
@@ -2044,15 +2090,15 @@ def create_bots_router(
                 task=task_text,
                 handoff_context=handoff_context,
             )
-            delivered, failure_reason = await _dispatch_bot_envelope(
-                request,
-                user_id,
-                target_session_id,
-                envelope,
-                exchange_id=exchange_id,
-            )
-            status: Literal["delivered", "runner_unavailable"] = (
-                "delivered" if delivered else "runner_unavailable"
+            # Existing API clients omit the flag and expect immediate dispatch.
+            send = "send_immediately" not in body.model_fields_set or body.send_immediately
+            delivered, failure_reason = False, None
+            if send:
+                delivered, failure_reason = await _dispatch_bot_envelope(
+                    request, user_id, target_session_id, envelope, exchange_id=exchange_id
+                )
+            status: Literal["queued", "delivered", "runner_unavailable"] = (
+                "queued" if not send else "delivered" if delivered else "runner_unavailable"
             )
             exchange = _exchange_record(
                 exchange_id=exchange_id,
@@ -2083,8 +2129,8 @@ def create_bots_router(
                 "handoff_prompt": envelope,
                 "exchange": saved_exchange.model_dump(),
             }
-            if not delivered:
-                result["message"] = "Attach a host or sandbox to this bot to deliver the message."
+            if send and not delivered:
+                result["message"] = failure_reason or "Connect a host to deliver the message."
             return result
 
         # direction == "bot_to_session"

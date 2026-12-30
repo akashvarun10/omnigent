@@ -547,6 +547,8 @@ export function nativeAgentHasModelSettings(
   return (
     nativeAgentHasCapability(agent, "modelPicker") ||
     nativeAgentHasCapability(agent, "devinMode") ||
-    nativeCodingAgentForAvailableAgent(agent)?.harness === "codex-native"
+    ["codex-native", "antigravity-native", "hermes-native"].includes(
+      nativeCodingAgentForAvailableAgent(agent)?.harness ?? "",
+    )
   );
 }

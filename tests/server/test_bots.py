@@ -815,6 +815,18 @@ async def test_handoff_auth_and_directions(bots_env: dict[str, Any]) -> None:
         )
         assert s2b.status_code == 201
         assert s2b.json()["status"] == "runner_unavailable"
+        dispatch = AsyncMock(return_value={"rejected": True, "reason": "Declined"})
+        app.state.session_event_dispatch = dispatch
+        handoff_url = f"/v1/bots/{PRIMARY_BOT_ID}/handoff-session"
+        payload = {"direction": "session_to_bot", "source_session_id": src_id}
+        draft = await client.post(
+            handoff_url, headers=_OWNER_HEADERS, json={**payload, "send_immediately": False}
+        )
+        assert draft.json()["status"] == "queued"
+        dispatch.assert_not_awaited()
+        rejected = await client.post(handoff_url, headers=_OWNER_HEADERS, json=payload)
+        assert rejected.json()["delivered"] is False
+        assert rejected.json()["message"] == "Declined"
         assert "Investigate token clock skew." in s2b.json()["handoff_prompt"]
     finally:
         app.state.session_event_dispatch = original_dispatch
@@ -1148,3 +1160,46 @@ def test_external_host_id_and_workspace_preserved_for_bot_sessions() -> None:
     assert req.host_id == "host_abc123"
     assert req.workspace == "/Users/example/project"
     assert req.sandbox_provider is None
+
+
+async def test_bot_capability_profile(bots_env: dict[str, Any]) -> None:
+    client = bots_env["client"]
+    agent = await create_test_agent(client, name="backup", user=_OWNER)
+    url = f"/v1/bots/{PRIMARY_BOT_ID}"
+    settings = {
+        "fallback_agent_id": agent["id"],
+        "fallback_model": "small",
+        "preferred_skills": ["review"],
+    }
+    response = await client.patch(url, headers=_OWNER_HEADERS, json=settings)
+    assert response.status_code == 200, response.text
+    record = (await client.get(url, headers=_OWNER_HEADERS)).json()["bot"]
+    assert all(record[key] == value for key, value in settings.items())
+    assert record["default_agent_id"] != agent["id"]
+    denied = await client.patch(
+        url, headers=_OWNER_HEADERS, json={"mcp_registry_services": ["unknown"]}
+    )
+    assert denied.status_code == 403
+    cleared = await client.patch(url, headers=_OWNER_HEADERS, json={"fallback_agent_id": None})
+    assert cleared.json()["fallback_model"] is None
+
+
+def test_parallel_tasks_require_bound_worktrees() -> None:
+    from omnigent.server.routes.bots import _build_session_create_input
+
+    def build(host: str | None) -> Any:
+        return _build_session_create_input(
+            agent_id="agent",
+            host_type="external",
+            host_id=host,
+            workspace="/repo" if host else None,
+            title="task",
+            isolated_worktree=True,
+            mcp_registry_services=["docs"],
+        )
+
+    with pytest.raises(OmnigentError, match="connected Git workspace"):
+        build(None)
+    first = build("host")
+    assert first.git.branch_name != build("host").git.branch_name
+    assert first.mcp_registry_services == ["docs"]

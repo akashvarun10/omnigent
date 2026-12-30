@@ -87,3 +87,74 @@ def discover_plugins() -> list[dict[str, object]]:
         if len(plugins) >= MAX_PLUGINS:
             break
     return plugins
+
+
+def discover_runtime_plugins(harness: str) -> list[dict[str, object]]:
+    """Read host configuration only. Never execute plugin commands or return their settings."""
+    import json
+    import subprocess
+    import tomllib
+
+    rows: list[dict[str, object]] = []
+
+    def add(name: object, enabled: bool, market: object = "", version: object = None) -> None:
+        label = _text(name, MAX_PLUGIN_NAME)
+        if not label or len(rows) >= MAX_PLUGINS:
+            return
+        source = _text(market, MAX_PLUGIN_NAME) or ""
+        rows.append(
+            {
+                "id": _plugin_asset_id(f"{harness}:{label}@{source}", "plugin"),
+                "name": label,
+                "harness": harness,
+                "enabled": enabled,
+                "marketplace": source,
+                "version": _text(version, MAX_PLUGIN_NAME),
+                "skills": [],
+                "mcp_servers": [],
+                "has_hooks": False,
+                "has_commands": False,
+            }
+        )
+
+    if harness == "claude":
+        return discover_plugins()
+    if harness == "codex":
+        from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+        path = _codex_home_config_source_from_env() / "config.toml"
+        if path.is_file():
+            plugins = tomllib.loads(path.read_text(encoding="utf-8")).get("plugins", {})
+            for key, config in plugins.items():
+                name, _, market = key.partition("@")
+                if isinstance(config, dict) and isinstance(config.get("enabled"), bool):
+                    add(name, config["enabled"], market)
+    elif harness == "antigravity":
+        root = Path.home() / ".gemini" / "config" / "plugins"
+        for directory in sorted(root.iterdir()) if root.is_dir() else []:
+            enabled = (directory / "plugin.json").is_file()
+            manifest = _read_json(
+                directory / ("plugin.json" if enabled else "plugin.json.disabled")
+            )
+            if manifest is not None:
+                add(directory.name, enabled, version=manifest.get("version"))
+    elif harness == "hermes":
+        from omnigent.harnesses.hermes_native.main import resolve_hermes_executable
+
+        output = subprocess.run(
+            [resolve_hermes_executable(), "plugins", "list", "--json"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=8,
+            stdin=subprocess.DEVNULL,
+        )
+        items = json.loads(output.stdout)
+        if not isinstance(items, list):
+            raise ValueError("Invalid Hermes plugin inventory")
+        for item in items:
+            if isinstance(item, dict) and item.get("status") in ("enabled", "disabled"):
+                add(item.get("name"), item["status"] == "enabled", version=item.get("version"))
+    else:
+        raise ValueError("Unsupported plugin runtime")
+    return rows

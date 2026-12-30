@@ -43,7 +43,7 @@ function exchangeHeadline(exchange: BotExchangeRecord): string {
   if (exchange.kind === "bot_to_project") {
     return `${exchange.source_bot_name ?? "Bot"} → ${exchange.project_name ?? "Project"}`;
   }
-  return exchange.kind.replace(/_/g, " ");
+  return String(exchange.kind).replace(/_/g, " ");
 }
 
 function ExchangeIcon({ kind }: { kind: BotExchangeRecord["kind"] }) {

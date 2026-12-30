@@ -34,6 +34,10 @@ export interface BotRecord {
   default_workspace: string | null;
   home_session_id: string | null;
   thread_session_ids: string[];
+  preferred_skills?: string[];
+  mcp_registry_services?: string[];
+  fallback_agent_id?: string | null;
+  fallback_model?: string | null;
   linked_project_ids: string[];
   allowed_peer_bot_ids: string[] | null;
   max_hop_depth: number;
@@ -228,6 +232,10 @@ export interface UpdateBotPayload {
   default_host_type?: "external" | "managed" | null;
   default_sandbox_provider?: string | null;
   default_workspace?: string | null;
+  preferred_skills?: string[];
+  mcp_registry_services?: string[];
+  fallback_agent_id?: string | null;
+  fallback_model?: string | null;
   linked_project_ids?: string[] | null;
   allowed_peer_bot_ids?: string[] | null;
   max_hop_depth?: number | null;
@@ -281,6 +289,7 @@ export interface SwitchBotRuntimeResult {
 }
 
 export interface MessageBotPayload {
+  isolated_worktree?: boolean;
   task: string;
   constraints?: string | string[] | null;
   expected_output?: string | null;
@@ -321,7 +330,7 @@ export interface HandoffBotSessionResult {
   session?: BotSessionSummary;
   session_id: string;
   delivered?: boolean;
-  status?: "delivered" | "runner_unavailable";
+  status?: "queued" | "delivered" | "runner_unavailable";
   handoff_prompt: string;
   exchange: BotExchangeRecord;
   message?: string;
@@ -503,10 +512,7 @@ export async function listBotExchanges(
 }
 
 export async function getSharedBotProfile(signal?: AbortSignal): Promise<BotCuratedMemoryState> {
-  const res = await authenticatedFetch(
-    "/v1/bots/shared-profile",
-    signal ? { signal } : undefined,
-  );
+  const res = await authenticatedFetch("/v1/bots/shared-profile", signal ? { signal } : undefined);
   return readJsonOrThrow<BotCuratedMemoryState>(res);
 }
 
@@ -548,14 +554,11 @@ export async function refreshBotSnapshot(
   botId: string,
   sessionId?: string | null,
 ): Promise<RefreshBotSnapshotResult> {
-  const res = await authenticatedFetch(
-    `/v1/bots/${encodeURIComponent(botId)}/snapshot/refresh`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
-    },
-  );
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/snapshot/refresh`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
+  });
   return readJsonOrThrow<RefreshBotSnapshotResult>(res);
 }
 

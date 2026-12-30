@@ -403,6 +403,11 @@ def build_bot_system_instructions(
     identity_lines.append(f"Max Hop Depth: {min(bot.max_hop_depth, MAX_BOT_HOP_DEPTH)}")
     if bot.instructions.strip():
         identity_lines.extend(["", _defang(bot.instructions.strip())])
+    if bot.preferred_skills:
+        identity_lines.append(
+            "Prefer these skills when available and relevant, subject to existing permissions: "
+            + ", ".join(_defang(skill) for skill in bot.preferred_skills)
+        )
     identity_lines.append("</bot_identity>")
 
     sections = ["\n".join(identity_lines)]

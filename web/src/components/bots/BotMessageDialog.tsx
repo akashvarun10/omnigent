@@ -1,3 +1,4 @@
+import { deliverBotInput } from "@/lib/botDelivery";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { AlertTriangleIcon, BotIcon, SendIcon, TerminalIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -67,6 +68,11 @@ export function BotMessageDialog({
 
   // Message Bot state
   const [targetBotId, setTargetBotId] = useState<string>("");
+  const [additional, setAdditional] = useState<string[]>([]);
+  const [reports, setReports] = useState<
+    { id: string; name: string; session?: string; status: string }[]
+  >([]);
+  const [sending, setSending] = useState(false);
   const [messageTask, setMessageTask] = useState("");
   const [constraints, setConstraints] = useState("");
   const [expectedOutput, setExpectedOutput] = useState("");
@@ -111,6 +117,9 @@ export function BotMessageDialog({
   ]);
 
   const resolvedTargetBotId = targetBotId || initialTargetBotId || peerBots[0]?.id || "";
+  const targets = peerBots.filter(
+    (peer) => peer.id === resolvedTargetBotId || additional.includes(peer.id),
+  );
   const resolvedWorkerAgentId = workerAgentId || selectableAgents[0]?.id || "";
   const selectedWorkerAgent = useMemo<AvailableAgent | null>(
     () => selectableAgents.find((agent) => agent.id === resolvedWorkerAgentId) ?? null,
@@ -122,6 +131,15 @@ export function BotMessageDialog({
     setMessageError(null);
     setRunnerUnavailableNotice(null);
 
+    if (reports.length) {
+      if (!sending) {
+        setReports([]);
+        setAdditional([]);
+        setMessageTask("");
+        onOpenChange(false);
+      }
+      return;
+    }
     if (!resolvedTargetBotId) {
       setMessageError("Select a peer bot to message.");
       return;
@@ -132,20 +150,47 @@ export function BotMessageDialog({
       return;
     }
 
+    if (sending) return;
+    setSending(true);
+    setReports([]);
     try {
-      const result = await messageMutation.mutateAsync({
-        targetBotId: resolvedTargetBotId,
-        sourceBotId: bot.id,
-        payload: {
-          task: trimmedTask,
-          constraints: constraints.trim() || null,
-          expected_output: expectedOutput.trim() || null,
-          project_id: messageProjectId !== NO_PROJECT_SENTINEL ? messageProjectId : null,
-          context_mode: messageContextMode,
-          create_topic_thread: createTopicThread,
-        },
-      });
+      const send = (id: string) =>
+        messageMutation.mutateAsync({
+          targetBotId: id,
+          sourceBotId: bot.id,
+          payload: {
+            task: trimmedTask,
+            constraints: constraints.trim() || null,
+            expected_output: expectedOutput.trim() || null,
+            project_id: messageProjectId !== NO_PROJECT_SENTINEL ? messageProjectId : null,
+            context_mode: messageContextMode,
+            create_topic_thread: createTopicThread,
+            isolated_worktree: targets.length > 1,
+          },
+        });
 
+      if (targets.length > 1) {
+        setReports(targets.map((peer) => ({ id: peer.id, name: peer.name, status: "Sending…" })));
+        await Promise.all(
+          targets.map(async (peer) => {
+            let status: string;
+            let session: string | undefined;
+            try {
+              const result = await send(peer.id);
+              status = result.delivered ? "Delivered" : result.message || "Delivery failed";
+              session = result.target_session_id;
+            } catch (e) {
+              status = e instanceof Error ? e.message : "Delivery failed";
+            }
+            setReports((rows) =>
+              rows.map((row) => (row.id === peer.id ? { ...row, status, session } : row)),
+            );
+          }),
+        );
+        onSent?.();
+        return;
+      }
+      const result = await send(resolvedTargetBotId);
       if (result.status === "runner_unavailable" || !result.delivered) {
         setRunnerUnavailableNotice(
           result.message?.trim() || "Attach a host or sandbox to this bot to deliver the message.",
@@ -156,6 +201,7 @@ export function BotMessageDialog({
 
       const targetName =
         peerBots.find((candidate) => candidate.id === resolvedTargetBotId)?.name ?? "peer bot";
+      setAdditional([]);
       toast.success(`Sent task to ${targetName}`);
       setMessageTask("");
       setConstraints("");
@@ -171,6 +217,8 @@ export function BotMessageDialog({
         return;
       }
       setMessageError(err instanceof Error ? err.message : "Could not send message.");
+    } finally {
+      setSending(false);
     }
   }
 
@@ -189,6 +237,10 @@ export function BotMessageDialog({
         botId: bot.id,
         payload: {
           direction: "bot_to_session",
+          send_immediately: bot.default_host_type === "managed",
+          ...(selectedWorkerAgent?.id !== bot.default_agent_id
+            ? { model_override: null, reasoning_effort: null }
+            : {}),
           agent_id: selectedWorkerAgent?.id ?? null,
           task: trimmedTask,
           workspace: workerWorkspace.trim() || null,
@@ -200,7 +252,15 @@ export function BotMessageDialog({
 
       setSpawnedSessionId(result.session_id);
       setWorkerTask("");
-      toast.success("Spawned coding worker session");
+      try {
+        if (bot.default_host_type !== "managed" && result.session) {
+          await deliverBotInput(result.session_id, result.session, result.handoff_prompt);
+        }
+        toast.success("Spawned coding worker session");
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : "Worker handoff incomplete.");
+      }
+
       onSent?.();
       onOpenChange(false);
       navigate(`/c/${result.session_id}`);
@@ -210,8 +270,20 @@ export function BotMessageDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent data-testid="bot-message-dialog" className="sm:max-w-lg">
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!sending) {
+          setAdditional([]);
+          setReports([]);
+          onOpenChange(next);
+        }
+      }}
+    >
+      <DialogContent
+        data-testid="bot-message-dialog"
+        className="max-h-[90dvh] overflow-y-auto sm:max-w-lg"
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <SendIcon aria-hidden="true" className="size-4 text-muted-foreground" />
@@ -247,7 +319,13 @@ export function BotMessageDialog({
                     No other bots exist yet. Create a specialist bot first to delegate between bots.
                   </p>
                 ) : (
-                  <Select value={resolvedTargetBotId} onValueChange={setTargetBotId}>
+                  <Select
+                    value={resolvedTargetBotId}
+                    onValueChange={(id) => {
+                      setTargetBotId(id);
+                      setAdditional([]);
+                    }}
+                  >
                     <SelectTrigger className="w-full" data-testid="bot-message-target-select">
                       <SelectValue placeholder="Choose a peer bot" />
                     </SelectTrigger>
@@ -277,6 +355,59 @@ export function BotMessageDialog({
                 )}
               </div>
 
+              {peerBots.length > 1 && (
+                <details className="rounded-lg border p-3 text-xs">
+                  <summary className="cursor-pointer">
+                    Add parallel specialists ({targets.length} selected)
+                  </summary>
+                  <p className="my-2 text-muted-foreground">
+                    Each selected bot receives the same task in a new Git worktree on its own local
+                    host. Branches stay separate. Choose up to four bots.
+                  </p>
+                  {peerBots
+                    .filter((peer) => peer.id !== resolvedTargetBotId)
+                    .map((peer) => (
+                      <label key={peer.id} className="flex gap-2 py-1">
+                        <input
+                          type="checkbox"
+                          disabled={
+                            sending || (!additional.includes(peer.id) && targets.length >= 4)
+                          }
+                          checked={additional.includes(peer.id)}
+                          onChange={(e) =>
+                            setAdditional(
+                              e.target.checked
+                                ? [...additional, peer.id]
+                                : additional.filter((id) => id !== peer.id),
+                            )
+                          }
+                        />
+                        {peer.name}
+                      </label>
+                    ))}
+                </details>
+              )}
+              {reports.length > 0 && (
+                <div aria-live="polite" className="text-xs">
+                  {reports.map((r) => (
+                    <div key={r.id} className="flex items-center justify-between gap-2 py-1">
+                      <span>
+                        {r.name} · {r.status}
+                      </span>
+                      {r.session && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          type="button"
+                          onClick={() => navigate("/c/" + r.session)}
+                        >
+                          Open thread
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-muted-foreground">Task</span>
                 <Textarea
@@ -390,17 +521,21 @@ export function BotMessageDialog({
                   type="button"
                   variant="outline"
                   onClick={() => onOpenChange(false)}
-                  disabled={messageMutation.isPending}
+                  disabled={sending}
                 >
                   Cancel
                 </Button>
                 <Button
                   type="submit"
-                  disabled={peerBots.length === 0}
-                  loading={messageMutation.isPending}
+                  disabled={peerBots.length === 0 || sending}
+                  loading={sending}
                   data-testid="bot-message-submit"
                 >
-                  Send to bot
+                  {reports.length
+                    ? "Done"
+                    : targets.length > 1
+                      ? "Send to " + targets.length + " bots"
+                      : "Send to bot"}
                 </Button>
               </DialogFooter>
             </form>

@@ -80,6 +80,7 @@ import {
   SANDBOX_WORKSPACE_LENGTH_MESSAGE,
   splitSandboxWorkspace,
 } from "@/lib/sandboxRepositories";
+import { saveBotDraft } from "@/lib/botDelivery";
 import { setSessionDraft } from "@/lib/sessionDrafts";
 import { conversationRowFromSession, insertCreatedRowIntoCaches } from "@/lib/sessionListCache";
 import {
@@ -352,7 +353,7 @@ function HandoffSessionForm({
         display_name: sourceAgent.name,
         harness: sourceAgent.harness ?? null,
         description: null,
-        source: "server",
+        skills: [],
       };
     }
     return null;
@@ -836,8 +837,11 @@ function HandoffSessionForm({
           send_immediately: sendImmediately,
         },
       });
-      if (result.status === "runner_unavailable") {
-        toast.info(`Handed off to ${selectedBot.name}. Connect its runner to deliver the turn.`);
+      if (result.status === "runner_unavailable" || result.status === "queued") {
+        saveBotDraft(result.session_id, result.handoff_prompt);
+        if (result.status === "runner_unavailable") {
+          toast.error("Handoff saved as a draft.", { description: result.message });
+        }
       }
       onClose();
       navigate(`/bots/${encodeURIComponent(selectedBot.slug)}`);
@@ -932,7 +936,7 @@ function HandoffSessionForm({
 
       // The server can wait for a connecting runner only after launch binds its ID.
       try {
-        if (isCodingSource && !sandboxSelected && selectedHostId) {
+        if (isCodingSource && !sandboxSelected && selectedHostId && !result.session.runnerId) {
           const trimmedBranch = branchName.trim();
           addRecent(workspaceTrimmed);
           const launchPath = recreateSourceWorktree ? workspaceTrimmed : effectiveWorkspace;

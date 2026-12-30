@@ -112,6 +112,10 @@ _UPDATABLE_BOT_FIELDS = frozenset(
         "instructions",
         "default_agent_id",
         "default_harness",
+        "preferred_skills",
+        "mcp_registry_services",
+        "fallback_agent_id",
+        "fallback_model",
         "default_model",
         "default_reasoning_effort",
         "execution_mode",
@@ -153,6 +157,10 @@ class BotRecord(BaseModel):
     default_workspace: str | None = None
     home_session_id: str | None = None
     thread_session_ids: list[str] = Field(default_factory=list)
+    preferred_skills: list[str] = Field(default_factory=list)
+    mcp_registry_services: list[str] = Field(default_factory=list)
+    fallback_agent_id: str | None = None
+    fallback_model: str | None = None
     linked_project_ids: list[str] = Field(default_factory=list)
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int = Field(default=2, ge=0, le=10)

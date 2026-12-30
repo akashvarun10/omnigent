@@ -8,6 +8,7 @@ import {
   PanelRightCloseIcon,
   PanelRightOpenIcon,
   PlusIcon,
+  PlugIcon,
   SendIcon,
   SendToBackIcon,
   ServerCrashIcon,
@@ -17,6 +18,7 @@ import {
 import { toast } from "sonner";
 import { BotActivityStrip } from "@/components/bots/BotActivityStrip";
 import { BotAvatar, BOT_STATUS_VISUALS } from "@/components/bots/BotAvatar";
+import { BotConnections } from "@/components/bots/BotConnections";
 import { BotInspectorPanel } from "@/components/bots/BotInspectorPanel";
 import { BotMessageDialog } from "@/components/bots/BotMessageDialog";
 import { BotRuntimeSwitchDialog } from "@/components/bots/BotRuntimeSwitchDialog";
@@ -52,7 +54,7 @@ import { useDocumentTitle } from "@/lib/documentTitle";
 import { isNativeWrapper } from "@/lib/nativeCodingAgents";
 import { useNavigate, useParams } from "@/lib/routing";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
-import { launchRunner, postEvent } from "@/lib/sessionsApi";
+import { deliverBotInput } from "@/lib/botDelivery";
 import type { Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -407,6 +409,7 @@ export function BotsPage() {
   const [selectedSessionByBot, setSelectedSessionByBot] = useState<Record<string, string>>({});
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [switchDialogOpen, setSwitchDialogOpen] = useState(false);
   const [messageDialogOpen, setMessageDialogOpen] = useState(false);
   const [messageInitialTarget, setMessageInitialTarget] = useState<string | undefined>(undefined);
@@ -476,38 +479,10 @@ export function BotsPage() {
         });
         setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: result.session_id }));
 
-        if (result.session.host_id && !result.session.runner_id) {
-          try {
-            await launchRunner(
-              result.session.host_id,
-              result.session_id,
-              result.session.workspace ?? undefined,
-            );
-          } catch (launchErr) {
-            toast.error("Couldn't start the runner for this bot thread.", {
-              description: launchErr instanceof Error ? launchErr.message : undefined,
-            });
-          }
-        }
-
-        if (options.prompt) {
-          try {
-            await postEvent(
-              result.session_id,
-              {
-                type: "message",
-                data: { role: "user", content: [{ type: "input_text", text: options.prompt }] },
-              },
-              { holdWhenHostOffline: true },
-            );
-          } catch (postErr) {
-            toast.error("Created the chat, but couldn't deliver your opening message.", {
-              description: postErr instanceof Error ? postErr.message : undefined,
-            });
-          }
-        }
+        await deliverBotInput(result.session_id, result.session, options.prompt);
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Couldn't start a session for this bot.";
+        const message =
+          err instanceof Error ? err.message : "Couldn't start a session for this bot.";
         setStartError(message);
         toast.error(message);
       } finally {
@@ -697,7 +672,9 @@ export function BotsPage() {
                     })
                     .catch((err: unknown) => {
                       toast.error(
-                        err instanceof Error ? err.message : "Failed to update session memory lock.",
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to update session memory lock.",
                       );
                     });
                 }}
@@ -739,6 +716,16 @@ export function BotsPage() {
             >
               <SendToBackIcon aria-hidden="true" className="size-3.5" />
               <span className="hidden md:inline">Delegate</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label="Connections"
+              className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+              onClick={() => setConnectionsOpen(true)}
+            >
+              <PlugIcon className="size-3.5" />
+              <span className="hidden lg:inline">Connections</span>
             </Button>
             <Button
               type="button"
@@ -825,6 +812,14 @@ export function BotsPage() {
 
       {/* Dialogs */}
       <CreateBotDialog open={createDialogOpen} onOpenChange={setCreateDialogOpen} />
+      {connectionsOpen && (
+        <BotConnections
+          key={bot.id}
+          bot={bot}
+          home={homeSession}
+          close={() => setConnectionsOpen(false)}
+        />
+      )}
       {switchDialogOpen && (
         <BotRuntimeSwitchDialog
           bot={bot}

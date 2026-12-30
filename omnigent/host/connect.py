@@ -5110,10 +5110,10 @@ class HostProcess:
 
     def _handle_plugins(self, frame: HostPluginsFrame) -> HostPluginsResultFrame:
         """Read installed plugin metadata off the event loop."""
-        from omnigent.host.plugins import discover_plugins
+        from omnigent.host.plugins import discover_runtime_plugins
 
         try:
-            plugins = discover_plugins()
+            plugins = discover_runtime_plugins(frame.harness)
         except Exception:  # noqa: BLE001 — do not log host file contents
             return HostPluginsResultFrame(
                 request_id=frame.request_id, status="failed", error="plugin inventory failed"
@@ -5408,6 +5408,37 @@ class HostProcess:
         """
         harness = canonicalize_harness(frame.harness) or frame.harness
         with_source = functools.partial(_with_model_configuration_source, harness=harness)
+        if harness in ("antigravity-native", "hermes-native"):
+            from omnigent.host.bot_catalogs import agy_models, hermes_models
+
+            probe = agy_models if harness == "antigravity-native" else hermes_models
+            try:
+                choices = await asyncio.to_thread(probe)
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                subprocess.SubprocessError,
+                click.ClickException,
+            ):
+                # CLI errors may include provider details. Never forward raw output.
+                choices = {}
+            if not choices:
+                command = "agy models" if harness == "antigravity-native" else "hermes model"
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error=f"Check installation and sign-in with {command} on the host.",
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                models=with_source(
+                    [{"id": key, "displayName": name} for key, name in choices.items()]
+                ),
+                routable_models=list(choices),
+            )
+
         if harness == "codex-native":
             # Harness-truth lane: every launch shape is answered from the
             # shared catalog, probed from the configured Codex binary itself.
