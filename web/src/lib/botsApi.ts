@@ -57,6 +57,7 @@ export interface BotSummary extends BotRecord {
 }
 
 export interface BotSessionSummary {
+  runner_id?: string | null;
   id: string;
   title: string | null;
   archived?: boolean;
