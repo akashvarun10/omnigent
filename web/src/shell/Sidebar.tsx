@@ -2421,9 +2421,7 @@ function BotsSidebarRoster({
             const subtitle =
               bot.status !== "idle"
                 ? BOT_STATUS_VISUALS[bot.status].label
-                : bot.is_primary
-                  ? "Chief of Staff"
-                  : (bot.resolved_harness ?? bot.default_harness ?? bot.title);
+                : bot.title?.trim() || (bot.is_primary ? "Chief of Staff" : "Bot");
             return (
               <Link
                 key={bot.id}
