@@ -409,7 +409,9 @@ export function BotsPage() {
   const bot = detail?.bot ?? resolvedBotSummary;
   useDocumentTitle(bot ? `${bot.name} · Bots` : "Bots");
 
-  const [selectedSessionByBot, setSelectedSessionByBot] = useState<Record<string, string>>({});
+  const [selectedSessionByBot, setSelectedSessionByBot] = useState<
+    Record<string, string | undefined>
+  >({});
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
@@ -480,7 +482,10 @@ export function BotsPage() {
               : {}),
           },
         });
-        setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: result.session_id }));
+        setSelectedSessionByBot((prev) => ({
+          ...prev,
+          [bot.id]: options.createTopicThread ? result.session_id : undefined,
+        }));
 
         await deliverBotInput(result.session_id, result.session, options.prompt);
       } catch (err) {
@@ -536,6 +541,13 @@ export function BotsPage() {
 
   const threads = detail.threads ?? [];
   const homeSession = detail.home_session;
+  const activeSession =
+    activeSessionId === homeSession?.id
+      ? homeSession
+      : threads.find((thread) => thread.id === activeSessionId);
+  const differentAgent = Boolean(
+    homeSession?.agent_id && bot.default_agent_id && homeSession.agent_id !== bot.default_agent_id,
+  );
   const recentExchanges = detail.recent_exchanges ?? [];
 
   return (
@@ -555,7 +567,7 @@ export function BotsPage() {
               seed={bot.avatar_seed}
               name={bot.name}
               status={bot.status}
-              harness={bot.resolved_harness ?? bot.default_harness}
+              harness={activeSession?.harness ?? bot.resolved_harness ?? bot.default_harness}
               agentName={bot.default_agent_id}
               size={30}
             />
@@ -596,7 +608,7 @@ export function BotsPage() {
                 <DropdownMenuItem
                   onSelect={() => {
                     if (homeSession) {
-                      setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: homeSession.id }));
+                      setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: undefined }));
                     } else {
                       void handleEnsureAndSend({ createTopicThread: false });
                     }
@@ -751,6 +763,20 @@ export function BotsPage() {
           </div>
         </header>
 
+        {differentAgent && activeSessionId === homeSession?.id && (
+          <div
+            role="status"
+            className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/50 bg-muted/40 px-4 py-2 text-sm"
+          >
+            <span className="min-w-0 flex-1 basis-48">
+              Home Chat is still using the previous agent. Switch to apply your saved defaults.
+            </span>
+            <Button size="sm" variant="outline" onClick={() => setSwitchDialogOpen(true)}>
+              Review switch
+            </Button>
+          </div>
+        )}
+
         {/* Heterogeneous activity strip (renders null when empty) */}
         {recentExchanges.length > 0 && (
           <div className="shrink-0 border-b border-border/50 px-4 py-1.5">
@@ -829,11 +855,12 @@ export function BotsPage() {
         <BotRuntimeSwitchDialog
           bot={bot}
           key={bot.id}
+          differentAgent={differentAgent}
           homeHostId={homeSession?.host_id}
           open
           onOpenChange={setSwitchDialogOpen}
-          onSwitched={(result) => {
-            setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: result.session_id }));
+          onSwitched={() => {
+            setSelectedSessionByBot((prev) => ({ ...prev, [bot.id]: undefined }));
           }}
         />
       )}

@@ -6698,9 +6698,18 @@ def register_core_routes(
                                 updated,
                             )
                         )
-                        await asyncio.to_thread(
-                            bot_store.update_bot, owner_id, bot_id, **bot_updates
-                        )
+                        bot = await asyncio.to_thread(bot_store.get_bot, owner_id, bot_id)
+                        if (
+                            bot is not None
+                            and bot.home_session_id == session_id
+                            and (
+                                bot.default_agent_id is None
+                                or bot.default_agent_id == updated.agent_id
+                            )
+                        ):
+                            await asyncio.to_thread(
+                                bot_store.update_bot, owner_id, bot_id, **bot_updates
+                            )
                     except Exception:
                         _logger.warning(
                             "Failed to sync bot %s defaults from session %s",
