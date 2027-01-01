@@ -505,6 +505,28 @@ async def test_live_model_sync_and_switch_runtime(bots_env: dict[str, Any]) -> N
     ).json()["bot"]
     assert bot_after_sess_patch["default_model"] == "claude-opus-4-6"
 
+    # Saving another agent is not a handoff. Keep settings isolated in both directions.
+    saved = await client.patch(
+        f"/v1/bots/{PRIMARY_BOT_ID}",
+        headers=_OWNER_HEADERS,
+        json={
+            "default_agent_id": agent_b["id"],
+            "default_model": "gpt-5",
+            "default_reasoning_effort": "low",
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["resolved_model"] == "claude-opus-4-6"
+    assert saved.json()["resolved_reasoning_effort"] == "high"
+    old_patch = await client.patch(
+        f"/v1/sessions/{home_id}",
+        headers=_OWNER_HEADERS,
+        json={"model_override": "claude-sonnet-4-6", "silent": True},
+    )
+    assert old_patch.status_code == 200
+    detail = (await client.get(f"/v1/bots/{PRIMARY_BOT_ID}", headers=_OWNER_HEADERS)).json()
+    assert detail["bot"]["default_model"] == "gpt-5"
+
     # Cross-harness switch spawns a fresh session with handoff_prompt and HANDOFF_SOURCE_LABEL_KEY.
     cross = await client.post(
         f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",

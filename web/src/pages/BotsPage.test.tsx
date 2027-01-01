@@ -220,6 +220,32 @@ describe("BotsPage", () => {
     });
   });
 
+  it("reviews the saved Pi model while the current home still runs Claude", async () => {
+    jarvisDetail.home_session = {
+      id: "home",
+      title: null,
+      agent_id: "claude",
+      harness: "claude-native",
+      host_id: "mac",
+    };
+    jarvisDetail.bot = {
+      ...jarvisBot,
+      default_agent_id: "pi",
+      default_model: "provider/beta",
+      default_reasoning_effort: "low",
+    };
+    try {
+      renderPage();
+      fireEvent.click(screen.getByRole("button", { name: "Review switch" }));
+      expect(screen.getByTestId("bot-runtime-switch-harness-select")).toHaveTextContent("Pi");
+      expect(screen.getByTestId("bot-runtime-switch-model-select")).toHaveTextContent("Beta");
+      expect(switchRuntime).not.toHaveBeenCalled();
+    } finally {
+      jarvisDetail.home_session = null;
+      jarvisDetail.bot = jarvisBot;
+    }
+  });
+
   it("clears the prior override and submits a searched Pi model by ID", async () => {
     switchRuntime.mockResolvedValue({ switched_in_place: false, session_id: "pi-session" });
     renderPage();

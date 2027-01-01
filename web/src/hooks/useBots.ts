@@ -82,6 +82,8 @@ export function useBot(botId: string | null | undefined) {
     enabled: botsEnabled && Boolean(botId),
     retry: isRetryableRequestError,
     staleTime: 10_000,
+    // A bot can change its own defaults during a chat turn.
+    refetchInterval: 15_000,
   });
 }
 

@@ -842,6 +842,9 @@ def create_bots_router(
             "created_at": conv.created_at,
         }
 
+    def _matches_default_agent(bot: BotRecord, conv: Conversation) -> bool:
+        return bot.default_agent_id is None or bot.default_agent_id == conv.agent_id
+
     def _serialize_bot_summary(
         bot: BotRecord,
         home_conv: Conversation | None,
@@ -850,16 +853,18 @@ def create_bots_router(
         data = bot.model_dump()
         status = _compute_bot_status(home_conv)
         resolved_harness = _resolve_conv_harness(home_conv, bot)
-        resolved_model = (
-            (home_conv.model_override or home_conv.reported_model or bot.default_model)
-            if home_conv is not None
-            else bot.default_model
-        )
-        resolved_effort = (
-            (home_conv.reasoning_effort or bot.default_reasoning_effort)
-            if home_conv is not None
-            else bot.default_reasoning_effort
-        )
+        resolved_model = bot.default_model
+        resolved_effort = bot.default_reasoning_effort
+        if home_conv is not None:
+            if _matches_default_agent(bot, home_conv):
+                resolved_model = (
+                    home_conv.model_override or home_conv.reported_model or resolved_model
+                )
+                resolved_effort = home_conv.reasoning_effort or resolved_effort
+            else:
+                # Older clients may have copied the next agent's override onto this session.
+                resolved_model = home_conv.reported_model or home_conv.model_override
+                resolved_effort = home_conv.reasoning_effort
         data.update(
             {
                 "status": status,
@@ -1516,6 +1521,9 @@ def create_bots_router(
             and updated.home_session_id
             and (model_changed or effort_changed)
         ):
+            home, sessions = await asyncio.to_thread(_collect_bot_sessions, user_id, updated)
+            if home is None or not _matches_default_agent(updated, home):
+                return _serialize_bot_summary(updated, home, sessions)
             conv_kwargs: dict[str, Any] = {}
             if model_changed:
                 if updated.default_model is None:

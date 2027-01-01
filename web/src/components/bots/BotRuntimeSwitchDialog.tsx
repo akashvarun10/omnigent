@@ -42,6 +42,7 @@ const DEFAULT_EFFORT_SENTINEL = "__default__";
 
 export interface BotRuntimeSwitchDialogProps {
   bot: BotSummary;
+  differentAgent?: boolean;
   homeHostId?: string | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -50,6 +51,7 @@ export interface BotRuntimeSwitchDialogProps {
 
 export function BotRuntimeSwitchDialog({
   bot,
+  differentAgent = false,
   homeHostId,
   open,
   onOpenChange,
@@ -63,13 +65,17 @@ export function BotRuntimeSwitchDialog({
   const selectableAgents = useMemo(() => selectableSessionAgents(agents ?? []), [agents]);
 
   const currentHarness = bot.resolved_harness ?? bot.default_harness;
-  const currentModel = bot.resolved_model ?? bot.default_model ?? "";
+  const currentModel = bot.resolved_model ?? (differentAgent ? "" : (bot.default_model ?? ""));
   const currentEffort =
     bot.resolved_reasoning_effort ?? bot.default_reasoning_effort ?? DEFAULT_EFFORT_SENTINEL;
 
   const [pickedAgentId, setPickedAgentId] = useState<string>("");
-  const [modelOverride, setModelOverride] = useState<string>(currentModel);
-  const [reasoningEffort, setReasoningEffort] = useState<string>(currentEffort);
+  const [modelOverride, setModelOverride] = useState<string>(
+    differentAgent ? (bot.default_model ?? "") : currentModel,
+  );
+  const [reasoningEffort, setReasoningEffort] = useState<string>(
+    differentAgent ? (bot.default_reasoning_effort ?? DEFAULT_EFFORT_SENTINEL) : currentEffort,
+  );
   const [contextMode, setContextMode] = useState<"status" | "transcript">("status");
   const [executionMode, setExecutionMode] = useState<OnDemandExecutionMode>(bot.execution_mode);
   const [hostId, setHostId] = useState<string>(homeHostId ?? bot.default_host_id ?? "");
