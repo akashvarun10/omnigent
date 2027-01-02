@@ -131,6 +131,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    ENGINEERING_QA = "engineering_qa"
 
 
 class FeatureIntent(StrEnum):
@@ -997,6 +998,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "Resume a dormant managed host once across server replicas: each resume claims "
             "a shared lease, and a wake no request started skips a running sandbox whose "
             "host is live on another replica"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.ENGINEERING_QA,
+        description=(
+            "Isolated pull-request QA runs: run project checks without credentials, "
+            "review the diff, capture redacted UI evidence, and publish stale-aware reports"
         ),
         owner="server",
         review_by_release="0.34.0",
