@@ -88,6 +88,7 @@ CAP_MCP_INVENTORY = "mcp_inventory"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
 CAP_PLUGIN_MARKETPLACE = "plugin_marketplace"
+CAP_PLUGIN_HUB = "plugin_hub"
 CAP_SKILL_CONTENT = "skill_content"
 CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
@@ -149,6 +150,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_FILESYSTEM_ATTACHMENTS,
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_PLUGINS,
+    CAP_PLUGIN_HUB,
     CAP_PLUGIN_MARKETPLACE,
     CAP_SKILL_CONTENT,
     CAP_WORKFLOWS,
@@ -342,6 +344,8 @@ class HostFrameKind(str, Enum):
     SKILLS_RESULT = "host.skills_result"
     PLUGINS = "host.plugins"
     PLUGINS_RESULT = "host.plugins_result"
+    PLUGIN_HUB = "host.plugin_hub"
+    PLUGIN_HUB_RESULT = "host.plugin_hub_result"
     SKILL_CONTENT = "host.skill_content"
     SKILL_CONTENT_RESULT = "host.skill_content_result"
     SET_MCP_SERVER_ENABLED = "host.set_mcp_server_enabled"
@@ -1627,6 +1631,29 @@ class HostPluginsResultFrame:
 
 
 @dataclass
+class HostPluginHubFrame:
+    """Server → host: one plugin hub catalog or lifecycle operation."""
+
+    request_id: str
+    action: str = "list"
+    harness: str = "claude"
+    plugin_id: str | None = None
+    bot_id: str | None = None
+    connection_id: str | None = None
+    auth_ref: str | None = None
+
+
+@dataclass
+class HostPluginHubResultFrame:
+    """Host → server: allow-listed plugin hub result, never raw secrets."""
+
+    request_id: str
+    status: str
+    result: dict[str, object] | None = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass
 class HostSkillContentFrame:
     """Server → host: read one skill from the home-scope inventory."""
 
@@ -2190,6 +2217,8 @@ HostFrame = (
     | HostSkillsResultFrame
     | HostPluginsFrame
     | HostPluginsResultFrame
+    | HostPluginHubFrame
+    | HostPluginHubResultFrame
     | HostSkillContentFrame
     | HostSkillContentResultFrame
     | HostSetMcpServerEnabledFrame
@@ -2910,6 +2939,29 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
                 "status": frame.status,
                 "plugins": frame.plugins,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostPluginHubFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PLUGIN_HUB.value,
+                "request_id": frame.request_id,
+                "action": frame.action,
+                "harness": frame.harness,
+                "plugin_id": frame.plugin_id,
+                "bot_id": frame.bot_id,
+                "connection_id": frame.connection_id,
+                "auth_ref": frame.auth_ref,
+            }
+        )
+    if isinstance(frame, HostPluginHubResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PLUGIN_HUB_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "result": frame.result,
                 "error": frame.error,
             }
         )
@@ -3750,6 +3802,18 @@ def _decode_known_host_frame(
             )
         case HostFrameKind.PLUGINS_RESULT:
             return _decode_plugins_result(msg)
+        case HostFrameKind.PLUGIN_HUB:
+            return HostPluginHubFrame(
+                request_id=_required_str(msg, "request_id"),
+                action=_required_str(msg, "action"),
+                harness=_optional_nullable_str(msg, "harness") or "claude",
+                plugin_id=_optional_nullable_str(msg, "plugin_id"),
+                bot_id=_optional_nullable_str(msg, "bot_id"),
+                connection_id=_optional_nullable_str(msg, "connection_id"),
+                auth_ref=_optional_nullable_str(msg, "auth_ref"),
+            )
+        case HostFrameKind.PLUGIN_HUB_RESULT:
+            return _decode_plugin_hub_result(msg)
         case HostFrameKind.SKILL_CONTENT:
             return HostSkillContentFrame(
                 request_id=_required_str(msg, "request_id"),
@@ -4717,6 +4781,190 @@ def _decode_plugins_result(msg: _JsonObject) -> HostPluginsResultFrame:
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
         plugins=plugins,
+        error=_optional_nullable_str(msg, "error"),
+    )
+
+
+_PLUGIN_HUB_RESULT_FIELDS = frozenset(
+    {
+        "operation",
+        "status",
+        "error",
+        "remedy",
+        "diagnostics",
+        "rolled_back",
+        "previous_version",
+        "restored_version",
+        "upgraded_from",
+        "version",
+        "connection_id",
+        "plugin",
+        "health",
+        "installed",
+        "connections",
+        "supported_operations",
+        "harness",
+    }
+)
+_PLUGIN_HUB_HEALTH_FIELDS = frozenset(
+    {
+        "status",
+        "installed",
+        "installed_version",
+        "enabled",
+        "binary_ok",
+        "missing_binaries",
+        "auth",
+        "checked_at",
+        "diagnostics",
+        "error",
+        "remedy",
+    }
+)
+_PLUGIN_HUB_AUTH_FIELDS = frozenset({"state", "ref", "expires_at"})
+_PLUGIN_HUB_CONNECTION_FIELDS = frozenset(
+    {"connection_id", "plugin_id", "harness", "bot_id", "auth_ref", "enabled", "private"}
+)
+_PLUGIN_HUB_PLUGIN_FIELDS = frozenset(
+    {
+        *_PLUGIN_FIELDS,
+        "source",
+        "installed",
+        "enabled",
+        "bundled",
+    }
+)
+
+
+def _plugin_hub_scalar(value: object) -> object | None:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return None
+
+
+def _sanitize_plugin_hub_map(raw: object, allowed: frozenset[str]) -> dict[str, object] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, object] = {}
+    for key in allowed:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if key == "diagnostics":
+            if isinstance(value, list) and len(value) <= 20:
+                out[key] = [item for item in value[:20] if isinstance(item, str)]
+            continue
+        if key in ("missing_binaries", "skills", "mcp_servers"):
+            if isinstance(value, list) and len(value) <= 128:
+                out[key] = [item for item in value[:128] if isinstance(item, str)]
+            continue
+        if key in ("skill_entries", "mcp_entries"):
+            if isinstance(value, list) and len(value) <= 128:
+                entries = []
+                for entry in value[:128]:
+                    if not isinstance(entry, dict):
+                        continue
+                    sanitized_entry = {
+                        field: entry[field]
+                        for field in ("id", "name")
+                        if isinstance(entry.get(field), str)
+                    }
+                    entries.append(sanitized_entry)
+                out[key] = entries
+            continue
+        if key == "auth":
+            sanitized = _sanitize_plugin_hub_map(value, _PLUGIN_HUB_AUTH_FIELDS)
+            if sanitized is not None:
+                out[key] = sanitized
+            continue
+        if key in (
+            "connection_id",
+            "previous_version",
+            "restored_version",
+            "upgraded_from",
+            "version",
+        ):
+            if value is not None and not isinstance(value, str):
+                continue
+        scalar = _plugin_hub_scalar(value)
+        if scalar is not None or value is None:
+            if key == "status" and not isinstance(value, str):
+                continue
+            out[key] = scalar if scalar is not None else None
+    return out
+
+
+def _sanitize_plugin_hub_result(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, object] = {}
+    for key in _PLUGIN_HUB_RESULT_FIELDS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if key == "health":
+            sanitized = _sanitize_plugin_hub_map(value, _PLUGIN_HUB_HEALTH_FIELDS)
+            if sanitized is not None:
+                out[key] = sanitized
+            continue
+        if key == "plugin":
+            sanitized = _sanitize_plugin_hub_map(value, _PLUGIN_HUB_PLUGIN_FIELDS)
+            if sanitized is not None:
+                out[key] = sanitized
+            continue
+        if key == "installed":
+            if isinstance(value, list) and len(value) <= 128:
+                rows = [
+                    _sanitize_plugin_hub_map(item, _PLUGIN_HUB_PLUGIN_FIELDS)
+                    for item in value
+                    if isinstance(item, dict)
+                ]
+                out[key] = [row for row in rows if row is not None][:128]
+            continue
+        if key == "connections":
+            if isinstance(value, list) and len(value) <= 128:
+                rows = [
+                    _sanitize_plugin_hub_map(item, _PLUGIN_HUB_CONNECTION_FIELDS)
+                    for item in value
+                    if isinstance(item, dict)
+                ]
+                out[key] = [row for row in rows if row is not None][:128]
+            continue
+        if key == "supported_operations":
+            if isinstance(value, list) and len(value) <= 16:
+                out[key] = [item for item in value if isinstance(item, str)][:16]
+            continue
+        if key == "diagnostics":
+            if isinstance(value, list) and len(value) <= 20:
+                out[key] = [item for item in value if isinstance(item, str)][:20]
+            continue
+        if key in ("rolled_back",):
+            if isinstance(value, bool):
+                out[key] = value
+            continue
+        scalar = _plugin_hub_scalar(value)
+        if scalar is not None:
+            out[key] = scalar
+        elif value is None:
+            out[key] = None
+    return out
+
+
+def _decode_plugin_hub_result(msg: _JsonObject) -> HostPluginHubResultFrame:
+    status = _required_str(msg, "status")
+    raw_result = msg.get("result")
+    result = _sanitize_plugin_hub_result(raw_result)
+    if raw_result is not None and result is None:
+        return HostPluginHubResultFrame(
+            request_id=_required_str(msg, "request_id"),
+            status="failed",
+            result=None,
+            error="malformed plugin hub reply",
+        )
+    return HostPluginHubResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=status,
+        result=result,
         error=_optional_nullable_str(msg, "error"),
     )
 
