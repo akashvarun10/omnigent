@@ -1,9 +1,10 @@
 import { deliverBotInput } from "@/lib/botDelivery";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
-import { AlertTriangleIcon, BotIcon, SendIcon, TerminalIcon } from "lucide-react";
+import { AlertTriangleIcon, BotIcon, SendIcon, TerminalIcon, WorkflowIcon } from "lucide-react";
 import { toast } from "sonner";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { BotAvatar } from "@/components/bots/BotAvatar";
+import { SwarmRunPanel } from "@/components/swarms/SwarmRunPanel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -31,6 +32,7 @@ import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { ApiError } from "@/lib/apiError";
 import type { BotContextMode, BotSummary } from "@/lib/botsApi";
 import { Link, useNavigate } from "@/lib/routing";
+import { cn } from "@/lib/utils";
 
 const NO_PROJECT_SENTINEL = "__none__";
 
@@ -38,7 +40,7 @@ export interface BotMessageDialogProps {
   bot: BotSummary;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  defaultTab?: "message" | "worker";
+  defaultTab?: "message" | "worker" | "swarm";
   initialTargetBotId?: string;
   onSent?: () => void;
 }
@@ -64,7 +66,7 @@ export function BotMessageDialog({
   );
   const selectableAgents = useMemo(() => selectableSessionAgents(agents ?? []), [agents]);
 
-  const [activeTab, setActiveTab] = useState<"message" | "worker">(defaultTab);
+  const [activeTab, setActiveTab] = useState<"message" | "worker" | "swarm">(defaultTab);
 
   // Message Bot state
   const [targetBotId, setTargetBotId] = useState<string>("");
@@ -282,7 +284,10 @@ export function BotMessageDialog({
     >
       <DialogContent
         data-testid="bot-message-dialog"
-        className="max-h-[90dvh] overflow-y-auto sm:max-w-lg"
+        className={cn(
+          "max-h-[90dvh] overflow-y-auto",
+          activeTab === "swarm" ? "sm:max-w-3xl" : "sm:max-w-lg",
+        )}
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -296,7 +301,7 @@ export function BotMessageDialog({
 
         <Tabs
           value={activeTab}
-          onValueChange={(value) => setActiveTab(value as "message" | "worker")}
+          onValueChange={(value) => setActiveTab(value as "message" | "worker" | "swarm")}
           className="flex flex-col gap-3"
         >
           <TabsList className="w-full">
@@ -307,6 +312,10 @@ export function BotMessageDialog({
             <TabsTrigger value="worker" className="flex-1" data-testid="bot-message-tab-worker">
               <TerminalIcon aria-hidden="true" className="size-3.5" />
               Spawn Coding Worker
+            </TabsTrigger>
+            <TabsTrigger value="swarm" className="flex-1" data-testid="bot-message-tab-swarm">
+              <WorkflowIcon aria-hidden="true" className="size-3.5" />
+              Agent Swarm
             </TabsTrigger>
           </TabsList>
 
@@ -663,6 +672,10 @@ export function BotMessageDialog({
                 </Button>
               </DialogFooter>
             </form>
+          </TabsContent>
+
+          <TabsContent value="swarm">
+            <SwarmRunPanel enabled={open && activeTab === "swarm"} />
           </TabsContent>
         </Tabs>
       </DialogContent>

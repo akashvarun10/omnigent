@@ -124,6 +124,7 @@ from omnigent.server.activity_logging import (
     ServerActivityObserver,
     install_server_activity_observer,
 )
+from omnigent.server.agent_swarms import create_swarm_runs_router
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -282,6 +283,7 @@ from omnigent.stores.project_store.access import (
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.dispatch import ScheduledTaskDispatchStore
 from omnigent.stores.space_store import SpaceStore
+from omnigent.stores.swarm_store import open_swarm_store
 from omnigent.stores.user_settings_store import (
     open_user_settings_store,
     session_owner_title_instructions,
@@ -3233,6 +3235,14 @@ def create_app(
     user_settings_store = open_user_settings_store(conversation_store)
     bot_store = open_bot_store(conversation_store)
     plugin_hub_store = open_plugin_hub_store(conversation_store)
+    swarm_store = open_swarm_store(conversation_store)
+    from omnigent.server.swarm_orchestration import SwarmOrchestrationService
+
+    swarm_service = (
+        SwarmOrchestrationService(swarm_store, artifact_store=artifact_store)
+        if swarm_store is not None
+        else None
+    )
     background_title_coordinator = BackgroundSessionTitleCoordinator(
         conversation_store,
         RunnerBackgroundTitleGenerator(runner_router),
@@ -3923,6 +3933,8 @@ def create_app(
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
+            if app.state.swarm_service is not None:
+                await app.state.swarm_service.shutdown()
             if app.state.factory is not None:
                 await app.state.factory.stop_session_events()
                 app.state.factory.close()
@@ -4017,6 +4029,8 @@ def create_app(
     app.state.host_sharded = host_sharded
     app.state.user_settings_store = user_settings_store
     app.state.bot_store = bot_store
+    app.state.swarm_store = swarm_store
+    app.state.swarm_service = swarm_service
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
@@ -6227,6 +6241,22 @@ def create_app(
         prefix="/v1",
         tags=["workflows"],
     )
+    if swarm_service is not None:
+        app.include_router(
+            create_swarm_runs_router(
+                swarm_store,
+                conversation_store=conversation_store,
+                bot_store=bot_store,
+                agent_store=agent_store,
+                project_store=project_store,
+                artifact_store=artifact_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                service=swarm_service,
+            ),
+            prefix="/v1",
+            tags=["swarms"],
+        )
     if inbox_item_store is not None:
         app.include_router(
             create_inbox_items_router(
