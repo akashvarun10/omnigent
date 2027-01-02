@@ -644,8 +644,8 @@ export interface ResponseEndBlock {
  * An MCP-shape elicitation request, surfaced as an inline approval
  * prompt. Emitted from `response.elicitation_request` SSE events
  * (policy ASK round-trips). The user accepts or rejects via the
- * approval card; the store calls `approve()` on
- * `POST /v1/sessions/{id}/events` to resolve the parked tool.
+ * approval card; the store posts the digest-bound decision to
+ * `POST /v1/approvals/{session_id}/{elicitation_id}/decision`.
  *
  * The `status` field is locally mutable — flips to `"responded"`
  * (with `response` populated) when the user submits. There is no
@@ -660,6 +660,8 @@ export interface ElicitationBlock {
   type: "elicitation";
   ctx: BlockContext;
   elicitationId: string;
+  /** Digest binding stamped by the server for digest-bound decisions. */
+  approval?: { session_id: string; payload_digest: string } | null;
   /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
   isBlocking?: false;
   /**

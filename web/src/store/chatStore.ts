@@ -70,6 +70,7 @@ import {
 } from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { decideApproval, decisionBodyFor } from "@/lib/approvalsApi";
 import {
   isMessageItem,
   isTerminalCommandItem,
@@ -87,7 +88,6 @@ import {
 import { emitUiOpenFile } from "@/lib/uiFileRequests";
 import {
   ApiError,
-  approve as approveElicitation,
   bindOnlyOnlineRunner,
   createSession,
   getSessionSlim,
@@ -1593,6 +1593,7 @@ export interface ChatActions {
     // the active conversation; a side-chat approval card passes its child id so
     // the verdict resolves the CHILD's elicitation, not the main conversation's.
     conversationId?: string,
+    approval?: { session_id: string; payload_digest: string },
   ) => Promise<void>;
   /**
    * Set the effort of *sessionId*, or of the active session when omitted.
@@ -4680,12 +4681,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  submitApproval: async (elicitationId, action, content, meta, conversationId) => {
+  submitApproval: async (elicitationId, action, content, meta, conversationId, approval) => {
     // Operate on the passed conversation (a side-chat child) or the active one.
     // A side-chat pane renders the same approval card but its elicitation lives
     // in the CHILD's entry, so reading/writing the active conversation's blocks
     // would answer the wrong session and leave the child blocked.
-    const sessionId = conversationId ?? get().conversationId;
+    const sessionId = conversationId ?? get().conversationId ?? approval?.session_id;
     if (!sessionId) return;
     const scopedState = conversationId ? (setterForState(conversationId) ?? get()) : get();
     const write = setterFor(sessionId);
@@ -4701,6 +4702,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       scopedState.blocks.find(
         (b): b is ElicitationBlock => b.type === "elicitation" && b.elicitationId === elicitationId,
       )?.targetSessionId ?? sessionId;
+    const approvalBinding = originalBlock?.approval ?? approval;
     // Optimistically flip the matching elicitation block to
     // "responded" so the buttons disappear immediately. No server
     // event confirms the approval — the agent just resumes (or
@@ -4749,11 +4751,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     elicitationVerdictsInFlight.add(elicitationId);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      });
+      await decideApproval(
+        targetSessionId,
+        elicitationId,
+        decisionBodyFor(action, approvalBinding?.payload_digest ?? "", content, meta),
+      );
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);

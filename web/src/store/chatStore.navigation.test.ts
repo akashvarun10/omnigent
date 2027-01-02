@@ -1515,6 +1515,7 @@ describe("chatStore — switchTo", () => {
       {
         type: "response.elicitation_request",
         elicitation_id: "elicit_waiting",
+        approval: { session_id: "conv_child_waiting", payload_digest: "a".repeat(64) },
         params: {
           mode: "form",
           message: "Codex wants to run **date**",
@@ -1551,10 +1552,10 @@ describe("chatStore — switchTo", () => {
     await useChatStore.getState().submitApproval("elicit_waiting", "accept");
 
     const childCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_child_waiting/elicitations/elicit_waiting/resolve"),
+      String(u).endsWith("/v1/approvals/conv_child_waiting/elicit_waiting/decision"),
     );
     const parentCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_waiting/elicitations/elicit_waiting/resolve"),
+      String(u).endsWith("/v1/approvals/conv_waiting/elicit_waiting/decision"),
     );
     expect(childCalls).toHaveLength(1);
     expect(parentCalls).toHaveLength(0);
@@ -1566,6 +1567,7 @@ describe("chatStore — switchTo", () => {
       {
         type: "response.elicitation_request",
         elicitation_id: "elicit_waiting",
+        approval: { session_id: "conv_child_waiting", payload_digest: "a".repeat(64) },
         params: {
           mode: "form",
           message: "Approve stalled stream command?",

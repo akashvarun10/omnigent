@@ -3378,14 +3378,23 @@ def register_events_routes(
             # which validates expiry/digest, claims the decision atomically,
             # and then calls the shared resolver for the matching paused op.
             from omnigent.server.approval_center import resolve_approval
+            from omnigent.server.auth import request_is_machine_principal
+            from omnigent.server.routes._agent_origin import is_agent_connection
             from omnigent.server.routes.approvals import approval_store_for_request
 
+            approval_data = dict(body.data)
+            supplied_digest = approval_data.pop("expected_digest", None)
+            human_caller = (
+                isinstance(request, Request)
+                and not is_agent_connection(request)
+                and not request_is_machine_principal(request)
+            )
             _record, handled = await resolve_approval(
                 session_id=session_id,
-                elicitation_id=str(body.data.get("elicitation_id", "")),
-                data=body.data,
+                elicitation_id=str(approval_data.get("elicitation_id", "")),
+                data=approval_data,
                 decision=None,
-                expected_digest=None,
+                expected_digest=supplied_digest,
                 comment=None,
                 actor=created_by,
                 user_id=user_id,
@@ -3395,6 +3404,7 @@ def register_events_routes(
                 runner_router=runner_router,
                 agent_store=agent_store,
                 require_pending=False,
+                human_caller=human_caller,
             )
             if not handled:
                 # Deliver the verdict through the shared resolver: it
@@ -3403,7 +3413,7 @@ def register_events_routes(
                 # to the runner for runner-side (policy) elicitations.
                 await _resolve_elicitation(
                     session_id,
-                    body.data,
+                    approval_data,
                     runner_router,
                     conversation_store,
                     resolved_by=created_by,
@@ -3412,7 +3422,7 @@ def register_events_routes(
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
             await _apply_pending_policy_ask_writes(
-                session_id, conv, conversation_store, agent_store, body.data
+                session_id, conv, conversation_store, agent_store, approval_data
             )
             activity.attributes["outcome"] = "accepted"
             return {"queued": False}

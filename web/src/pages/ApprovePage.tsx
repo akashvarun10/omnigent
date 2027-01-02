@@ -31,7 +31,7 @@ import { Button } from "@/components/ui/button";
 import { authenticatedFetch } from "@/lib/identity";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { formatPreview } from "@/lib/previewFormat";
-import type { ApprovalAction } from "@/lib/approvalsApi";
+import { type ApprovalAction, decideApproval, decisionBodyFor } from "@/lib/approvalsApi";
 import { ApprovalActionDetails } from "@/components/approvals/ApprovalActionDetails";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
@@ -223,32 +223,24 @@ export function ApprovePage() {
         setState({ kind: "submitted", action, sending: true });
       }
       try {
-        const res = await authenticatedFetch(
-          `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}/resolve`,
-          {
-            method: "POST",
-            // Waits out a rate limit and sends it again, like the in-chat card's approve().
-            retryRateLimited: true,
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action,
-              ...(content ? { content } : {}),
-              ...(meta ? { _meta: meta } : {}),
-            }),
-          },
+        const pendingApproval = state.kind === "pending" ? state.data.approval : null;
+        await decideApproval(
+          sessionId,
+          elicitationId,
+          decisionBodyFor(action, pendingApproval?.payload_digest ?? "", content, meta),
         );
         if (submission.current === submitted) {
-          if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
-          else
-            setState((current) =>
-              current.kind === "submitted"
-                ? { kind: "submitted", action, sending: false }
-                : current,
-            );
+          setState((current) =>
+            current.kind === "submitted" ? { kind: "submitted", action, sending: false } : current,
+          );
         }
       } catch (err) {
         if (submission.current === submitted) {
-          setState({ kind: "error", message: `Network error: ${String(err)}` });
+          if (err instanceof ApiError) {
+            setState({ kind: "error", message: `Resolve failed: ${err.status}` });
+          } else {
+            setState({ kind: "error", message: `Network error: ${String(err)}` });
+          }
         }
       } finally {
         submitted.pending = false;

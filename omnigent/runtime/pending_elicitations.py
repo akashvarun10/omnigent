@@ -41,9 +41,11 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import hashlib
+import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -600,6 +602,59 @@ def all_pending() -> list[tuple[str, dict[str, Any]]]:
             for conversation_id, ids in _pending.items()
             for event in ids.values()
         ]
+
+
+def canonical_approval_owner(conversation_id: str, event: dict[str, Any]) -> str:
+    """Return the session whose approval binding owns *event*."""
+    params = event.get("params")
+    params = params if isinstance(params, dict) else {}
+    target = params.get("target_session_id")
+    return target if isinstance(target, str) and target else conversation_id
+
+
+def canonical_payload_digest(
+    session_id: str, elicitation_id: str, event: Mapping[str, Any]
+) -> str:
+    """Hash the exact pending payload a decision authorizes.
+
+    The server-added ``target_session_id`` routing field is excluded so a
+    child prompt and its ancestor mirror share the same digest.
+    """
+    params = event.get("params")
+    params = params if isinstance(params, dict) else {}
+    canonical_params = {key: value for key, value in params.items() if key != "target_session_id"}
+    payload = {
+        "session_id": session_id,
+        "elicitation_id": elicitation_id,
+        "params": canonical_params,
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def with_approval_metadata(conversation_id: str, event: dict[str, Any]) -> dict[str, Any]:
+    """Return *event* carrying the binding a human decision must echo."""
+    if not isinstance(event, dict) or event.get("type") != "response.elicitation_request":
+        return event
+    existing = event.get("approval")
+    if (
+        isinstance(existing, dict)
+        and isinstance(existing.get("session_id"), str)
+        and isinstance(existing.get("payload_digest"), str)
+    ):
+        return event
+    elicitation_id = event.get("elicitation_id")
+    if not isinstance(elicitation_id, str) or not elicitation_id:
+        return event
+    owner = canonical_approval_owner(conversation_id, event)
+    enriched = dict(event)
+    enriched["approval"] = {
+        "session_id": owner,
+        "payload_digest": canonical_payload_digest(owner, elicitation_id, event),
+    }
+    return enriched
 
 
 def reset_for_tests() -> None:

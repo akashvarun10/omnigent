@@ -417,6 +417,8 @@ def publish(
         return 0
     if live_event is None:
         return 0
+    if isinstance(live_event, dict) and live_event.get("type") == "response.elicitation_request":
+        live_event = pending_elicitations.with_approval_metadata(conversation_id, live_event)
     with _lock:
         subs = list(_subscribers.get(conversation_id, ()))
     scheduled = 0

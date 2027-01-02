@@ -5,7 +5,8 @@ import { authenticatedFetch } from "./identity";
 
 export type ApprovalRisk = "low" | "medium" | "high" | "critical";
 export type ApprovalConnection = "connected" | "disconnected" | "unknown";
-export type ApprovalDecision = "approve" | "deny" | "request_changes";
+export type ApprovalDecision = "approve" | "deny" | "request_changes" | "cancel";
+export type ApprovalDecisionChoice = Exclude<ApprovalDecision, "cancel"> | "cancel";
 
 export interface ApprovalTarget {
   kind: string;
@@ -127,10 +128,18 @@ export async function getApproval(
   return readJson<ApprovalAction>(res);
 }
 
+export interface ApprovalDecisionBody {
+  decision: ApprovalDecision;
+  expected_digest: string;
+  comment?: string;
+  content?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+}
+
 export async function decideApproval(
   sessionId: string,
   elicitationId: string,
-  body: { decision: ApprovalDecision; expected_digest: string; comment?: string },
+  body: ApprovalDecisionBody,
 ): Promise<ApprovalDecisionResponse> {
   const res = await authenticatedFetch(
     `/v1/approvals/${encodeURIComponent(sessionId)}/${encodeURIComponent(elicitationId)}/decision`,
@@ -142,4 +151,57 @@ export async function decideApproval(
     },
   );
   return readJson<ApprovalDecisionResponse>(res);
+}
+
+/** Raised when a decision has no server-stamped digest to bind it to. */
+export class ApprovalBindingError extends Error {
+  constructor() {
+    super("This approval changed or is missing its binding. Refresh before deciding.");
+    this.name = "ApprovalBindingError";
+  }
+}
+
+export function decisionBodyFor(
+  action: "accept" | "decline" | "cancel",
+  expectedDigest: string,
+  content?: Record<string, unknown>,
+  meta?: Record<string, unknown>,
+): ApprovalDecisionBody {
+  if (!expectedDigest) throw new ApprovalBindingError();
+  const requestChanges = action === "decline" && content?.request_changes === true;
+  const decision: ApprovalDecision =
+    action === "accept"
+      ? "approve"
+      : action === "cancel"
+        ? "cancel"
+        : requestChanges
+          ? "request_changes"
+          : "deny";
+  const feedback = typeof content?.feedback === "string" ? content.feedback.trim() : "";
+  const comment =
+    requestChanges || (decision === "deny" && feedback) ? feedback || undefined : undefined;
+  let payloadContent: Record<string, unknown> | undefined = content;
+  if (requestChanges && content) {
+    const { request_changes: _requestChanges, feedback: _feedback, ...rest } = content;
+    payloadContent = Object.keys(rest).length > 0 ? rest : undefined;
+  }
+  return {
+    decision,
+    expected_digest: expectedDigest,
+    ...(comment ? { comment } : {}),
+    ...(payloadContent !== undefined ? { content: payloadContent } : {}),
+    ...(meta !== undefined ? { _meta: meta } : {}),
+  };
+}
+
+export async function submitApprovalDecision(input: {
+  sessionId: string;
+  elicitationId: string;
+  expectedDigest?: string | null;
+  action: "accept" | "decline" | "cancel";
+  content?: Record<string, unknown>;
+  meta?: Record<string, unknown>;
+}): Promise<ApprovalDecisionResponse> {
+  const body = decisionBodyFor(input.action, input.expectedDigest ?? "", input.content, input.meta);
+  return decideApproval(input.sessionId, input.elicitationId, body);
 }
