@@ -507,6 +507,8 @@ export interface ServerInfo {
   scheduled_task_sharing?: boolean;
   /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
   inbox_items_available?: boolean;
+  /** Proactive monitors (``/v1/monitors``) are configured on this server. */
+  monitors_available?: boolean;
   /**
    * ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded batches,
    * repeated with the returned cursor until it is null; absent on older servers (off).
@@ -704,6 +706,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   scheduled_task_notifications: false,
   archive_worktree_cleanup: false,
   automations_enabled: true,
+  monitors_available: false,
   session_search_scope: false,
   session_mute: false,
   project_mute: false,
@@ -1054,6 +1057,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_inbox: data.scheduled_task_inbox === true,
         scheduled_task_sharing: data.scheduled_task_sharing === true,
         inbox_items_available: data.inbox_items_available === true,
+        monitors_available: data.monitors_available === true,
         inbox_mark_all_read: data.inbox_mark_all_read === true,
         inbox_dismiss_all: data.inbox_dismiss_all === true,
         scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,

@@ -86,6 +86,41 @@ export interface BotSessionSummary {
   created_at?: number | null;
 }
 
+export interface BotPlaybookSourceRef {
+  session_id: string;
+  turn_index: number;
+  item_ids: string[];
+  goal: string;
+  observed_at: number;
+  tool_sequence: string[];
+}
+
+export interface BotPlaybookRevision {
+  version: number;
+  content: string;
+  description: string;
+  inputs: string[];
+  steps: string[];
+  required_tools: string[];
+  success_criteria: string[];
+  source_refs: BotPlaybookSourceRef[];
+  confidence: number;
+  proposed_diff?: string | null;
+  reviewer?: string | null;
+  reviewed_at?: number | null;
+  created_at: number;
+}
+
+export interface BotPlaybookOutcome {
+  success: boolean;
+  tools_used: string[];
+  unexpected_tools: string[];
+  session_id?: string | null;
+  note: string;
+  recorded_by?: string | null;
+  recorded_at: number;
+}
+
 export interface BotMemoryEntry {
   path: string;
   description: string;
@@ -100,6 +135,31 @@ export interface BotMemoryEntry {
   last_verified_at?: number | null;
   expires_at?: number | null;
   prev_content?: string | null;
+  version?: number;
+  base_version?: number | null;
+  target_path?: string | null;
+  goal?: string;
+  goal_signature?: string;
+  fingerprint?: string;
+  inputs?: string[];
+  steps?: string[];
+  required_tools?: string[];
+  success_criteria?: string[];
+  source_refs?: BotPlaybookSourceRef[];
+  proposed_diff?: string | null;
+  reviewed_by?: string | null;
+  reviewed_at?: number | null;
+  revisions?: BotPlaybookRevision[];
+  shared_with_bot_ids?: string[];
+  shared_from_bot_id?: string | null;
+  shared_from_path?: string | null;
+  reuse_count?: number;
+  success_count?: number;
+  failure_count?: number;
+  consecutive_failures?: number;
+  last_used_at?: number | null;
+  retirement_suggested?: boolean;
+  outcomes?: BotPlaybookOutcome[];
 }
 
 export interface BotCuratedMemoryState {
@@ -754,11 +814,66 @@ export async function setBotSessionNoMemory(
   return readJsonOrThrow<{ session_id: string; no_memory: boolean }>(res);
 }
 
+export type BotPlaybookReviewDecision =
+  "approve" | "reject" | "dismiss" | "restore" | "edit" | "rollback" | "share";
+
+export interface ReviewBotPlaybookPayload {
+  path: string;
+  decision: BotPlaybookReviewDecision;
+  content?: string;
+  description?: string;
+  version?: number;
+  shared_with_bot_ids?: string[];
+}
+
 export async function reviewBotPlaybook(
   botId: string,
-  payload: { path: string; decision: "approve" | "reject" | "restore" },
+  payload: ReviewBotPlaybookPayload,
 ): Promise<BotMemoryEntry> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/playbooks/review`, {
+    method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<BotMemoryEntry>(res);
+}
+
+export interface SuggestBotPlaybooksResponse {
+  bot_id: string;
+  scanned_runs: number;
+  eligible_groups: number;
+  created: number;
+  updated: number;
+  drafts: BotMemoryEntry[];
+}
+
+export async function suggestBotPlaybooks(
+  botId: string,
+  payload: { session_ids?: string[]; min_runs?: number } = {},
+): Promise<SuggestBotPlaybooksResponse> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/playbooks/generate`, {
+    method: "POST",
+    retryRateLimited: true,
+    replaces: `bot:${botId}:memory`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<SuggestBotPlaybooksResponse>(res);
+}
+
+export async function recordBotPlaybookOutcome(
+  botId: string,
+  payload: {
+    path: string;
+    success: boolean;
+    tools_used?: string[];
+    session_id?: string | null;
+    note?: string;
+  },
+): Promise<BotMemoryEntry> {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/playbooks/outcomes`, {
     method: "POST",
     retryRateLimited: true,
     replaces: `bot:${botId}:memory`,

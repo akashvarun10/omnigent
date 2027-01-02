@@ -7,6 +7,7 @@ user's ``preferences`` rows.
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -68,6 +69,8 @@ _BOT_EXCHANGES_KEY = "bots.v1.exchanges"
 _BOT_HANDOFFS_KEY = "bots.v1.handoffs"
 
 _MAX_DREAM_RUNS_PER_BOT = 30
+_MAX_PLAYBOOK_REVISIONS = 10
+_MAX_PLAYBOOK_OUTCOMES = 20
 _MAX_ROSTER_DECODED_BYTES = 64 * 1024
 _MAX_BOT_DECODED_BYTES = 512 * 1024
 _MAX_MEMORY_DECODED_BYTES = MAX_MEMORY_ENTRIES_PER_BOT * (MAX_MEMORY_CONTENT_BYTES * 2 + 2_048)
@@ -193,6 +196,47 @@ class BotRecord(BaseModel):
         return value
 
 
+class BotPlaybookSourceRef(BaseModel):
+    """One distinct successful run that contributed evidence to a draft skill."""
+
+    session_id: str
+    turn_index: int = 0
+    item_ids: list[str] = Field(default_factory=list)
+    goal: str = ""
+    observed_at: int = 0
+    tool_sequence: list[str] = Field(default_factory=list)
+
+
+class BotPlaybookRevision(BaseModel):
+    """Snapshotted approved playbook revision preserved for version rollback."""
+
+    version: int
+    content: str
+    description: str = ""
+    inputs: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    required_tools: list[str] = Field(default_factory=list)
+    success_criteria: list[str] = Field(default_factory=list)
+    source_refs: list[BotPlaybookSourceRef] = Field(default_factory=list)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    proposed_diff: str | None = None
+    reviewer: str | None = None
+    reviewed_at: int | None = None
+    created_at: int = 0
+
+
+class BotPlaybookOutcome(BaseModel):
+    """Recorded reuse outcome for an approved playbook."""
+
+    success: bool
+    tools_used: list[str] = Field(default_factory=list)
+    unexpected_tools: list[str] = Field(default_factory=list)
+    session_id: str | None = None
+    note: str = ""
+    recorded_by: str | None = None
+    recorded_at: int = 0
+
+
 class BotMemoryEntry(BaseModel):
     """One named markdown/text memory entry or procedural playbook belonging to a bot."""
 
@@ -209,6 +253,32 @@ class BotMemoryEntry(BaseModel):
     last_verified_at: int | None = None
     expires_at: int | None = None
     prev_content: str | None = None
+    # Procedural skill metadata and review/version state.
+    version: int = 1
+    base_version: int | None = None
+    target_path: str | None = None
+    goal: str = ""
+    goal_signature: str = ""
+    fingerprint: str = ""
+    inputs: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    required_tools: list[str] = Field(default_factory=list)
+    success_criteria: list[str] = Field(default_factory=list)
+    source_refs: list[BotPlaybookSourceRef] = Field(default_factory=list)
+    proposed_diff: str | None = None
+    reviewed_by: str | None = None
+    reviewed_at: int | None = None
+    revisions: list[BotPlaybookRevision] = Field(default_factory=list)
+    shared_with_bot_ids: list[str] = Field(default_factory=list)
+    shared_from_bot_id: str | None = None
+    shared_from_path: str | None = None
+    reuse_count: int = 0
+    success_count: int = 0
+    failure_count: int = 0
+    consecutive_failures: int = 0
+    last_used_at: int | None = None
+    retirement_suggested: bool = False
+    outcomes: list[BotPlaybookOutcome] = Field(default_factory=list)
 
 
 class BotCuratedMemory(BaseModel):
@@ -565,6 +635,66 @@ def _decode_bot(raw: bytes | str | memoryview | None) -> BotRecord | None:
     except ValidationError:
         _logger.warning("Stored bot record is unreadable; ignoring it")
         return None
+
+
+def _revision_from_entry(
+    entry: BotMemoryEntry,
+    *,
+    reviewer: str | None = None,
+    reviewed_at: int | None = None,
+) -> BotPlaybookRevision:
+    return BotPlaybookRevision(
+        version=entry.version,
+        content=entry.content,
+        description=entry.description,
+        inputs=list(entry.inputs),
+        steps=list(entry.steps),
+        required_tools=list(entry.required_tools),
+        success_criteria=list(entry.success_criteria),
+        source_refs=list(entry.source_refs),
+        confidence=entry.confidence,
+        proposed_diff=entry.proposed_diff,
+        reviewer=reviewer if reviewer is not None else entry.reviewed_by,
+        reviewed_at=reviewed_at if reviewed_at is not None else entry.reviewed_at,
+        created_at=entry.updated_at,
+    )
+
+
+def _playbook_diff(old_content: str, new_content: str, *, old_label: str, new_label: str) -> str:
+    if old_content == new_content:
+        return ""
+    lines = difflib.unified_diff(
+        old_content.splitlines(),
+        new_content.splitlines(),
+        fromfile=old_label,
+        tofile=new_label,
+        lineterm="",
+    )
+    return "\n".join(lines)
+
+
+def _persist_memory_entries(
+    session: Session,
+    pref_uid: str,
+    bot_id: str,
+    entries: list[BotMemoryEntry],
+) -> None:
+    ordered = sorted(entries, key=lambda entry: entry.path)
+    if ordered:
+        upsert_preference_row(
+            session,
+            user_id=pref_uid,
+            key=_memory_key(bot_id),
+            value=json.dumps([entry.model_dump() for entry in ordered], separators=(",", ":")),
+        )
+    else:
+        session.execute(
+            delete(SqlPreference).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.user_id == pref_uid,
+                SqlPreference.key == _memory_key(bot_id),
+            )
+        )
 
 
 def _decode_memory_entries(raw: bytes | str | memoryview | None) -> list[BotMemoryEntry]:
@@ -1339,6 +1469,18 @@ class BotStore:
         pinned: bool | None = None,
         last_verified_at: int | None = None,
         expires_at: int | None = None,
+        version: int | None = None,
+        base_version: int | None = None,
+        target_path: str | None = None,
+        goal: str | None = None,
+        goal_signature: str | None = None,
+        fingerprint: str | None = None,
+        inputs: list[str] | None = None,
+        steps: list[str] | None = None,
+        required_tools: list[str] | None = None,
+        success_criteria: list[str] | None = None,
+        source_refs: list[BotPlaybookSourceRef] | None = None,
+        proposed_diff: str | None = None,
     ) -> BotMemoryEntry:
         """Create or replace one memory entry or playbook for ``bot_id``."""
         norm_path = _normalize_memory_path(path)
@@ -1407,55 +1549,68 @@ class BotStore:
                 if existing is not None and existing.content != cleaned_content
                 else (existing.prev_content if existing is not None else None)
             )
-            new_entry = BotMemoryEntry(
-                path=norm_path,
-                description=cleaned_desc,
-                content=cleaned_content,
-                updated_at=now_ts,
-                kind=resolved_kind,
-                status=(
+            updates: dict[str, Any] = {
+                "description": cleaned_desc,
+                "content": cleaned_content,
+                "updated_at": now_ts,
+                "kind": resolved_kind,
+                "status": (
                     status if status is not None else (existing.status if existing else "active")
                 ),
-                source_kind=(
+                "source_kind": (
                     source_kind
                     if source_kind is not None
                     else (existing.source_kind if existing else "bot")
                 ),
-                source_session_id=(
+                "source_session_id": (
                     source_session_id
                     if source_session_id is not None
                     else (existing.source_session_id if existing else None)
                 ),
-                confidence=(
+                "confidence": (
                     confidence
                     if confidence is not None
                     else (existing.confidence if existing else 1.0)
                 ),
-                pinned=pinned if pinned is not None else (existing.pinned if existing else False),
-                last_verified_at=(
+                "pinned": pinned
+                if pinned is not None
+                else (existing.pinned if existing else False),
+                "last_verified_at": (
                     last_verified_at
                     if last_verified_at is not None
                     else (existing.last_verified_at if existing else None)
                 ),
-                expires_at=(
+                "expires_at": (
                     expires_at
                     if expires_at is not None
                     else (existing.expires_at if existing else None)
                 ),
-                prev_content=prev_content,
+                "prev_content": prev_content,
+            }
+            optional_updates: dict[str, Any] = {
+                "version": version,
+                "base_version": base_version,
+                "target_path": target_path,
+                "goal": goal,
+                "goal_signature": goal_signature,
+                "fingerprint": fingerprint,
+                "inputs": inputs,
+                "steps": steps,
+                "required_tools": required_tools,
+                "success_criteria": success_criteria,
+                "source_refs": source_refs,
+                "proposed_diff": proposed_diff,
+            }
+            updates.update(
+                {key: value for key, value in optional_updates.items() if value is not None}
+            )
+            new_entry = (
+                existing.model_copy(update=updates)
+                if existing is not None
+                else BotMemoryEntry(path=norm_path, **updates)
             )
             by_path[norm_path] = new_entry
-            ordered = [by_path[p] for p in sorted(by_path)]
-            payload = json.dumps(
-                [entry.model_dump() for entry in ordered],
-                separators=(",", ":"),
-            )
-            upsert_preference_row(
-                session,
-                user_id=pref_uid,
-                key=_memory_key(target.id),
-                value=payload,
-            )
+            _persist_memory_entries(session, pref_uid, target.id, list(by_path.values()))
             return new_entry
 
         return run_write_transaction(self._session_immediate, "put_bot_memory", write)
@@ -1716,39 +1871,37 @@ class BotStore:
                 if existing is not None and existing.content != cleaned_content
                 else (existing.prev_content if existing is not None else None)
             )
-            updated_entry = BotMemoryEntry(
-                path=norm_path,
-                description=cleaned_desc,
-                content=cleaned_content,
-                updated_at=now_ts,
-                kind=resolved_kind,
-                status=(
+            updates: dict[str, Any] = {
+                "description": cleaned_desc,
+                "content": cleaned_content,
+                "updated_at": now_ts,
+                "kind": resolved_kind,
+                "status": (
                     status if status is not None else (existing.status if existing else "active")
                 ),
-                source_kind=(
+                "source_kind": (
                     source_kind
                     if source_kind is not None
                     else (existing.source_kind if existing else "bot")
                 ),
-                source_session_id=(
+                "source_session_id": (
                     source_session_id
                     if source_session_id is not None
                     else (existing.source_session_id if existing else None)
                 ),
-                confidence=existing.confidence if existing else 1.0,
-                pinned=existing.pinned if existing else False,
-                last_verified_at=existing.last_verified_at if existing else None,
-                expires_at=existing.expires_at if existing else None,
-                prev_content=prev_content,
+                "confidence": existing.confidence if existing else 1.0,
+                "pinned": existing.pinned if existing else False,
+                "last_verified_at": existing.last_verified_at if existing else None,
+                "expires_at": existing.expires_at if existing else None,
+                "prev_content": prev_content,
+            }
+            updated_entry = (
+                existing.model_copy(update=updates)
+                if existing is not None
+                else BotMemoryEntry(path=norm_path, **updates)
             )
             by_path[norm_path] = updated_entry
-            ordered = [by_path[p] for p in sorted(by_path)]
-            upsert_preference_row(
-                session,
-                user_id=pref_uid,
-                key=_memory_key(target.id),
-                value=json.dumps([entry.model_dump() for entry in ordered], separators=(",", ":")),
-            )
+            _persist_memory_entries(session, pref_uid, target.id, list(by_path.values()))
             return updated_entry
 
         return run_write_transaction(self._session_immediate, "patch_bot_memory", write)
@@ -1918,6 +2071,638 @@ class BotStore:
             return True
 
         return run_write_transaction(self._session_immediate, "delete_bot_memory", write)
+
+    def _load_memory_for_update(
+        self,
+        session: Session,
+        user_id: str | None,
+        pref_uid: str,
+        bot_id: str,
+        now_ts: int,
+    ) -> tuple[BotRecord, list[BotMemoryEntry]]:
+        _lock_user(session, user_id, pref_uid)
+        if bot_id in (PRIMARY_BOT_ID, PRIMARY_BOT_SLUG):
+            target, _ = _ensure_jarvis_in_tx(session, pref_uid, now_ts)
+        else:
+            target = _find_bot_in_session(session, pref_uid, bot_id, for_update=True)
+        if target is None:
+            raise OmnigentError(f"Bot {bot_id!r} not found", code=ErrorCode.NOT_FOUND)
+        entries = _decode_memory_entries(
+            _read_raw(session, pref_uid, _memory_key(target.id), for_update=True)
+        )
+        return target, entries
+
+    def _sync_shared_copies_in_tx(
+        self,
+        session: Session,
+        pref_uid: str,
+        source_bot_id: str,
+        source_entry: BotMemoryEntry,
+        now_ts: int,
+    ) -> None:
+        if source_entry.status != "active" or not source_entry.shared_with_bot_ids:
+            return
+        order = _decode_roster(_read_raw(session, pref_uid, _BOT_ROSTER_KEY))
+        if not order:
+            return
+        target_ids = {bot.id for bot in _load_bots_in_session(session, pref_uid, order)}
+        for target_id in source_entry.shared_with_bot_ids:
+            if target_id == source_bot_id or target_id not in target_ids:
+                continue
+            entries = _decode_memory_entries(
+                _read_raw(session, pref_uid, _memory_key(target_id), for_update=True)
+            )
+            by_path = {entry.path: entry for entry in entries}
+            existing_copy = next(
+                (
+                    entry
+                    for entry in entries
+                    if entry.shared_from_bot_id == source_bot_id
+                    and entry.shared_from_path == source_entry.path
+                ),
+                None,
+            )
+            if existing_copy is not None:
+                copy_path = existing_copy.path
+            else:
+                copy_path = source_entry.path
+                if copy_path in by_path:
+                    stem, dot, extension = copy_path.rpartition(".")
+                    if not dot:
+                        stem, extension = copy_path, ""
+                    copy_path = (
+                        f"{stem}.from-{source_bot_id}.{extension}"
+                        if extension
+                        else f"{copy_path}.from-{source_bot_id}"
+                    )
+                if copy_path not in by_path and len(by_path) >= MAX_MEMORY_ENTRIES_PER_BOT:
+                    continue
+            base = existing_copy or source_entry.model_copy(
+                update={
+                    "outcomes": [],
+                    "reuse_count": 0,
+                    "success_count": 0,
+                    "failure_count": 0,
+                    "consecutive_failures": 0,
+                    "last_used_at": None,
+                    "retirement_suggested": False,
+                    "shared_from_bot_id": source_bot_id,
+                    "shared_from_path": source_entry.path,
+                    "shared_with_bot_ids": [],
+                }
+            )
+            updated_copy = base.model_copy(
+                update={
+                    "path": copy_path,
+                    "description": source_entry.description,
+                    "content": source_entry.content,
+                    "updated_at": now_ts,
+                    "kind": "playbook",
+                    "status": "active",
+                    "confidence": source_entry.confidence,
+                    "version": source_entry.version,
+                    "base_version": source_entry.base_version,
+                    "target_path": None,
+                    "goal": source_entry.goal,
+                    "goal_signature": source_entry.goal_signature,
+                    "fingerprint": source_entry.fingerprint,
+                    "inputs": list(source_entry.inputs),
+                    "steps": list(source_entry.steps),
+                    "required_tools": list(source_entry.required_tools),
+                    "success_criteria": list(source_entry.success_criteria),
+                    "source_refs": list(source_entry.source_refs),
+                    "proposed_diff": None,
+                    "reviewed_by": source_entry.reviewed_by,
+                    "reviewed_at": source_entry.reviewed_at,
+                    "revisions": list(source_entry.revisions),
+                    "shared_from_bot_id": source_bot_id,
+                    "shared_from_path": source_entry.path,
+                    "shared_with_bot_ids": [],
+                }
+            )
+            by_path[copy_path] = updated_copy
+            _persist_memory_entries(session, pref_uid, target_id, list(by_path.values()))
+
+    def apply_playbook_review(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        path: str,
+        *,
+        decision: Literal["approve", "reject", "dismiss", "restore", "edit", "rollback"],
+        reviewer: str | None,
+        content: str | None = None,
+        description: str | None = None,
+        target_version: int | None = None,
+    ) -> BotMemoryEntry:
+        """Apply human review actions while preserving playbook revision history."""
+        norm_path = _normalize_memory_path(path)
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+        cleaned_content = validate_playbook_template(content) if content is not None else None
+        cleaned_desc: str | None = None
+        if description is not None:
+            cleaned_desc = validate_memory_text(
+                description.strip(), field_name="description", allow_empty=True
+            )
+            if len(cleaned_desc) > _MAX_MEMORY_DESCRIPTION_CHARS:
+                raise OmnigentError(
+                    f"Memory description cannot exceed {_MAX_MEMORY_DESCRIPTION_CHARS} characters",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+
+        def write(session: Session) -> BotMemoryEntry:
+            source_bot, entries = self._load_memory_for_update(
+                session, user_id, pref_uid, bot_id, now_ts
+            )
+            by_path = {entry.path: entry for entry in entries}
+            existing = by_path.get(norm_path)
+            if existing is None:
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            if existing.kind != "playbook":
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} is not a playbook",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+
+            def persist(entry: BotMemoryEntry, *, propagate: bool = False) -> BotMemoryEntry:
+                by_path[entry.path] = entry
+                _persist_memory_entries(session, pref_uid, source_bot.id, list(by_path.values()))
+                if propagate:
+                    self._sync_shared_copies_in_tx(session, pref_uid, source_bot.id, entry, now_ts)
+                return entry
+
+            if decision in ("reject", "dismiss"):
+                updated = existing.model_copy(
+                    update={
+                        "status": "archived",
+                        "reviewed_by": reviewer,
+                        "reviewed_at": now_ts,
+                        "updated_at": now_ts,
+                    }
+                )
+                return persist(updated)
+
+            if decision == "restore":
+                updated = existing.model_copy(
+                    update={
+                        "status": "active",
+                        "reviewed_by": reviewer,
+                        "reviewed_at": now_ts,
+                        "updated_at": now_ts,
+                    }
+                )
+                revisions = list(updated.revisions)
+                if not any(
+                    revision.version == updated.version and revision.content == updated.content
+                    for revision in revisions
+                ):
+                    revisions.append(
+                        _revision_from_entry(updated, reviewer=reviewer, reviewed_at=now_ts)
+                    )
+                    updated = updated.model_copy(
+                        update={"revisions": revisions[-_MAX_PLAYBOOK_REVISIONS:]}
+                    )
+                return persist(updated, propagate=True)
+
+            if decision == "edit":
+                new_content = cleaned_content if cleaned_content is not None else existing.content
+                new_desc = cleaned_desc if cleaned_desc is not None else existing.description
+                if existing.status == "active":
+                    revisions = list(existing.revisions)
+                    if new_content != existing.content or new_desc != existing.description:
+                        if not any(
+                            revision.version == existing.version
+                            and revision.content == existing.content
+                            for revision in revisions
+                        ):
+                            revisions.append(_revision_from_entry(existing))
+                        next_version = (
+                            max([existing.version, *[revision.version for revision in revisions]])
+                            + 1
+                        )
+                        if next_version <= existing.version:
+                            next_version = existing.version + 1
+                        updated = existing.model_copy(
+                            update={
+                                "content": new_content,
+                                "description": new_desc,
+                                "version": next_version,
+                                "prev_content": existing.content,
+                                "status": "active",
+                                "proposed_diff": None,
+                                "reviewed_by": reviewer,
+                                "reviewed_at": now_ts,
+                                "updated_at": now_ts,
+                            }
+                        )
+                        revisions.append(
+                            _revision_from_entry(updated, reviewer=reviewer, reviewed_at=now_ts)
+                        )
+                        updated = updated.model_copy(
+                            update={"revisions": revisions[-_MAX_PLAYBOOK_REVISIONS:]}
+                        )
+                    else:
+                        updated = existing.model_copy(
+                            update={
+                                "reviewed_by": reviewer,
+                                "reviewed_at": now_ts,
+                                "updated_at": now_ts,
+                            }
+                        )
+                    return persist(updated, propagate=True)
+                diff = existing.proposed_diff
+                if existing.status == "staged" and existing.target_path:
+                    base_entry = by_path.get(existing.target_path)
+                    if base_entry is not None and base_entry.kind == "playbook":
+                        diff = _playbook_diff(
+                            base_entry.content,
+                            new_content,
+                            old_label=f"{base_entry.path}@v{base_entry.version}",
+                            new_label=f"{existing.target_path}@v{existing.version}",
+                        )
+                updated = existing.model_copy(
+                    update={
+                        "content": new_content,
+                        "description": new_desc,
+                        "proposed_diff": diff,
+                        "reviewed_by": reviewer,
+                        "reviewed_at": now_ts,
+                        "updated_at": now_ts,
+                    }
+                )
+                return persist(updated)
+
+            if decision == "rollback":
+                if existing.status != "active":
+                    raise OmnigentError(
+                        "Only active playbooks can be rolled back", code=ErrorCode.INVALID_INPUT
+                    )
+                revisions = list(existing.revisions)
+                chosen: BotPlaybookRevision | None = None
+                if target_version is not None:
+                    chosen = next(
+                        (revision for revision in revisions if revision.version == target_version),
+                        None,
+                    )
+                    if chosen is None and existing.prev_content is not None:
+                        if target_version < existing.version:
+                            chosen = _revision_from_entry(
+                                existing.model_copy(
+                                    update={
+                                        "version": target_version,
+                                        "content": existing.prev_content,
+                                    }
+                                )
+                            )
+                    if chosen is None:
+                        raise OmnigentError(
+                            f"Revision {target_version} not found for {norm_path!r}",
+                            code=ErrorCode.NOT_FOUND,
+                        )
+                else:
+                    earlier = [
+                        revision for revision in revisions if revision.version < existing.version
+                    ]
+                    if earlier:
+                        chosen = max(earlier, key=lambda revision: revision.version)
+                    else:
+                        others = [
+                            revision
+                            for revision in revisions
+                            if revision.version != existing.version
+                        ]
+                        if others:
+                            chosen = max(others, key=lambda revision: revision.version)
+                    if chosen is None and existing.prev_content is not None:
+                        chosen = BotPlaybookRevision(
+                            version=max(1, existing.version - 1),
+                            content=existing.prev_content,
+                            description=existing.description,
+                            inputs=list(existing.inputs),
+                            steps=list(existing.steps),
+                            required_tools=list(existing.required_tools),
+                            success_criteria=list(existing.success_criteria),
+                            source_refs=list(existing.source_refs),
+                            confidence=existing.confidence,
+                            created_at=existing.updated_at,
+                        )
+                if chosen is None:
+                    raise OmnigentError(
+                        f"Playbook {norm_path!r} has no previous approved revision "
+                        "to roll back to",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                updated = existing.model_copy(
+                    update={
+                        "content": chosen.content,
+                        "description": chosen.description,
+                        "inputs": list(chosen.inputs),
+                        "steps": list(chosen.steps),
+                        "required_tools": list(chosen.required_tools),
+                        "success_criteria": list(chosen.success_criteria),
+                        "source_refs": list(chosen.source_refs),
+                        "confidence": chosen.confidence,
+                        "version": chosen.version,
+                        "prev_content": existing.content,
+                        "status": "active",
+                        "proposed_diff": _playbook_diff(
+                            existing.content,
+                            chosen.content,
+                            old_label=f"{existing.path}@v{existing.version}",
+                            new_label=f"{existing.path}@v{chosen.version}",
+                        ),
+                        "reviewed_by": reviewer,
+                        "reviewed_at": now_ts,
+                        "updated_at": now_ts,
+                    }
+                )
+                if not any(
+                    revision.version == chosen.version and revision.content == chosen.content
+                    for revision in revisions
+                ):
+                    revisions.append(chosen)
+                    updated = updated.model_copy(
+                        update={"revisions": revisions[-_MAX_PLAYBOOK_REVISIONS:]}
+                    )
+                return persist(updated, propagate=True)
+
+            if decision == "approve":
+                if existing.status != "staged":
+                    raise OmnigentError(
+                        "Only staged playbook drafts can be approved",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                if existing.target_path and existing.target_path != existing.path:
+                    target_path = existing.target_path
+                    base_entry = by_path.get(target_path)
+                    if base_entry is not None and base_entry.kind != "playbook":
+                        raise OmnigentError(
+                            f"Target {target_path!r} is not a playbook",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    revisions = (
+                        list(base_entry.revisions)
+                        if base_entry is not None
+                        else list(existing.revisions)
+                    )
+                    if base_entry is not None and not any(
+                        revision.version == base_entry.version
+                        and revision.content == base_entry.content
+                        for revision in revisions
+                    ):
+                        revisions.append(_revision_from_entry(base_entry))
+                    previous_version = base_entry.version if base_entry is not None else 0
+                    next_version = max(
+                        previous_version,
+                        existing.version,
+                        *[revision.version for revision in revisions],
+                    )
+                    if next_version <= previous_version:
+                        next_version = previous_version + 1
+                    promoted = existing.model_copy(
+                        update={
+                            "path": target_path,
+                            "status": "active",
+                            "version": next_version,
+                            "base_version": (
+                                previous_version
+                                if base_entry is not None
+                                else existing.base_version
+                            ),
+                            "target_path": None,
+                            "prev_content": (
+                                base_entry.content
+                                if base_entry is not None
+                                else existing.prev_content
+                            ),
+                            "proposed_diff": None,
+                            "reviewed_by": reviewer,
+                            "reviewed_at": now_ts,
+                            "updated_at": now_ts,
+                        }
+                    )
+                    revisions.append(
+                        _revision_from_entry(promoted, reviewer=reviewer, reviewed_at=now_ts)
+                    )
+                    promoted = promoted.model_copy(
+                        update={"revisions": revisions[-_MAX_PLAYBOOK_REVISIONS:]}
+                    )
+                    by_path.pop(norm_path, None)
+                    by_path[target_path] = promoted
+                    _persist_memory_entries(
+                        session, pref_uid, source_bot.id, list(by_path.values())
+                    )
+                    self._sync_shared_copies_in_tx(
+                        session, pref_uid, source_bot.id, promoted, now_ts
+                    )
+                    return promoted
+                revisions = list(existing.revisions)
+                next_version = max(
+                    [existing.version, *[revision.version for revision in revisions]]
+                )
+                if next_version <= 0:
+                    next_version = 1
+                approved = existing.model_copy(
+                    update={
+                        "status": "active",
+                        "version": next_version,
+                        "target_path": None,
+                        "proposed_diff": None,
+                        "reviewed_by": reviewer,
+                        "reviewed_at": now_ts,
+                        "updated_at": now_ts,
+                    }
+                )
+                if not any(
+                    revision.version == approved.version and revision.content == approved.content
+                    for revision in revisions
+                ):
+                    revisions.append(
+                        _revision_from_entry(approved, reviewer=reviewer, reviewed_at=now_ts)
+                    )
+                approved = approved.model_copy(
+                    update={"revisions": revisions[-_MAX_PLAYBOOK_REVISIONS:]}
+                )
+                return persist(approved, propagate=True)
+
+            raise OmnigentError(
+                f"Unsupported playbook review decision {decision!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+        return run_write_transaction(self._session_immediate, "apply_bot_playbook_review", write)
+
+    def share_playbook(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        path: str,
+        *,
+        target_bot_ids: list[str],
+        reviewer: str | None,
+    ) -> BotMemoryEntry:
+        """Actively approve-scoped sharing of an approved playbook to selected bots."""
+        norm_path = _normalize_memory_path(path)
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+        requested = [
+            item.strip() for item in target_bot_ids if isinstance(item, str) and item.strip()
+        ]
+
+        def write(session: Session) -> BotMemoryEntry:
+            source_bot, entries = self._load_memory_for_update(
+                session, user_id, pref_uid, bot_id, now_ts
+            )
+            by_path = {entry.path: entry for entry in entries}
+            source_entry = by_path.get(norm_path)
+            if source_entry is None:
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            if source_entry.kind != "playbook":
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} is not a playbook",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if source_entry.status != "active":
+                raise OmnigentError(
+                    "Approve a playbook before sharing it with other bots",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            order = _decode_roster(_read_raw(session, pref_uid, _BOT_ROSTER_KEY))
+            bots = _load_bots_in_session(session, pref_uid, order) if order else [source_bot]
+            by_identifier: dict[str, BotRecord] = {}
+            for candidate in bots:
+                by_identifier[candidate.id] = candidate
+                by_identifier[candidate.slug] = candidate
+            resolved_ids: list[str] = []
+            for identifier in requested:
+                candidate = by_identifier.get(identifier)
+                if candidate is None:
+                    raise OmnigentError(f"Bot {identifier!r} not found", code=ErrorCode.NOT_FOUND)
+                if candidate.id != source_bot.id and candidate.id not in resolved_ids:
+                    resolved_ids.append(candidate.id)
+            previous_ids = set(source_entry.shared_with_bot_ids)
+            updated_source = source_entry.model_copy(
+                update={
+                    "shared_with_bot_ids": resolved_ids,
+                    "reviewed_by": reviewer if reviewer is not None else source_entry.reviewed_by,
+                    "reviewed_at": now_ts,
+                    "updated_at": now_ts,
+                }
+            )
+            by_path[norm_path] = updated_source
+            _persist_memory_entries(session, pref_uid, source_bot.id, list(by_path.values()))
+            self._sync_shared_copies_in_tx(
+                session, pref_uid, source_bot.id, updated_source, now_ts
+            )
+            for removed_id in previous_ids - set(resolved_ids):
+                if removed_id == source_bot.id:
+                    continue
+                target_entries = _decode_memory_entries(
+                    _read_raw(session, pref_uid, _memory_key(removed_id), for_update=True)
+                )
+                kept = [
+                    entry
+                    for entry in target_entries
+                    if not (
+                        entry.shared_from_bot_id == source_bot.id
+                        and entry.shared_from_path == source_entry.path
+                    )
+                ]
+                if len(kept) != len(target_entries):
+                    _persist_memory_entries(session, pref_uid, removed_id, kept)
+            return updated_source
+
+        return run_write_transaction(self._session_immediate, "share_bot_playbook", write)
+
+    def record_playbook_outcome(
+        self,
+        user_id: str | None,
+        bot_id: str,
+        path: str,
+        *,
+        success: bool,
+        tools_used: list[str] | None = None,
+        session_id: str | None = None,
+        note: str = "",
+        recorded_by: str | None = None,
+    ) -> BotMemoryEntry:
+        """Track reuse outcomes and suggest retirement after repeated failures."""
+        norm_path = _normalize_memory_path(path)
+        pref_uid = _pref_user_id(user_id)
+        now_ts = int(time.time())
+        cleaned_tools = list(
+            dict.fromkeys(
+                tool.strip()
+                for tool in (tools_used or [])
+                if isinstance(tool, str) and tool.strip()
+            )
+        )[:20]
+        cleaned_note = validate_memory_text(
+            (note or "").strip()[:500], field_name="note", allow_empty=True
+        )
+
+        def write(session: Session) -> BotMemoryEntry:
+            _source_bot, entries = self._load_memory_for_update(
+                session, user_id, pref_uid, bot_id, now_ts
+            )
+            by_path = {entry.path: entry for entry in entries}
+            existing = by_path.get(norm_path)
+            if existing is None:
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            if existing.kind != "playbook":
+                raise OmnigentError(
+                    f"Memory entry {norm_path!r} is not a playbook",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if existing.status != "active":
+                raise OmnigentError(
+                    "Outcomes can only be recorded for approved playbooks",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            required = list(existing.required_tools)
+            unexpected = (
+                [tool for tool in cleaned_tools if tool not in required] if required else []
+            )
+            effective_success = bool(success) and not unexpected
+            outcome = BotPlaybookOutcome(
+                success=effective_success,
+                tools_used=cleaned_tools,
+                unexpected_tools=unexpected,
+                session_id=session_id,
+                note=cleaned_note,
+                recorded_by=recorded_by,
+                recorded_at=now_ts,
+            )
+            outcomes = [*existing.outcomes, outcome][-_MAX_PLAYBOOK_OUTCOMES:]
+            reuse_count = existing.reuse_count + 1
+            success_count = existing.success_count + (1 if effective_success else 0)
+            failure_count = existing.failure_count + (0 if effective_success else 1)
+            consecutive_failures = 0 if effective_success else existing.consecutive_failures + 1
+            updated = existing.model_copy(
+                update={
+                    "outcomes": outcomes,
+                    "reuse_count": reuse_count,
+                    "success_count": success_count,
+                    "failure_count": failure_count,
+                    "consecutive_failures": consecutive_failures,
+                    "last_used_at": now_ts,
+                    "retirement_suggested": consecutive_failures >= 3
+                    or (failure_count >= 3 and success_count == 0),
+                    "updated_at": now_ts,
+                }
+            )
+            by_path[norm_path] = updated
+            _persist_memory_entries(session, pref_uid, _source_bot.id, list(by_path.values()))
+            return updated
+
+        return run_write_transaction(self._session_immediate, "record_bot_playbook_outcome", write)
 
     def record_exchange(
         self, user_id: str | None, exchange: BotExchangeRecord
@@ -2449,6 +3234,9 @@ __all__ = [
     "BotDreamRunRecord",
     "BotExchangeRecord",
     "BotMemoryEntry",
+    "BotPlaybookOutcome",
+    "BotPlaybookRevision",
+    "BotPlaybookSourceRef",
     "BotRecord",
     "BotSessionSnapshot",
     "BotStore",

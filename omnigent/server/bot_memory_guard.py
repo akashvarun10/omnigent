@@ -90,6 +90,59 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
 _SECTION_SPLIT_RE = re.compile(r"\s*§\s*")
 
+_GENERIC_CREDENTIAL_RE = re.compile(
+    r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"client[_-]?secret|authorization|cookie|set-cookie)\s*[:=]\s*)"
+    r"(?:(?:Bearer|Basic)\s+)?[^\s,;\"']+"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_HOME_PATH_RE = re.compile(
+    r"(?:(?:/Users|/home)/[^/\s\"'`]+(?:/[^\s\"'`]*)?|"
+    r"[A-Za-z]:\\Users\\[^\\\s\"'`]+(?:\\[^\s\"'`]*)?)"
+)
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_LONG_ID_RE = re.compile(r"\b\d{6,}\b")
+
+
+def redact_credentials(text: str) -> str:
+    """Replace credential-like values in text without rejecting the surrounding content."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = text
+    for pattern in _SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    cleaned = _GENERIC_CREDENTIAL_RE.sub(lambda match: f"{match.group(1)}[REDACTED]", cleaned)
+    return _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+
+
+def parameterize_user_values(text: str, *, user_id: str | None = None) -> str:
+    """Strip credentials and replace user-specific values with template parameters."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = redact_credentials(text)
+    if user_id:
+        owner = user_id.strip()
+        if owner:
+            cleaned = re.sub(
+                re.escape(owner), "{{email}}" if "@" in owner else "{{user}}", cleaned
+            )
+        local_part = owner.split("@", 1)[0]
+        if len(local_part) >= 3:
+            cleaned = re.sub(
+                rf"(?i)(?<![A-Za-z0-9_]){re.escape(local_part)}(?![A-Za-z0-9_])",
+                "{{user}}",
+                cleaned,
+            )
+    cleaned = _EMAIL_RE.sub("{{email}}", cleaned)
+    cleaned = _HOME_PATH_RE.sub("{{path}}", cleaned)
+    cleaned = _URL_RE.sub("{{url}}", cleaned)
+    cleaned = _UUID_RE.sub("{{id}}", cleaned)
+    return _LONG_ID_RE.sub("{{id}}", cleaned)
+
 
 def curated_char_count(entries: Sequence[str]) -> int:
     """Return rendered character count including section delimiters."""
@@ -255,7 +308,9 @@ __all__ = [
     "curated_char_count",
     "curated_usage_percent",
     "format_budget_usage",
+    "parameterize_user_values",
     "parse_curated_entries",
+    "redact_credentials",
     "validate_curated_entries",
     "validate_memory_text",
     "validate_playbook_template",

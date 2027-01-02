@@ -26,6 +26,14 @@ from omnigent.entities import Conversation, ConversationItem, MessageData
 from omnigent.entities.scheduled_task import MAX_SCHEDULED_TASK_POLICIES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.messaging.contracts import ChannelType, VerifiedInboundEvent, WebhookRejected
+from omnigent.messaging.identity import (
+    MESSAGING_REPLY_SESSION_LABEL_KEY,
+    MESSAGING_REPLY_THREAD_LABEL_KEY,
+    REMOTE_CHANNEL_SESSION_LABEL_KEY,
+    is_memory_isolated_session,
+)
+from omnigent.messaging.store import ChannelRecord, MessagingStore, PairingRecord
 from omnigent.planes.session_harness import resolve_continuation_harness
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
@@ -49,6 +57,7 @@ from omnigent.server.bot_memory_guard import (
     parse_curated_entries,
 )
 from omnigent.server.bot_memory_provider import BotMemoryProvider, HindsightRecallMode
+from omnigent.server.bot_playbooks import BotPlaybookSynthesizer
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS, reject_proactive_agent_id
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._host_launch import resolve_host_liveness_window_s
@@ -57,6 +66,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
 )
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
+from omnigent.server.routes.messaging import create_messaging_router
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.session_policies import require_registered_policy_handler
 from omnigent.server.schemas import (
@@ -366,7 +376,41 @@ class BotPlaybookReviewRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
-    decision: Literal["approve", "reject", "restore"]
+    decision: Literal["approve", "reject", "dismiss", "restore", "edit", "rollback", "share"]
+    content: str | None = Field(default=None, max_length=MAX_MEMORY_CONTENT_BYTES)
+    description: str | None = Field(default=None, max_length=_MAX_MEMORY_DESC_INPUT_CHARS)
+    version: int | None = Field(default=None, ge=1)
+    shared_with_bot_ids: list[str] | None = Field(default=None, max_length=50)
+
+
+class BotPlaybookGenerateRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/playbooks/generate``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    session_ids: list[str] | None = Field(default=None, max_length=100)
+    min_runs: int = Field(default=2, ge=2, le=10)
+
+
+class BotPlaybookShareRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/playbooks/share``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
+    shared_with_bot_ids: list[str] = Field(default_factory=list, max_length=50)
+
+
+class BotPlaybookOutcomeRequest(BaseModel):
+    """Body of ``POST /v1/bots/{bot_id}/playbooks/outcomes``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=_MAX_MEMORY_PATH_CHARS)
+    success: bool
+    tools_used: list[str] = Field(default_factory=list, max_length=20)
+    session_id: str | None = Field(default=None, max_length=200)
+    note: str = Field(default="", max_length=1000)
 
 
 class BotMemoryPinRequest(BaseModel):
@@ -712,8 +756,19 @@ def create_bots_router(
             source = require_private_bound_source(
                 request, user_id, conversation_store, permission_store, owner_private=True
             )
+            if is_memory_isolated_session(source.labels):
+                raise OmnigentError(
+                    "Private bot tools and memory are unavailable in isolated sessions",
+                    code=ErrorCode.FORBIDDEN,
+                )
             return user_id, source
-        return user_id, conversation_store.get_conversation(raw_source_id)
+        source = conversation_store.get_conversation(raw_source_id)
+        if source is not None and is_memory_isolated_session(source.labels):
+            raise OmnigentError(
+                "Private bot tools and memory are unavailable in isolated sessions",
+                code=ErrorCode.FORBIDDEN,
+            )
+        return user_id, source
 
     def _require_bot(user_id: str | None, bot_id: str) -> BotRecord:
         bot = bot_store.get_bot(user_id, bot_id)
@@ -1019,6 +1074,7 @@ def create_bots_router(
         handoff_status: str | None = None,
         additional_labels: dict[str, str] | None = None,
         fallback_agent_id: str | None = None,
+        extra_labels: dict[str, str] | None = None,
     ) -> tuple[Any, str]:
         session_create = getattr(request.app.state, "session_create", None)
         if session_create is None:
@@ -1068,29 +1124,31 @@ def create_bots_router(
             project_id=project_id,
             initial_input=initial_input,
         )
-        extra_labels: dict[str, str] = {
+        session_labels: dict[str, str] = {
             BOT_ID_LABEL_KEY: bot.id,
             BOT_SLUG_LABEL_KEY: bot.slug,
             BOT_THREAD_KIND_LABEL_KEY: thread_kind,
         }
         if handoff_source_id:
-            extra_labels[HANDOFF_SOURCE_LABEL_KEY] = handoff_source_id
+            session_labels[HANDOFF_SOURCE_LABEL_KEY] = handoff_source_id
         if handoff_mode:
-            extra_labels[HANDOFF_MODE_LABEL_KEY] = handoff_mode
+            session_labels[HANDOFF_MODE_LABEL_KEY] = handoff_mode
         if handoff_source_harness:
-            extra_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = handoff_source_harness
+            session_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = handoff_source_harness
         if handoff_transfer_id:
-            extra_labels[HANDOFF_TRANSFER_LABEL_KEY] = handoff_transfer_id
+            session_labels[HANDOFF_TRANSFER_LABEL_KEY] = handoff_transfer_id
         if handoff_status:
-            extra_labels[HANDOFF_STATUS_LABEL_KEY] = handoff_status
+            session_labels[HANDOFF_STATUS_LABEL_KEY] = handoff_status
         if additional_labels:
-            extra_labels.update(additional_labels)
+            session_labels.update(additional_labels)
+        if extra_labels:
+            session_labels.update(extra_labels)
 
         session_resp = await session_create(
             request,
             user_id,
             create_body,
-            extra_labels=extra_labels,
+            extra_labels=session_labels,
             bot_policies=tuple(bot.session_policies),
             allow_agent_caller=True,
         )
@@ -3375,9 +3433,15 @@ def create_bots_router(
         bot_id: str,
         path: str | None = Query(default=None, max_length=_MAX_MEMORY_PATH_CHARS),
     ) -> dict[str, Any]:
-        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
         entries = await asyncio.to_thread(bot_store.list_memory, user_id, bot.id)
+        if source_session is not None:
+            entries = [
+                entry
+                for entry in entries
+                if not (entry.kind == "playbook" and entry.status == "staged")
+            ]
         if path is not None:
             normalized = path.strip()
             match = next((e for e in entries if e.path == normalized), None)
@@ -3431,19 +3495,148 @@ def create_bots_router(
         deleted = await asyncio.to_thread(bot_store.delete_memory, user_id, bot.id, path)
         return {"deleted": deleted}
 
+    @router.get("/bots/{bot_id}/playbooks")
+    async def list_bot_playbooks(request: Request, bot_id: str) -> dict[str, Any]:
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        entries = await asyncio.to_thread(bot_store.list_memory, user_id, bot.id)
+        playbooks = [entry for entry in entries if entry.kind == "playbook"]
+        if source_session is not None:
+            playbooks = [entry for entry in playbooks if entry.status != "staged"]
+        return {
+            "playbooks": [entry.model_dump() for entry in playbooks],
+            "drafts": [entry.model_dump() for entry in playbooks if entry.status == "staged"],
+            "active": [entry.model_dump() for entry in playbooks if entry.status == "active"],
+        }
+
+    @router.post("/bots/{bot_id}/playbooks/generate")
+    @router.post("/bots/{bot_id}/playbooks/suggest")
+    async def generate_bot_playbooks(
+        request: Request,
+        bot_id: str,
+        body: BotPlaybookGenerateRequest | None = None,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        owned_convs = await asyncio.to_thread(_list_owned_conversations, user_id, limit=200)
+        home_conv, active_sessions = await asyncio.to_thread(
+            _collect_bot_sessions, user_id, bot, owned_convs=owned_convs
+        )
+        bot_sessions = list(active_sessions)
+        if home_conv is not None and all(conv.id != home_conv.id for conv in bot_sessions):
+            bot_sessions.append(home_conv)
+        sessions = bot_sessions
+        if body is not None and body.session_ids is not None:
+            by_id = {conv.id: conv for conv in owned_convs}
+            for conv in bot_sessions:
+                by_id.setdefault(conv.id, conv)
+            selected = []
+            for session_id in dict.fromkeys(body.session_ids):
+                conv = by_id.get(session_id)
+                if conv is None:
+                    raise OmnigentError(
+                        f"Session {session_id!r} not found", code=ErrorCode.NOT_FOUND
+                    )
+                belongs = (
+                    conv.id == bot.home_session_id
+                    or conv.id in bot.thread_session_ids
+                    or (conv.labels or {}).get(BOT_ID_LABEL_KEY) == bot.id
+                )
+                if not belongs:
+                    raise OmnigentError(
+                        f"Session {session_id!r} does not belong to bot {bot.name!r}",
+                        code=ErrorCode.NOT_FOUND,
+                    )
+                selected.append(conv)
+            sessions = selected
+        synthesizer = BotPlaybookSynthesizer(
+            bot_store=bot_store,
+            conversation_store=conversation_store,
+        )
+        return await asyncio.to_thread(
+            synthesizer.generate,
+            user_id,
+            bot.id,
+            conversations=sessions,
+            min_runs=body.min_runs if body is not None else 2,
+        )
+
     @router.post("/bots/{bot_id}/playbooks/review")
     async def review_bot_playbook(
         request: Request,
         bot_id: str,
         body: BotPlaybookReviewRequest,
     ) -> dict[str, Any]:
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
+        if source_session is not None:
+            raise OmnigentError(
+                "Playbook review requires a human reviewer", code=ErrorCode.FORBIDDEN
+            )
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        reviewer = user_id or RESERVED_USER_LOCAL
+        if body.decision == "share":
+            entry = await asyncio.to_thread(
+                bot_store.share_playbook,
+                user_id,
+                bot.id,
+                body.path,
+                target_bot_ids=body.shared_with_bot_ids or [],
+                reviewer=reviewer,
+            )
+            return entry.model_dump()
+        entry = await asyncio.to_thread(
+            bot_store.apply_playbook_review,
+            user_id,
+            bot.id,
+            body.path,
+            decision=body.decision,
+            reviewer=reviewer,
+            content=body.content,
+            description=body.description,
+            target_version=body.version,
+        )
+        return entry.model_dump()
+
+    @router.post("/bots/{bot_id}/playbooks/share")
+    async def share_bot_playbook(
+        request: Request,
+        bot_id: str,
+        body: BotPlaybookShareRequest,
+    ) -> dict[str, Any]:
+        user_id, source_session = await asyncio.to_thread(_resolve_caller, request)
+        if source_session is not None:
+            raise OmnigentError(
+                "Playbook sharing requires a human reviewer", code=ErrorCode.FORBIDDEN
+            )
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        entry = await asyncio.to_thread(
+            bot_store.share_playbook,
+            user_id,
+            bot.id,
+            body.path,
+            target_bot_ids=body.shared_with_bot_ids,
+            reviewer=user_id or RESERVED_USER_LOCAL,
+        )
+        return entry.model_dump()
+
+    @router.post("/bots/{bot_id}/playbooks/outcomes")
+    async def record_bot_playbook_outcome(
+        request: Request,
+        bot_id: str,
+        body: BotPlaybookOutcomeRequest,
+    ) -> dict[str, Any]:
         user_id, _ = await asyncio.to_thread(_resolve_caller, request)
         bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
-        next_status: Literal["active", "archived"] = (
-            "archived" if body.decision == "reject" else "active"
-        )
         entry = await asyncio.to_thread(
-            bot_store.set_memory_status, user_id, bot.id, body.path, next_status
+            bot_store.record_playbook_outcome,
+            user_id,
+            bot.id,
+            body.path,
+            success=body.success,
+            tools_used=body.tools_used,
+            session_id=body.session_id,
+            note=body.note,
+            recorded_by=user_id or RESERVED_USER_LOCAL,
         )
         return entry.model_dump()
 
@@ -3730,7 +3923,28 @@ def create_bots_router(
             conversation_store=conversation_store,
         )
         run_record = await asyncio.to_thread(consolidator.run, user_id, bot.id, trigger=trigger)
-        return {"run": run_record.model_dump()}
+        suggestions: list[dict[str, Any]] = []
+        if trigger == "manual":
+            owned_convs = await asyncio.to_thread(_list_owned_conversations, user_id, limit=200)
+            home_conv, active_sessions = await asyncio.to_thread(
+                _collect_bot_sessions, user_id, bot, owned_convs=owned_convs
+            )
+            sessions = list(active_sessions)
+            if home_conv is not None and all(conv.id != home_conv.id for conv in sessions):
+                sessions.append(home_conv)
+            synthesizer = BotPlaybookSynthesizer(
+                bot_store=bot_store,
+                conversation_store=conversation_store,
+            )
+            suggestion_result = await asyncio.to_thread(
+                synthesizer.generate, user_id, bot.id, conversations=sessions
+            )
+            suggestions = suggestion_result["drafts"]
+        return {
+            "run": run_record.model_dump(),
+            "drafts": suggestions,
+            "suggestions": suggestions,
+        }
 
     @router.get("/bots/{bot_id}/dream-runs")
     async def list_bot_dream_runs(
@@ -3877,5 +4091,133 @@ def create_bots_router(
             }
 
         return await asyncio.to_thread(_collect_metrics)
+
+    # ── Universal messaging channels, pairing and delivery ledger ───────────
+
+    async def _messaging_create_session(
+        request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        event: VerifiedInboundEvent,
+        channel: ChannelRecord,
+        pairing: PairingRecord,
+        session_scope: str,
+    ) -> str:
+        del pairing
+        if session_scope == "home":
+            if channel.channel_type != "dm" or event.channel_type is not ChannelType.DM:
+                raise WebhookRejected(
+                    403,
+                    "home_scope_forbidden",
+                    "Private Home Chat is available only for explicit 1:1 owner DMs",
+                )
+            home_id = bot.home_session_id
+            if not home_id:
+                raise WebhookRejected(
+                    403,
+                    "home_scope_unavailable",
+                    "This bot has no private Home Chat session to continue",
+                )
+            home = await asyncio.to_thread(conversation_store.get_conversation, home_id)
+            if (
+                home is None
+                or home.archived
+                or (home.labels or {}).get(BOT_ID_LABEL_KEY) != bot.id
+            ):
+                raise WebhookRejected(
+                    403,
+                    "home_scope_unavailable",
+                    "This bot's private Home Chat session is unavailable",
+                )
+            if permission_store is not None:
+                from omnigent.server.session_orchestration import require_owned_session
+
+                try:
+                    await asyncio.to_thread(
+                        require_owned_session,
+                        home_id,
+                        user_id or RESERVED_USER_LOCAL,
+                        conversation_store,
+                        permission_store,
+                        private=True,
+                        owner_private=True,
+                    )
+                except OmnigentError as exc:
+                    raise WebhookRejected(
+                        403,
+                        "home_scope_denied",
+                        "The owner does not have private access to this Home Chat session",
+                    ) from exc
+            return home_id
+        isolated_labels = {
+            BOT_NO_MEMORY_LABEL_KEY: "1",
+            REMOTE_CHANNEL_SESSION_LABEL_KEY: "1",
+            MESSAGING_REPLY_SESSION_LABEL_KEY: "1",
+        }
+        session_resp, _resolved_agent = await _create_bot_session(
+            request,
+            user_id,
+            bot,
+            thread_kind="topic",
+            title=f"{bot.name} · {event.provider.value} {event.external_channel_id}",
+            extra_labels=isolated_labels,
+        )
+        await asyncio.to_thread(
+            bot_store.update_bot,
+            user_id,
+            bot.id,
+            thread_session_ids=_append_thread_id(bot.thread_session_ids, session_resp.id),
+        )
+        return str(session_resp.id)
+
+    async def _messaging_bind_thread(
+        request: Request,
+        session_id: str,
+        thread_id: str,
+    ) -> None:
+        del request
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            session_id,
+            {
+                MESSAGING_REPLY_SESSION_LABEL_KEY: "1",
+                MESSAGING_REPLY_THREAD_LABEL_KEY: thread_id,
+            },
+        )
+
+    async def _messaging_dispatch(
+        request: Request,
+        user_id: str | None,
+        session_id: str,
+        envelope: str,
+        event: VerifiedInboundEvent,
+        channel: ChannelRecord,
+        pairing: PairingRecord,
+    ) -> bool:
+        del channel, pairing, event
+        delivered, _failure = await _dispatch_bot_envelope(
+            request,
+            user_id,
+            session_id,
+            envelope,
+            exchange_id=f"msg_{uuid.uuid4().hex}",
+        )
+        return delivered
+
+    messaging_location = getattr(conversation_store, "storage_location", None)
+    if isinstance(messaging_location, str) and messaging_location:
+        messaging_store = MessagingStore(messaging_location)
+        router.include_router(
+            create_messaging_router(
+                messaging_store,
+                bot_store=bot_store,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                session_bridge=_messaging_create_session,
+                dispatch_bridge=_messaging_dispatch,
+                thread_binder=_messaging_bind_thread,
+            )
+        )
 
     return router

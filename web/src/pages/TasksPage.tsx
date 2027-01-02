@@ -38,6 +38,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
 import { useOmnigentAnalytics, useOmnigentPageView } from "@/lib/analytics";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
+import { MonitorsPanel } from "@/components/monitors/MonitorsPanel";
 import { AutomationListPaletteCommands } from "@/components/scheduled/automationListPaletteCommands";
 import { AutomationsIntro } from "@/components/scheduled/AutomationsIntro";
 import { ScheduledTaskRow } from "@/components/scheduled/ScheduledTaskRow";
@@ -170,6 +171,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   const replaceSearchParams = useReplaceSearchParams();
   const info = useServerInfo();
   const sharedListAvailable = sharedAutomationsListed(info);
+  const monitorsAvailable = info !== "loading" && info.monitors_available === true;
   const requestedViewParam = searchParams.get("view");
   // A linked Shared tab waits for the server's capabilities rather than bouncing.
   const view =
@@ -177,9 +179,17 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
       ? "templates"
       : requestedViewParam === "shared" && (info === "loading" || sharedListAvailable)
         ? "shared"
-        : "yours";
+        : requestedViewParam === "monitors" && (info === "loading" || monitorsAvailable)
+          ? "monitors"
+          : "yours";
   useOmnigentPageView(
-    view === "templates" ? "tasks.templates" : view === "shared" ? "tasks.shared" : "tasks",
+    view === "templates"
+      ? "tasks.templates"
+      : view === "shared"
+        ? "tasks.shared"
+        : view === "monitors"
+          ? "tasks.monitors"
+          : "tasks",
   );
   const {
     data: tasks,
@@ -455,7 +465,8 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           trackValueChange("tasks.view", "tabs", value, { valueHasNoPii: true });
           setSearchParams((current) => {
             const next = new URLSearchParams(current);
-            if (value === "templates" || value === "shared") next.set("view", value);
+            if (value === "templates" || value === "shared" || value === "monitors")
+              next.set("view", value);
             else next.delete("view");
             return next;
           });
@@ -490,6 +501,11 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           {(sharedListAvailable || view === "shared") && (
             <TabsTrigger value="shared" className="h-8 flex-none px-3">
               Shared with me
+            </TabsTrigger>
+          )}
+          {(monitorsAvailable || view === "monitors") && (
+            <TabsTrigger value="monitors" className="h-8 flex-none px-3">
+              Monitors
             </TabsTrigger>
           )}
           <TabsTrigger value="templates" className="h-8 flex-none px-3">
@@ -612,6 +628,9 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
             </div>
           )}
         </TabsContent>
+        <TabsContent value="monitors" className="mt-4">
+          <MonitorsPanel />
+        </TabsContent>
         <TabsContent value="templates" className="mt-4">
           {triggersSupported ? (
             <TemplateGallery onPick={openFromTemplate} />
@@ -630,7 +649,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           onOpenChange={setShareOpen}
         />
       )}
-      {isFeatureEnabled(info, "quick_pick_palette") && (
+      {isFeatureEnabled(info, "quick_pick_palette") && view !== "monitors" && (
         <AutomationListPaletteCommands
           view={view}
           tasks={tasks}

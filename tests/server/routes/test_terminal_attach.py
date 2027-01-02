@@ -906,6 +906,52 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
     )
 
 
+async def test_attach_terminal_bytes_reach_only_the_selected_terminal(app: FastAPI) -> None:
+    """Each attach routes browser input only to the terminal named in its path."""
+    first_conn = _FakeRunnerWSConn(wait_close_after=1)
+    second_conn = _FakeRunnerWSConn(wait_close_after=1)
+    connections = {"terminal_bash_s1": first_conn, "terminal_bash_s2": second_conn}
+    paths: list[str] = []
+
+    class _PerTerminalFactory:
+        def __call__(self, path: str):
+            paths.append(path)
+            terminal_id = next(key for key in connections if key in path)
+            conn = connections[terminal_id]
+
+            class _CM:
+                async def __aenter__(self_inner) -> _FakeRunnerWSConn:
+                    return conn
+
+                async def __aexit__(self_inner, exc_type, exc, tb) -> None:
+                    return None
+
+            return _CM()
+
+    set_runner_ws_factory(_PerTerminalFactory())
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ) as first_ws:
+        first_ws.send_bytes(b"first-only\n")
+        with pytest.raises(WebSocketDisconnect):
+            first_ws.receive_bytes()
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s2/attach"
+    ) as second_ws:
+        second_ws.send_bytes(b"second-only\n")
+        with pytest.raises(WebSocketDisconnect):
+            second_ws.receive_bytes()
+
+    assert paths == [
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach?read_only=false",
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s2/attach?read_only=false",
+    ]
+    assert first_conn.received == [b"first-only\n"]
+    assert second_conn.received == [b"second-only\n"]
+
+
 # ── WS attach: local fallback when no ws factory ─────────
 
 

@@ -124,6 +124,7 @@ from omnigent.server.activity_logging import (
     ServerActivityObserver,
     install_server_activity_observer,
 )
+from omnigent.server.agent_swarms import create_swarm_runs_router
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -196,6 +197,8 @@ from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.main_session import create_main_session_router
 from omnigent.server.routes.memory import create_memory_router
+from omnigent.server.routes.mission_control import create_mission_control_router
+from omnigent.server.routes.monitors import create_monitors_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -266,6 +269,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.memory_store import MemoryStore
+from omnigent.stores.monitor_store import MonitorStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.policy_store import PolicyStore
 from omnigent.stores.preference_store import PreferenceStore
@@ -278,6 +282,7 @@ from omnigent.stores.project_store.access import (
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.dispatch import ScheduledTaskDispatchStore
 from omnigent.stores.space_store import SpaceStore
+from omnigent.stores.swarm_store import open_swarm_store
 from omnigent.stores.user_settings_store import (
     open_user_settings_store,
     session_owner_title_instructions,
@@ -419,6 +424,8 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
+    # Whether proactive monitors (``/v1/monitors``) are configured.
+    monitors_available: bool = False
     # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
     # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
@@ -2736,6 +2743,7 @@ def create_app(
     scheduled_task_dispatch: ScheduledTaskDispatchHooks | None = None,
     scheduled_task_scheduler_config: ScheduledTaskSchedulerConfig | None = None,
     inbox_item_store: InboxItemStore | None = None,
+    monitor_store: MonitorStore | None = None,
     sidebar_owner_filter_all_default: DeploymentGate | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
@@ -3225,6 +3233,14 @@ def create_app(
     )
     user_settings_store = open_user_settings_store(conversation_store)
     bot_store = open_bot_store(conversation_store)
+    swarm_store = open_swarm_store(conversation_store)
+    from omnigent.server.swarm_orchestration import SwarmOrchestrationService
+
+    swarm_service = (
+        SwarmOrchestrationService(swarm_store, artifact_store=artifact_store)
+        if swarm_store is not None
+        else None
+    )
     background_title_coordinator = BackgroundSessionTitleCoordinator(
         conversation_store,
         RunnerBackgroundTitleGenerator(runner_router),
@@ -3756,6 +3772,34 @@ def create_app(
             # Turn completion is event-driven, with a lazy-on-read stale-running
             # backstop. Persistent scheduling separately recovers expired startups.
 
+        monitor_scheduler: Any | None = None
+        if monitor_store is not None and monitor_service is not None:
+            from omnigent.server.monitors.scheduler import MonitorScheduler
+
+            async def _on_monitor_due(monitor: Any, observed: int) -> None:
+                await asyncio.to_thread(monitor_service.run_check, monitor, now=observed)
+
+            async def _on_monitor_missed(monitor: Any, scheduled_at: int, observed: int) -> None:
+                await asyncio.to_thread(
+                    monitor_service.record_missed_schedule,
+                    monitor,
+                    scheduled_at=scheduled_at,
+                    now=observed,
+                )
+
+            monitor_scheduler = MonitorScheduler(
+                monitor_store,
+                _on_monitor_due,
+                on_missed=_on_monitor_missed,
+            )
+            try:
+                await monitor_scheduler.start()
+                app_inst.state.monitor_scheduler = monitor_scheduler
+            except Exception:
+                _logger.exception("Monitor scheduler could not start")
+                monitor_scheduler = None
+                app_inst.state.monitor_scheduler = None
+
         managed_sandbox_reaper: ManagedSandboxReaper | None = None
         if sandbox_config is not None:
             if host_store is None:
@@ -3866,6 +3910,9 @@ def create_app(
                 await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            messaging_runtime = getattr(app.state, "messaging_runtime", None)
+            if messaging_runtime is not None:
+                await asyncio.to_thread(messaging_runtime.stop)
             if unregister_bot_hooks is not None:
                 unregister_bot_hooks()
             if unregister_bot_instructions is not None:
@@ -3887,6 +3934,8 @@ def create_app(
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
+            if app.state.swarm_service is not None:
+                await app.state.swarm_service.shutdown()
             if app.state.factory is not None:
                 await app.state.factory.stop_session_events()
                 app.state.factory.close()
@@ -3894,6 +3943,9 @@ def create_app(
                 scheduler_start_retry.cancel()
                 with suppress(asyncio.CancelledError):
                     await scheduler_start_retry
+            if monitor_scheduler is not None:
+                await monitor_scheduler.stop()
+                app_inst.state.monitor_scheduler = None
             # DB dispatch owns startup tasks/heartbeats; legacy scheduling owns timers.
             if isinstance(scheduled_task_scheduler, PersistentTaskScheduler):
                 await scheduled_task_scheduler.stop()
@@ -3978,6 +4030,8 @@ def create_app(
     app.state.host_sharded = host_sharded
     app.state.user_settings_store = user_settings_store
     app.state.bot_store = bot_store
+    app.state.swarm_store = swarm_store
+    app.state.swarm_service = swarm_service
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
@@ -4054,6 +4108,14 @@ def create_app(
     app.state.factory_owner_scope = resolved_factory_owner_scope
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
+    app.state.monitor_store = monitor_store
+    app.state.monitor_scheduler = None
+    monitor_service = None
+    if monitor_store is not None:
+        from omnigent.server.monitors.service import MonitorService
+
+        monitor_service = MonitorService(monitor_store, inbox_store=inbox_item_store)
+    app.state.monitor_service = monitor_service
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
@@ -5818,6 +5880,7 @@ def create_app(
                 "memory_search": app.state.memory_search_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
+                "monitors_available": monitor_store is not None,
                 "inbox_mark_all_read": app.state.inbox_items_available(),
                 "inbox_dismiss_all": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
@@ -6179,6 +6242,22 @@ def create_app(
         prefix="/v1",
         tags=["workflows"],
     )
+    if swarm_service is not None:
+        app.include_router(
+            create_swarm_runs_router(
+                swarm_store,
+                conversation_store=conversation_store,
+                bot_store=bot_store,
+                agent_store=agent_store,
+                project_store=project_store,
+                artifact_store=artifact_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                service=swarm_service,
+            ),
+            prefix="/v1",
+            tags=["swarms"],
+        )
     if inbox_item_store is not None:
         app.include_router(
             create_inbox_items_router(
@@ -6225,6 +6304,21 @@ def create_app(
         tags=["checkpoints"],
     )
     if bot_store is not None:
+        app.include_router(
+            create_mission_control_router(
+                bot_store,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                host_store=host_store,
+                host_registry=host_registry,
+                liveness_lookup=_bulk_session_liveness,
+            ),
+            prefix="/v1",
+            tags=["bots"],
+        )
         app.include_router(
             create_bots_router(
                 bot_store,
@@ -6295,6 +6389,16 @@ def create_app(
             ),
             prefix="/v1",
             tags=["scheduled_tasks"],
+        )
+    if monitor_store is not None and monitor_service is not None:
+        app.include_router(
+            create_monitors_router(
+                monitor_store,
+                service=monitor_service,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["monitors"],
         )
     # Closed by the account routes when a user's sessions end; the spaces router adds to it.
     app.state.space_socket_invalidations = []
