@@ -446,8 +446,22 @@ def create_host_tunnel_router(
         # refusal clean and fatal. Skipped for the single-user local server
         # (allow_host_id_reown re-owns in place); the IntegrityError stays
         # the backstop for the connect/connect race this can't lock.
+        existing = await asyncio.to_thread(host_store.get_host, host_id, include_deleted=True)
+        if existing is not None and existing.deleted_at is not None:
+            _logger.warning(
+                "Refusing host %s: its registration was revoked or deleted.",
+                host_id,
+            )
+            await _refuse_upgrade(
+                ws,
+                status=409,
+                reason=(
+                    "This host's access was revoked on this server. Reset the "
+                    "host id on the machine to register it as a new host."
+                ),
+            )
+            return
         if not allow_host_id_reown:
-            existing = await asyncio.to_thread(host_store.get_host, host_id)
             if existing is not None and existing.user_id != tunnel_owner:
                 _logger.warning(
                     "Refusing host %s: registered to owner %r but the "

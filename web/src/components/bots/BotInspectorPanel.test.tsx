@@ -15,6 +15,7 @@ const putMemoryMutateMock = vi.fn();
 const deleteMemoryMutateMock = vi.fn();
 const recallMutateMock = vi.fn();
 const reviewPlaybookMutateMock = vi.fn();
+const suggestPlaybookMutateMock = vi.fn();
 const pinMemoryMutateMock = vi.fn();
 const undoMemoryMutateMock = vi.fn();
 const triggerDreamMutateMock = vi.fn();
@@ -28,7 +29,13 @@ const memoryMetricsFixture = {
   shared_profile: { enabled: true, count: 1, char_count: 22, char_limit: 1400, usage_percent: 2 },
   entries: { total: 1, active: 1, staged: 0, archived: 0, pinned: 0, playbooks: 0, working: 0 },
   snapshot: { session_id: "sess_home_1", frozen_at: 1700000000, stale: false, prefix_cached: true },
-  dream: { enabled: true, total_runs: 1, total_mutations: 1, total_undos: 0, last_run_at: 1700000002 },
+  dream: {
+    enabled: true,
+    total_runs: 1,
+    total_mutations: 1,
+    total_undos: 0,
+    last_run_at: 1700000002,
+  },
   provider: {
     provider: "local" as const,
     hindsight_available: false,
@@ -72,6 +79,7 @@ vi.mock("@/hooks/useBots", () => ({
   useRefreshBotSnapshot: () => ({ mutateAsync: refreshSnapshotMutateMock, isPending: false }),
   useRecallBotMemory: () => ({ mutateAsync: recallMutateMock, isPending: false }),
   useReviewBotPlaybook: () => ({ mutateAsync: reviewPlaybookMutateMock, isPending: false }),
+  useSuggestBotPlaybooks: () => ({ mutateAsync: suggestPlaybookMutateMock, isPending: false }),
   usePinBotMemory: () => ({ mutateAsync: pinMemoryMutateMock, isPending: false }),
   useUndoBotMemory: () => ({ mutateAsync: undoMemoryMutateMock, isPending: false }),
   useBotDreamRuns: () => ({ data: dreamRunsFixture, isLoading: false }),
@@ -182,7 +190,11 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
     vi.clearAllMocks();
     putCoreMutateMock.mockResolvedValue(baseDetail.core_memory);
     putProfileMutateMock.mockResolvedValue(baseDetail.shared_profile);
-    refreshSnapshotMutateMock.mockResolvedValue({ session_id: "sess_home_1", frozen_at: 200, stale: false });
+    refreshSnapshotMutateMock.mockResolvedValue({
+      session_id: "sess_home_1",
+      frozen_at: 200,
+      stale: false,
+    });
     updateBotMutateMock.mockResolvedValue(baseBot);
     putMemoryMutateMock.mockResolvedValue(baseDetail.memory[0]);
     deleteMemoryMutateMock.mockResolvedValue({ deleted: true });
@@ -247,7 +259,9 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
     await user.click(screen.getByRole("tab", { name: /memory/i }));
     await user.click(screen.getByTestId("bot-memory-subtab-profile"));
 
-    expect(screen.getByTestId("bot-profile-budget-meter")).toHaveTextContent("2% — 22 / 1,400 chars");
+    expect(screen.getByTestId("bot-profile-budget-meter")).toHaveTextContent(
+      "2% — 22 / 1,400 chars",
+    );
     await user.click(screen.getByTestId("bot-shared-profile-toggle"));
     await waitFor(() => {
       expect(updateBotMutateMock).toHaveBeenCalledWith({
@@ -297,9 +311,7 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
       target: { value: "zephyr" },
     });
     await user.click(screen.getByTestId("bot-recall-submit"));
-    expect(await screen.findByTestId("bot-recall-results")).toHaveTextContent(
-      /zephyr protocol/i,
-    );
+    expect(await screen.findByTestId("bot-recall-results")).toHaveTextContent(/zephyr protocol/i);
   });
 
   it("renders staged playbook queue and approves staged playbooks", async () => {
@@ -320,7 +332,8 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
         {
           path: "playbooks/pr-release.md",
           description: "PR release gates",
-          content: "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+          content:
+            "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
           updated_at: 15,
           kind: "playbook",
           status: "staged",
@@ -339,6 +352,138 @@ describe("BotInspectorPanel Phase 0 Memory UI", () => {
         botId: "bot_jarvis",
         path: "playbooks/pr-release.md",
         decision: "approve",
+      });
+    });
+  });
+
+  it("suggests drafts from runs, edits a draft, and shares an approved playbook", async () => {
+    const user = userEvent.setup();
+    suggestPlaybookMutateMock.mockResolvedValueOnce({
+      bot_id: "bot_jarvis",
+      scanned_runs: 2,
+      eligible_groups: 1,
+      created: 1,
+      updated: 0,
+      drafts: [],
+    });
+    reviewPlaybookMutateMock.mockResolvedValue({
+      path: "playbooks/pr-release.md",
+      description: "PR release gates",
+      content: "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+      updated_at: 20,
+      kind: "playbook",
+      status: "active",
+      source_kind: "bot",
+      version: 2,
+      revisions: [
+        {
+          version: 1,
+          content:
+            "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+          description: "PR release gates",
+          inputs: [],
+          steps: [],
+          required_tools: [],
+          success_criteria: [],
+          source_refs: [],
+          confidence: 0.7,
+          created_at: 1,
+        },
+      ],
+    });
+    const withPlaybooks: BotDetail = {
+      ...baseDetail,
+      memory: [
+        ...baseDetail.memory,
+        {
+          path: "playbooks/pr-release.md",
+          description: "PR release gates",
+          content:
+            "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+          updated_at: 15,
+          kind: "playbook",
+          status: "staged",
+          source_kind: "capture",
+          version: 2,
+          target_path: "playbooks/release.md",
+          proposed_diff: "@@ -1 +1 @@\n+notify_price",
+          required_tools: ["search_prices", "notify_price"],
+          source_refs: [
+            {
+              session_id: "sess_1",
+              turn_index: 0,
+              item_ids: [],
+              goal: "check price",
+              observed_at: 1,
+              tool_sequence: ["search_prices"],
+            },
+          ],
+          confidence: 0.67,
+        },
+        {
+          path: "playbooks/active.md",
+          description: "Approved workflow",
+          content:
+            "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+          updated_at: 16,
+          kind: "playbook",
+          status: "active",
+          source_kind: "capture",
+          version: 2,
+          revisions: [
+            {
+              version: 1,
+              content:
+                "## When to Use\nPRs\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+              description: "Approved workflow",
+              inputs: [],
+              steps: [],
+              required_tools: [],
+              success_criteria: [],
+              source_refs: [],
+              confidence: 0.7,
+              created_at: 1,
+            },
+          ],
+        },
+      ],
+    };
+    renderInspector(withPlaybooks);
+    await user.click(screen.getByRole("tab", { name: /memory/i }));
+    await user.click(screen.getByTestId("bot-memory-subtab-playbooks"));
+
+    await user.click(screen.getByTestId("bot-playbook-suggest"));
+    await waitFor(() => {
+      expect(suggestPlaybookMutateMock).toHaveBeenCalledWith({ botId: "bot_jarvis" });
+    });
+    expect(screen.getByTestId("bot-playbook-diff-playbooks/pr-release.md")).toHaveTextContent(
+      "notify_price",
+    );
+
+    await user.click(screen.getByTestId("bot-playbook-edit-playbooks/pr-release.md"));
+    fireEvent.change(screen.getByTestId("bot-playbook-edit-content-playbooks/pr-release.md"), {
+      target: {
+        value:
+          "## When to Use\nUpdated\n## Procedure\nTest\n## Pitfalls\nNone\n## Verification\nGreen",
+      },
+    });
+    await user.click(screen.getByTestId("bot-playbook-edit-save-playbooks/pr-release.md"));
+    await waitFor(() => {
+      expect(reviewPlaybookMutateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          botId: "bot_jarvis",
+          path: "playbooks/pr-release.md",
+          decision: "edit",
+        }),
+      );
+    });
+
+    await user.click(screen.getByTestId("bot-playbook-rollback-playbooks/active.md"));
+    await waitFor(() => {
+      expect(reviewPlaybookMutateMock).toHaveBeenCalledWith({
+        botId: "bot_jarvis",
+        path: "playbooks/active.md",
+        decision: "rollback",
       });
     });
   });

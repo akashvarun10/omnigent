@@ -7157,6 +7157,8 @@ class HostProcess:
             workspace_file_mentions=self._workspace_file_mentions,
             # First hello only: a reconnect's age says nothing about startup.
             process_age_ms=None if self._hello_sent else _proc.process_age_ms(),
+            platform=sys.platform,
+            machine_label=self._identity.name,
         )
         try:
             encoded_hello = self._encode_frame(hello)

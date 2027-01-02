@@ -428,6 +428,10 @@ class HostHelloFrame:
         ``workspace_socket``; never logged.
     :param process_age_ms: Age of the host process at its first hello, e.g.
         ``850``. ``None`` on a reconnect, or from an older host.
+    :param platform: Host OS platform, e.g. ``"darwin"`` or ``"linux"``.
+        ``None`` from an older host.
+    :param machine_label: Optional human-readable machine label; the host's
+        configured name is used when absent.
     """
 
     version: str
@@ -447,6 +451,8 @@ class HostHelloFrame:
     recover_interrupted_sessions: bool = False
     workspace_file_mentions: dict[str, bool] | None = None
     process_age_ms: int | None = None
+    platform: str | None = None
+    machine_label: str | None = None
 
 
 @dataclass
@@ -2357,6 +2363,12 @@ def encode_host_frame(frame: HostFrame) -> str:
                     if frame.process_age_ms is not None
                     else {}
                 ),
+                **({"platform": frame.platform} if frame.platform is not None else {}),
+                **(
+                    {"machine_label": frame.machine_label}
+                    if frame.machine_label is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -4026,6 +4038,8 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
         # Diagnostic only: a malformed value must not refuse the host.
         process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
+        platform=_optional_nullable_str(msg, "platform"),
+        machine_label=_optional_nullable_str(msg, "machine_label"),
     )
 
 
