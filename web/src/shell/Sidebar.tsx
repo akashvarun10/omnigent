@@ -2446,6 +2446,19 @@ function BotsSidebarRoster({
       </div>
       {expanded && (
         <div className="flex flex-col gap-px">
+          <Link
+            to="/mission-control"
+            onClick={onNavClick}
+            data-testid="sidebar-mission-control"
+            className={cn(
+              SIDEBAR_ROW,
+              "flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-muted-foreground transition-colors mobile-touch-target",
+              SIDEBAR_HOVER_HIGHLIGHT,
+            )}
+          >
+            <LayoutDashboardIcon aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate">Mission Control</span>
+          </Link>
           {sortedBots.map((bot) => {
             const isActive =
               isBotsPage &&

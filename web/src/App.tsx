@@ -124,6 +124,14 @@ const BotsPage = withPageView(
 const MachinesPage = withPaneLoading(
   lazy(() => import("@/pages/MachinesPage").then((m) => ({ default: m.MachinesPage }))),
 );
+const MissionControlPage = withPageView(
+  "mission_control",
+  withPaneLoading(
+    lazy(() =>
+      import("@/pages/MissionControlPage").then((m) => ({ default: m.MissionControlPage })),
+    ),
+  ),
+);
 const TaskDetailPage = withPageView(
   "tasks.detail",
   withPaneLoading(
@@ -340,6 +348,18 @@ function AppRoutes({ basename }: AppProps) {
               <FeatureGatedPage feature="main_session">
                 <MainSessionPage />
               </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/mission-control`}
+            element={
+              info === "loading" ? (
+                <PaneLoading />
+              ) : info.bots !== true ? (
+                <NotFoundPage />
+              ) : (
+                <MissionControlPage />
+              )
             }
           />
           <Route
