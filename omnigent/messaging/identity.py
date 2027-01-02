@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import inspect
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -15,6 +15,10 @@ from omnigent.messaging.contracts import (
     WebhookRejected,
 )
 from omnigent.messaging.settings import ChannelSettings
+
+REMOTE_CHANNEL_SESSION_LABEL_KEY = "omnigent.messaging.remote_channel"
+MESSAGING_REPLY_SESSION_LABEL_KEY = "omnigent.messaging.reply_session"
+MESSAGING_REPLY_THREAD_LABEL_KEY = "omnigent.messaging.reply_thread"
 
 _PRIVATE_BLOCK = re.compile(
     r"<\s*(private|private_memory|secret)\b[^>]*>.*?<\s*/\s*\1\s*>",
@@ -216,3 +220,13 @@ async def authorize_remote_action(
 def error_code_for_webhook_rejection(exc: WebhookRejected) -> str:
     del exc
     return str(ErrorCode.FORBIDDEN)
+
+
+def is_memory_isolated_session(labels: Mapping[str, object] | None) -> bool:
+    """Whether a session may not read or write private bot memory."""
+    if not labels:
+        return False
+    return (
+        str(labels.get("omnigent.bot.no_memory") or "") == "1"
+        or str(labels.get(REMOTE_CHANNEL_SESSION_LABEL_KEY) or "") == "1"
+    )

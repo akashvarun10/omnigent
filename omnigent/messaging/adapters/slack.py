@@ -89,6 +89,7 @@ class SlackAdapter:
         # Slack Events API has no native delivery receipts; the contract parses
         # an explicit receipt fixture for transports that add them downstream.
         native_delivery_receipts=False,
+        outbound_text_replies=True,
         max_text_chars=40_000,
         max_attachment_bytes=5_000_000,
         max_attachments=10,

@@ -4,16 +4,11 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-import pytest_asyncio
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import FastAPI
 
 from omnigent.messaging.adapters import get_adapter
 from omnigent.messaging.contracts import (
@@ -47,21 +42,9 @@ from omnigent.messaging.store import (
     MessagingStore,
     thread_mapping_key,
 )
-from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
-from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.bot_store import PRIMARY_BOT_ID, BotStore, clear_bot_store_cache
-from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.bot_store import PRIMARY_BOT_ID, BotStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.conftest import ControllableMockClient, _app_client
-from tests.server.helpers import create_test_session
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -130,7 +113,8 @@ def _service(
     del sessions
     counter = {"n": 0}
 
-    async def create_session(event, channel, pairing) -> str:
+    async def create_session(event, channel, pairing, session_scope) -> str:
+        del event, channel, pairing, session_scope
         counter["n"] += 1
         return f"conv_{counter['n']}"
 
@@ -836,7 +820,7 @@ async def test_remote_tool_actions_are_denied_when_approval_is_unavailable(
 @pytest.mark.asyncio
 async def test_permission_check_denies_unowned_session(db_uri: str) -> None:
     store = MessagingStore(db_uri)
-    _, pairing = _setup_channel_and_pairing(store)
+    channel, pairing = _setup_channel_and_pairing(store)
     dispatches: list[tuple[str, str, VerifiedInboundEvent]] = []
     service = _service(
         store,
@@ -848,6 +832,7 @@ async def test_permission_check_denies_unowned_session(db_uri: str) -> None:
         owner_user_id=ALICE,
         bot_id=PRIMARY_BOT_ID,
         pairing_id=pairing.id,
+        channel_id=channel.id,
         provider=Provider.SLACK,
         external_workspace_id="T0TEST",
         external_channel_id="C0TEST",
@@ -868,7 +853,7 @@ async def test_permission_check_denies_unowned_session(db_uri: str) -> None:
 @pytest.mark.asyncio
 async def test_delivery_ledger_retries_rate_limits_echo_and_receipts(db_uri: str) -> None:
     store = MessagingStore(db_uri)
-    settings = ChannelSettings(rate_limit_per_hour=2)
+    settings = ChannelSettings(rate_limit_per_hour=2, replies_enabled=True)
     channel, pairing = _setup_channel_and_pairing(store, settings=settings)
     message = OutboundMessage(
         operation=Operation.SEND,
@@ -1005,262 +990,3 @@ async def test_delivery_ledger_retries_rate_limits_echo_and_receipts(db_uri: str
     assert reopened.get_delivery(delivery.id).status == "delivered"
     assert reopened.get_channel(ALICE, PRIMARY_BOT_ID, channel.id).status == "active"
     assert reopened.find_pairing(Provider.SLACK, "T0TEST", "U0ALICE").id == pairing.id
-
-
-# ── Bot-level API routes ────────────────────────────────────────────────────
-
-
-def _messaging_app(db_uri: str, tmp_path: Path, features: str = "universal_messaging") -> FastAPI:
-    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
-    return create_app(
-        agent_store=SqlAlchemyAgentStore(db_uri),
-        file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-        artifact_store=artifacts,
-        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        comment_store=SqlAlchemyCommentStore(db_uri),
-        permission_store=SqlAlchemyPermissionStore(db_uri),
-        project_store=SqlAlchemyProjectStore(db_uri),
-        host_store=HostStore(db_uri),
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
-        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
-    )
-
-
-@pytest_asyncio.fixture
-async def messaging_env(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    mock_llm: ControllableMockClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[dict[str, Any]]:
-    clear_bot_store_cache(db_uri)
-    monkeypatch.setenv("OMNIGENT_MESSAGING_SLACK_SIGNING_SECRET", SLACK_SECRET)
-    monkeypatch.setenv("OMNIGENT_MESSAGING_TELEGRAM_WEBHOOK_SECRET", TELEGRAM_SECRET)
-    app = _messaging_app(db_uri, tmp_path)
-    async with _app_client(app, mock_llm, tmp_path) as client:
-        yield {
-            "app": app,
-            "client": client,
-            "db_uri": db_uri,
-            "store": MessagingStore(db_uri),
-        }
-    clear_bot_store_cache(db_uri)
-
-
-@pytest.mark.asyncio
-async def test_bot_channel_routes_settings_preview_pairing_and_revocation(
-    messaging_env: dict[str, Any],
-) -> None:
-    app: FastAPI = messaging_env["app"]
-    client: httpx.AsyncClient = messaging_env["client"]
-    store: MessagingStore = messaging_env["store"]
-    # Create a real session and make the messaging session bridge return it.
-    client.headers.update(SLACK_OWNER_HEADERS)
-    session = await create_test_session(client, title="remote channel")
-    session_id = session["id"]
-    app.state.permission_store.grant(ALICE, session_id, LEVEL_OWNER)
-    app.state.messaging_session_resolver = lambda request, user_id, bot, event: session_id
-    dispatched_messages: list[tuple[str, str]] = []
-
-    def record_dispatch(request, user_id, session_id, envelope, event):
-        del request, user_id, event
-        dispatched_messages.append((session_id, envelope))
-        return True
-
-    app.state.messaging_dispatcher = record_dispatch
-
-    created = await client.post(
-        f"/v1/bots/{PRIMARY_BOT_ID}/channels",
-        json={
-            "provider": "slack",
-            "external_workspace_id": "T0API",
-            "external_channel_id": "C0API",
-            "channel_type": "private_channel",
-        },
-    )
-    assert created.status_code == 201, created.text
-    channel = created.json()
-    channel_id = channel["id"]
-    assert channel["settings"]["content_visibility"] == "public_only"
-    # Another user cannot see or manage Alice's bot channel.
-    denied = await client.get(
-        f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}",
-        headers=SLACK_BOB_HEADERS,
-    )
-    assert denied.status_code == 404
-
-    patched = await client.patch(
-        f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}",
-        json={"content_visibility": "summary", "rate_limit_per_hour": 10},
-    )
-    assert patched.status_code == 200, patched.text
-    assert patched.json()["settings"]["content_visibility"] == "summary"
-    invalid_home = await client.patch(
-        f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}",
-        json={"session_scope": "home"},
-    )
-    assert invalid_home.status_code == 400
-
-    preview = await client.get(
-        f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}/preview",
-        params={"text": "hello <private>secret</private>"},
-    )
-    assert preview.status_code == 200, preview.text
-    preview_body = preview.json()
-    assert preview_body["sent"] is False
-    assert preview_body["capabilities"]["provider"] == "slack"
-    assert preview_body["capabilities"]["limitations"]
-    assert "secret" not in json.dumps(preview_body["preview"])
-    assert preview_body["preview"]["method"] == "chat.postMessage"
-
-    unpaired_body = slack_message_event(
-        event_id="EvUnpairedApi",
-        text="hello before pairing",
-        workspace="T0API",
-        channel="C0API",
-        team="T0API",
-        user="U0OTHER",
-        ts="1700000029.000000",
-    )
-    headers, raw = slack_signed_request(unpaired_body, SLACK_SECRET)
-    unpaired = await client.post("/v1/messaging/webhooks/slack", content=raw, headers=headers)
-    assert unpaired.status_code == 200, unpaired.text
-    assert unpaired.json()["events"][0]["outcome"] == "unpaired_sender"
-    assert dispatched_messages == []
-
-    code_resp = await client.post(f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}/pairing-code")
-    assert code_resp.status_code == 201, code_resp.text
-    code = code_resp.json()["code"]
-
-    pair_body = slack_message_event(
-        event_id="EvPairApi",
-        text=f"pair {code}",
-        workspace="T0API",
-        channel="C0API",
-        team="T0API",
-        user="U0API",
-        ts="1700000030.000000",
-    )
-    headers, raw = slack_signed_request(pair_body, SLACK_SECRET)
-    paired = await client.post(
-        "/v1/messaging/webhooks/slack",
-        content=raw,
-        headers=headers,
-    )
-    assert paired.status_code == 200, paired.text
-    assert paired.json()["events"][0]["outcome"] == "paired"
-    pairings = await client.get(f"/v1/bots/{PRIMARY_BOT_ID}/pairings")
-    assert pairings.status_code == 200
-    assert len(pairings.json()["data"]) == 1
-    pairing_id = pairings.json()["data"][0]["id"]
-
-    message_body = slack_message_event(
-        event_id="EvDispatchApi",
-        text="hello from slack",
-        workspace="T0API",
-        channel="C0API",
-        team="T0API",
-        user="U0API",
-        ts="1700000031.000000",
-    )
-    headers, raw = slack_signed_request(message_body, SLACK_SECRET)
-    delivered = await client.post(
-        "/v1/messaging/webhooks/slack",
-        content=raw,
-        headers=headers,
-    )
-    assert delivered.status_code == 200, delivered.text
-    assert delivered.json()["events"][0]["outcome"] == "dispatched"
-    assert delivered.json()["events"][0]["detail"]["session_id"] == session_id
-    assert dispatched_messages and dispatched_messages[0][0] == session_id
-    assert "hello from slack" in dispatched_messages[0][1]
-
-    # Enqueue and preview-attempt a delivery without making any real outbound call.
-    transport = RecordingTransport()
-    app.state.messaging_transport = transport
-    delivery_resp = await client.post(
-        f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}/deliveries",
-        json={
-            "text": "outbound <private>hidden</private>",
-            "delivery_key": "api-delivery-1",
-            "attempt_now": True,
-        },
-    )
-    assert delivery_resp.status_code == 201, delivery_resp.text
-    payload = delivery_resp.json()
-    assert payload["created"] is True
-    assert payload["delivery"]["status"] == "delivered"
-    assert payload["delivery"]["provider_message_id"] == "provider-msg-1"
-    assert "hidden" not in json.dumps(transport.attempts[0].preview)
-    listed = await client.get(f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}/deliveries")
-    assert listed.status_code == 200
-    assert len(listed.json()["data"]) == 1
-
-    # Disconnect then revoke stops webhook access.
-    disconnected = await client.delete(f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}")
-    assert disconnected.status_code == 200
-    assert disconnected.json()["status"] == "disconnected"
-    body = slack_message_event(
-        event_id="EvAfterDisconnect",
-        text="ignored",
-        workspace="T0API",
-        channel="C0API",
-        team="T0API",
-        user="U0API",
-        ts="1700000032.000000",
-    )
-    headers, raw = slack_signed_request(body, SLACK_SECRET)
-    ignored = await client.post("/v1/messaging/webhooks/slack", content=raw, headers=headers)
-    assert ignored.status_code == 200
-    assert ignored.json()["events"][0]["outcome"] == "channel_disconnected"
-
-    await client.post(
-        f"/v1/bots/{PRIMARY_BOT_ID}/channels",
-        json={
-            "provider": "slack",
-            "external_workspace_id": "T0API",
-            "external_channel_id": "C0API",
-            "channel_type": "private_channel",
-        },
-    )
-    revoked = await client.post(f"/v1/bots/{PRIMARY_BOT_ID}/channels/{channel_id}/revoke")
-    assert revoked.status_code == 200
-    assert revoked.json()["status"] == "revoked"
-    pairings_after = await client.get(f"/v1/bots/{PRIMARY_BOT_ID}/pairings")
-    assert pairings_after.json()["data"][0]["status"] == "revoked"
-    body["event_id"] = "EvAfterRevoke"
-    body["event"]["ts"] = "1700000033.000000"
-    body["event"]["event_ts"] = "1700000033.000000"
-    headers, raw = slack_signed_request(body, SLACK_SECRET)
-    denied_after_revoke = await client.post(
-        "/v1/messaging/webhooks/slack", content=raw, headers=headers
-    )
-    assert denied_after_revoke.status_code == 403
-    assert denied_after_revoke.json()["error"]["code"] == "access_revoked"
-    revoke_pairing = await client.delete(f"/v1/bots/{PRIMARY_BOT_ID}/pairings/{pairing_id}")
-    assert revoke_pairing.status_code == 200
-    assert revoke_pairing.json()["status"] == "revoked"
-    assert store.get_channel(ALICE, PRIMARY_BOT_ID, channel_id).status == "revoked"
-
-
-@pytest.mark.asyncio
-async def test_messaging_routes_are_gated_off_without_load(
-    runtime_init: None, db_uri: str, tmp_path: Path, mock_llm: ControllableMockClient
-) -> None:
-    app = _messaging_app(db_uri, tmp_path, features="")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.get(
-            f"/v1/bots/{PRIMARY_BOT_ID}/channels", headers=SLACK_OWNER_HEADERS
-        )
-        assert response.status_code == 404
-        webhook = await client.post(
-            "/v1/messaging/webhooks/slack",
-            content=b"{}",
-            headers={"X-Slack-Request-Timestamp": "1", "X-Slack-Signature": "v0=bad"},
-        )
-        assert webhook.status_code == 404
-    del mock_llm

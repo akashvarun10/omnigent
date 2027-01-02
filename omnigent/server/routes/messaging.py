@@ -27,6 +27,7 @@ from omnigent.messaging.contracts import (
 )
 from omnigent.messaging.delivery import attempt_delivery
 from omnigent.messaging.identity import sanitize_remote_content
+from omnigent.messaging.runtime import ensure_messaging_runtime
 from omnigent.messaging.service import MessagingService
 from omnigent.messaging.settings import ChannelSettings
 from omnigent.messaging.store import (
@@ -51,13 +52,22 @@ _WHATSAPP_SECRET_ENV = "OMNIGENT_MESSAGING_WHATSAPP_APP_SECRET"
 _WHATSAPP_VERIFY_TOKEN_ENV = "OMNIGENT_MESSAGING_WHATSAPP_VERIFY_TOKEN"
 
 SessionBridge = Callable[
-    [Request, str | None, BotRecord, VerifiedInboundEvent, ChannelRecord, PairingRecord],
+    [
+        Request,
+        str | None,
+        BotRecord,
+        VerifiedInboundEvent,
+        ChannelRecord,
+        PairingRecord,
+        str,
+    ],
     Awaitable[str],
 ]
 DispatchBridge = Callable[
     [Request, str | None, str, str, VerifiedInboundEvent, ChannelRecord, PairingRecord],
     Awaitable[bool],
 ]
+ThreadBinder = Callable[[Request, str, str], Awaitable[None]]
 
 
 class ChannelCreateRequest(BaseModel):
@@ -78,6 +88,7 @@ class ChannelUpdateRequest(BaseModel):
     max_attachments: int | None = Field(default=None, ge=0, le=20)
     max_attachment_bytes: int | None = Field(default=None, ge=0, le=100_000_000)
     allowed_attachment_types: list[str] | None = Field(default=None, max_length=50)
+    replies_enabled: bool | None = None
     require_tool_approval: bool | None = None
     show_tool_details: bool | None = None
     session_scope: Literal["channel", "home"] | None = None
@@ -164,6 +175,7 @@ def create_messaging_router(
     permission_store: Any | None = None,
     session_bridge: SessionBridge | None = None,
     dispatch_bridge: DispatchBridge | None = None,
+    thread_binder: ThreadBinder | None = None,
 ) -> APIRouter:
     """Build messaging routes; mount on the bots router with the ``/v1`` prefix."""
     router = APIRouter()
@@ -187,6 +199,19 @@ def create_messaging_router(
             raise OmnigentError(
                 f"Unsupported messaging provider {value!r}", code=ErrorCode.INVALID_INPUT
             ) from exc
+
+    def _validate_replies(provider: Provider, settings: ChannelSettings) -> None:
+        if (
+            settings.replies_enabled
+            and not get_adapter(provider).capabilities.outbound_text_replies
+        ):
+            raise OmnigentError(
+                f"Outbound text replies are not supported for provider {provider.value!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+    def _ensure_runtime(request: Request) -> Any:
+        return ensure_messaging_runtime(request.app, messaging_store, conversation_store)
 
     # ── Bot-level channel settings ──────────────────────────────────────────
 
@@ -223,6 +248,7 @@ def create_messaging_router(
             settings.validate_for_channel_type(channel_type)
         except (ValidationError, ValueError) as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        _validate_replies(provider, settings)
         channel = await asyncio.to_thread(
             messaging_store.upsert_channel,
             user_id,
@@ -233,6 +259,7 @@ def create_messaging_router(
             channel_type=channel_type.value,
             settings=settings,
         )
+        _ensure_runtime(request)
         return channel.to_json()
 
     @router.get("/bots/{bot_id}/channels/{channel_id}")
@@ -263,6 +290,7 @@ def create_messaging_router(
             settings.validate_for_channel_type(channel_type)
         except (ValidationError, ValueError) as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        _validate_replies(_parse_provider(channel.provider), settings)
         updated = await asyncio.to_thread(
             messaging_store.upsert_channel,
             user_id,
@@ -273,6 +301,7 @@ def create_messaging_router(
             channel_type=channel.channel_type,
             settings=settings,
         )
+        _ensure_runtime(request)
         return updated.to_json()
 
     @router.delete("/bots/{bot_id}/channels/{channel_id}")
@@ -366,6 +395,7 @@ def create_messaging_router(
         await asyncio.to_thread(_require_bot, user_id, bot_id)
         channel = await asyncio.to_thread(_require_channel, user_id, bot_id, channel_id)
         payload = body or PairingCodeRequest()
+        _ensure_runtime(request)
         code, expires_at = await asyncio.to_thread(
             messaging_store.create_pairing_code,
             user_id,
@@ -458,12 +488,24 @@ def create_messaging_router(
         user_id, _ = await asyncio.to_thread(_require_owner, request, auth_provider)
         await asyncio.to_thread(_require_bot, user_id, bot_id)
         channel = await asyncio.to_thread(_require_channel, user_id, bot_id, channel_id)
+        provider = _parse_provider(channel.provider)
+        if not channel.settings.replies_enabled:
+            raise OmnigentError(
+                "Outbound text replies are not enabled for this channel",
+                code=ErrorCode.CONFLICT,
+            )
+        if not get_adapter(provider).capabilities.outbound_text_replies:
+            raise OmnigentError(
+                f"Outbound text replies are not supported for provider {provider.value!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
         text = sanitize_remote_content(body.text, channel.settings)
         if not text:
             raise OmnigentError(
                 "Delivery text is empty after visibility filtering",
                 code=ErrorCode.INVALID_INPUT,
             )
+        runtime = _ensure_runtime(request)
         message = OutboundMessage(
             operation=Operation(body.operation),
             external_workspace_id=channel.external_workspace_id,
@@ -496,13 +538,13 @@ def create_messaging_router(
                 },
                 headers={"Retry-After": str(exc.retry_after_seconds)},
             )
+        runtime.notify()
         if body.attempt_now:
-            transport = getattr(request.app.state, "messaging_transport", None)
             updated = await asyncio.to_thread(
                 attempt_delivery,
                 messaging_store,
                 delivery.id,
-                transport=transport,
+                transport=runtime.transport(),
             )
             if updated is not None:
                 delivery = updated
@@ -516,7 +558,10 @@ def create_messaging_router(
 
     def _service_for_request(request: Request) -> MessagingService:
         async def create_session(
-            event: VerifiedInboundEvent, channel: ChannelRecord, pairing: PairingRecord
+            event: VerifiedInboundEvent,
+            channel: ChannelRecord,
+            pairing: PairingRecord,
+            session_scope: str,
         ) -> str:
             bot = await asyncio.to_thread(bot_store.get_bot, channel.owner_user_id, channel.bot_id)
             if bot is None:
@@ -526,7 +571,13 @@ def create_messaging_router(
                     503, "session_unavailable", "No session bridge is configured for this server"
                 )
             return await session_bridge(
-                request, channel.owner_user_id, bot, event, channel, pairing
+                request,
+                channel.owner_user_id,
+                bot,
+                event,
+                channel,
+                pairing,
+                session_scope,
             )
 
         async def dispatch(
@@ -548,12 +599,17 @@ def create_messaging_router(
                 pairing,
             )
 
+        async def bind_thread(session_id: str, thread_id: str) -> None:
+            if thread_binder is not None:
+                await thread_binder(request, session_id, thread_id)
+
         return MessagingService(
             messaging_store,
             session_creator=create_session,
             dispatcher=dispatch,
             approval_gate=getattr(request.app.state, "messaging_approval_gate", None),
             access_checker=getattr(request.app.state, "messaging_access_checker", None),
+            thread_binder=bind_thread if thread_binder is not None else None,
             permission_store=permission_store,
             conversation_store=conversation_store,
         )
@@ -586,6 +642,7 @@ def create_messaging_router(
             return _webhook_error(404, "unknown_provider", "Unknown messaging provider")
         raw_body = await request.body()
         headers = Headers(request.headers)
+        _ensure_runtime(request)
         service = _service_for_request(request)
         try:
             result = await service.handle_webhook(

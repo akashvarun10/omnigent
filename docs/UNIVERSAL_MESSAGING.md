@@ -66,6 +66,32 @@ restart.
   `OMNIGENT_MESSAGING_WHATSAPP_APP_SECRET` and
   `OMNIGENT_MESSAGING_WHATSAPP_VERIFY_TOKEN`.
 
+### Outbound text replies (Slack and Telegram pilot)
+
+Outbound replies are opt-in per channel with `replies_enabled: true`. When
+enabled, a completed turn in a remote-mapped session automatically enqueues a
+thread-bound text reply to the channel that started the conversation. The
+production transport sends Slack `chat.postMessage` (or `chat.update`) with
+`OMNIGENT_MESSAGING_SLACK_BOT_TOKEN` and Telegram `sendMessage` (or
+`editMessageText`) with `OMNIGENT_MESSAGING_TELEGRAM_BOT_TOKEN`. Tokens are read
+from the environment at send time; tests use `httpx.MockTransport` and never
+perform real provider calls.
+
+Discord and WhatsApp advertise `outbound_text_replies: false` in their adapter
+capabilities and reject enabling outbound replies; their limitations say
+outbound replies are not wired. The preview formatter still renders their
+request shape for destination previews only.
+
+A lazily started delivery worker sends due replies while the
+`universal_messaging` flag is on. It stops itself and unregisters reply hooks
+when the flag turns off, and starts again on the next messaging trigger when
+the flag is on. Transient failures retry with provider `Retry-After` or bounded
+backoff; permanent failures and exhausted retries are terminal. Before every
+attempt the worker rechecks the feature flag, channel status, pairing status
+and `replies_enabled`, marking stale deliveries `denied` with `access_revoked`
+or `channel_disconnected` instead of sending. Disconnecting or revoking a
+channel also denies its pending deliveries.
+
 ## Pairing and identity boundaries
 
 1. The bot owner configures a destination with
@@ -82,6 +108,13 @@ restart.
    (`require_owned_session`) and verifies the pairing belongs to the channel's
    bot and owner. Unpaired senders, revoked pairings and revoked channels are
    denied.
+5. Non-home channel sessions are created with the bot no-memory label and the
+   remote-channel label. Their system instructions omit private memory, core
+   memory, shared profile, linked project digests and the bot roster; bot memory
+   capture hooks skip them; and both `/v1/bots/*` and `/v1/memory/*` tool routes
+   refuse a runner call from such a session. Only an explicit 1:1 DM channel
+   with `session_scope: "home"` uses the bot's private Home Chat, and only after
+   the owner's private-access grant is validated on creation and every dispatch.
 
 Every remote message is wrapped in a defanged `<omni_remote_message>` envelope
 with provenance. The builder receives no bot memory or project digest.
@@ -91,7 +124,7 @@ with provenance. The builder receives no bot memory or project digest.
 - `GET /v1/bots/{bot_id}/channels` — list destinations.
 - `POST /v1/bots/{bot_id}/channels` — configure/reactivate a destination.
 - `PATCH /v1/bots/{bot_id}/channels/{channel_id}` — update `content_visibility`,
-  attachment limits, `session_scope`, `require_tool_approval`,
+  attachment limits, `session_scope`, `replies_enabled`, `require_tool_approval`,
   `show_tool_details` and hourly delivery rate limit.
 - `GET /v1/bots/{bot_id}/channels/{channel_id}/preview` — destination preview
   and provider capabilities/limitations; never sends.
@@ -144,6 +177,11 @@ transport.
 - WhatsApp has no native edits, one media attachment per message, 16 MB media
   cap, and business-initiated messages outside the 24-hour window need approved
   templates.
-- No background delivery worker is started: callers or deployment wiring drive
-  `attempt_due_deliveries` / `attempt_delivery` with an injected transport.
+- Automatic replies are text-only and wired only for Slack and Telegram;
+  Discord/WhatsApp expose previews and limitations but reject outbound replies.
+  The worker starts lazily on messaging activity and stops when the flag turns
+  off; no loop runs while the flag is off.
+- Remote-channel sessions are memory/tool isolated; explicit owner DM Home Chat
+  opt-in shares the private Home Chat session only with validated owner-private
+  permissions.
 - No UI changes are included in this server-side pilot.

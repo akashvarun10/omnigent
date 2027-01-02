@@ -3867,6 +3867,9 @@ def create_app(
                 await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            messaging_runtime = getattr(app.state, "messaging_runtime", None)
+            if messaging_runtime is not None:
+                await asyncio.to_thread(messaging_runtime.stop)
             if unregister_bot_hooks is not None:
                 unregister_bot_hooks()
             if unregister_bot_instructions is not None:

@@ -50,6 +50,15 @@ def test_universal_messaging_tables_create_and_drop(tmp_path: Path) -> None:
             "external_workspace_id",
             "external_channel_id",
         } <= {column["name"] for column in inspector.get_columns("messaging_channels")}
+        thread_columns = {column["name"] for column in inspector.get_columns("messaging_threads")}
+        assert {"channel_id", "session_id", "session_scope"} <= thread_columns
+        assert "ix_messaging_threads_session" in {
+            index["name"] for index in inspector.get_indexes("messaging_threads")
+        }
+        delivery_columns = {
+            column["name"] for column in inspector.get_columns("messaging_deliveries")
+        }
+        assert "pairing_id" in delivery_columns
         indexes = {index["name"] for index in inspector.get_indexes("messaging_deliveries")}
         assert "ix_messaging_deliveries_due" in indexes
         assert "ix_messaging_deliveries_provider_message" in indexes

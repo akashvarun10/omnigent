@@ -141,6 +141,7 @@ class SqlMessagingThread(OmnigentBase):
     owner_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
     bot_id: Mapped[str] = mapped_column(String(64), nullable=False)
     pairing_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    channel_id: Mapped[str] = mapped_column(String(64), nullable=False)
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     external_workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     external_channel_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -160,6 +161,13 @@ class SqlMessagingThread(OmnigentBase):
             "workspace_id",
             "owner_user_id",
             "bot_id",
+            "updated_at",
+            "id",
+        ),
+        Index(
+            "ix_messaging_threads_session",
+            "workspace_id",
+            "session_id",
             "updated_at",
             "id",
         ),
@@ -208,6 +216,7 @@ class SqlMessagingDelivery(OmnigentBase):
     owner_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
     bot_id: Mapped[str] = mapped_column(String(64), nullable=False)
     channel_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    pairing_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     external_workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     external_channel_id: Mapped[str] = mapped_column(String(128), nullable=False)

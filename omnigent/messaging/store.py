@@ -139,6 +139,7 @@ class ThreadRecord:
     owner_user_id: str
     bot_id: str
     pairing_id: str
+    channel_id: str
     provider: str
     external_workspace_id: str
     external_channel_id: str
@@ -157,6 +158,7 @@ class ThreadRecord:
             "id": self.id,
             "bot_id": self.bot_id,
             "pairing_id": self.pairing_id,
+            "channel_id": self.channel_id,
             "provider": self.provider,
             "external_workspace_id": self.external_workspace_id,
             "external_channel_id": self.external_channel_id,
@@ -204,6 +206,7 @@ class DeliveryRecord:
     owner_user_id: str
     bot_id: str
     channel_id: str
+    pairing_id: str | None
     provider: str
     external_workspace_id: str
     external_channel_id: str
@@ -292,6 +295,7 @@ def _thread_from_row(row: SqlMessagingThread) -> ThreadRecord:
         owner_user_id=row.owner_user_id,
         bot_id=row.bot_id,
         pairing_id=row.pairing_id,
+        channel_id=row.channel_id,
         provider=row.provider,
         external_workspace_id=row.external_workspace_id,
         external_channel_id=row.external_channel_id,
@@ -342,6 +346,7 @@ def _delivery_from_row(row: SqlMessagingDelivery) -> DeliveryRecord:
         owner_user_id=row.owner_user_id,
         bot_id=row.bot_id,
         channel_id=row.channel_id,
+        pairing_id=row.pairing_id,
         provider=row.provider,
         external_workspace_id=row.external_workspace_id,
         external_channel_id=row.external_channel_id,
@@ -632,6 +637,25 @@ class MessagingStore:
                 ).all()
                 for thread in threads:
                     session.delete(thread)
+            if status in ("disconnected", "revoked"):
+                error_code = "access_revoked" if status == "revoked" else "channel_disconnected"
+                deliveries = session.scalars(
+                    select(SqlMessagingDelivery)
+                    .where(
+                        SqlMessagingDelivery.workspace_id == current_workspace_id(),
+                        SqlMessagingDelivery.owner_user_id == owner,
+                        SqlMessagingDelivery.bot_id == bot_id,
+                        SqlMessagingDelivery.channel_id == channel_id,
+                        SqlMessagingDelivery.status.in_(("pending", "retry_wait")),
+                    )
+                    .order_by(SqlMessagingDelivery.id)
+                    .limit(_LIST_PAGE_MAX)
+                    .with_for_update()
+                ).all()
+                for delivery in deliveries:
+                    delivery.status = "denied"
+                    delivery.last_error_code = error_code
+                    delivery.updated_at = timestamp
             session.flush()
             return _channel_from_row(row)
 
@@ -791,6 +815,16 @@ class MessagingStore:
             )
         return _pairing_from_row(row) if row is not None else None
 
+    def get_pairing_by_id(self, pairing_id: str) -> PairingRecord | None:
+        with self._session("get_pairing_by_id") as session:
+            row = session.scalar(
+                select(SqlMessagingPairing).where(
+                    SqlMessagingPairing.workspace_id == current_workspace_id(),
+                    SqlMessagingPairing.id == pairing_id,
+                )
+            )
+        return _pairing_from_row(row) if row is not None else None
+
     def list_pairings(
         self,
         owner_user_id: str | None,
@@ -895,6 +929,7 @@ class MessagingStore:
         owner_user_id: str | None,
         bot_id: str,
         pairing_id: str,
+        channel_id: str,
         provider: Provider | str,
         external_workspace_id: str,
         external_channel_id: str,
@@ -931,6 +966,7 @@ class MessagingStore:
                 owner_user_id=owner,
                 bot_id=bot_id,
                 pairing_id=pairing_id,
+                channel_id=channel_id,
                 provider=provider_value,
                 external_workspace_id=external_workspace_id,
                 external_channel_id=external_channel_id,
@@ -948,6 +984,32 @@ class MessagingStore:
             return _thread_from_row(row)
 
         return run_write_transaction(self._session_immediate, "create_thread_mapping", write)
+
+    def get_thread_by_id(self, thread_id: str) -> ThreadRecord | None:
+        with self._session("get_thread_by_id") as session:
+            row = session.scalar(
+                select(SqlMessagingThread).where(
+                    SqlMessagingThread.workspace_id == current_workspace_id(),
+                    SqlMessagingThread.id == thread_id,
+                )
+            )
+        return _thread_from_row(row) if row is not None else None
+
+    def latest_thread_for_session(self, session_id: str) -> ThreadRecord | None:
+        with self._session("latest_thread_for_session") as session:
+            row = session.scalar(
+                select(SqlMessagingThread)
+                .where(
+                    SqlMessagingThread.workspace_id == current_workspace_id(),
+                    SqlMessagingThread.session_id == session_id,
+                )
+                .order_by(
+                    SqlMessagingThread.updated_at.desc(),
+                    SqlMessagingThread.id.desc(),
+                )
+                .limit(1)
+            )
+        return _thread_from_row(row) if row is not None else None
 
     def advance_thread_order(
         self,
@@ -1071,6 +1133,7 @@ class MessagingStore:
         *,
         channel_id: str,
         message: OutboundMessage,
+        pairing_id: str | None = None,
         max_attempts: int = DELIVERY_MAX_ATTEMPTS,
         now: int | None = None,
     ) -> tuple[DeliveryRecord, bool]:
@@ -1151,6 +1214,7 @@ class MessagingStore:
                 owner_user_id=owner,
                 bot_id=channel.bot_id,
                 channel_id=channel.id,
+                pairing_id=pairing_id,
                 provider=provider_value_local,
                 external_workspace_id=channel.external_workspace_id,
                 external_channel_id=channel.external_channel_id,
@@ -1191,12 +1255,15 @@ class MessagingStore:
                 )
                 .with_for_update()
             ).scalar_one_or_none()
-            if (
-                row is None
-                or row.status not in ("pending", "retry_wait")
-                or row.next_attempt_at > timestamp
-                or row.attempts >= row.max_attempts
-            ):
+            if row is None:
+                return None
+            if row.status in ("pending", "retry_wait") and row.attempts >= row.max_attempts:
+                row.status = "failed"
+                row.last_error_code = "retry_exhausted"
+                row.updated_at = timestamp
+                session.flush()
+                return None
+            if row.status not in ("pending", "retry_wait") or row.next_attempt_at > timestamp:
                 return None
             row.status = "sending"
             row.attempts += 1
@@ -1224,6 +1291,21 @@ class MessagingStore:
                     )
                     .limit(page)
                 ).all()
+            )
+
+    def next_delivery_due_at(self) -> int | None:
+        with self._session("next_delivery_due_at") as session:
+            return session.scalar(
+                select(SqlMessagingDelivery.next_attempt_at)
+                .where(
+                    SqlMessagingDelivery.workspace_id == current_workspace_id(),
+                    SqlMessagingDelivery.status.in_(("pending", "retry_wait")),
+                )
+                .order_by(
+                    SqlMessagingDelivery.next_attempt_at,
+                    SqlMessagingDelivery.id,
+                )
+                .limit(1)
             )
 
     def record_delivery_outcome(
@@ -1262,6 +1344,15 @@ class MessagingStore:
                     )
                 row.next_attempt_at = timestamp + delay
                 row.last_error_code = result.error_code or "transient_failure"
+                row.last_http_status = result.http_status
+            elif result.error_code in (
+                "access_revoked",
+                "channel_disconnected",
+                "pairing_revoked",
+                "replies_disabled",
+            ):
+                row.status = "denied"
+                row.last_error_code = result.error_code
                 row.last_http_status = result.http_status
             else:
                 row.status = "failed"

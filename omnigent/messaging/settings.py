@@ -32,6 +32,7 @@ class ChannelSettings(BaseModel):
         ],
         max_length=50,
     )
+    replies_enabled: bool = False
     require_tool_approval: bool = True
     show_tool_details: bool = False
     session_scope: Literal["channel", "home"] = "channel"

@@ -94,6 +94,7 @@ class WhatsAppAdapter:
         native_replies=True,
         native_attachments=True,
         native_delivery_receipts=True,
+        outbound_text_replies=False,
         max_text_chars=4096,
         max_attachment_bytes=16_000_000,
         max_attachments=1,
@@ -108,6 +109,7 @@ class WhatsAppAdapter:
             "approved templates; this adapter only previews text messages.",
             "Group support is limited in the Cloud API; group events need an "
             "explicit chat type fixture.",
+            "Outbound replies are not wired for WhatsApp; preview formatting only.",
         ),
     )
 

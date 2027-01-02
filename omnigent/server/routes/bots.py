@@ -9,7 +9,6 @@ exchange history.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import re
 import time
@@ -26,7 +25,13 @@ from omnigent.entities import Conversation, ConversationItem, MessageData
 from omnigent.entities.scheduled_task import MAX_SCHEDULED_TASK_POLICIES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.messaging.contracts import VerifiedInboundEvent
+from omnigent.messaging.contracts import ChannelType, VerifiedInboundEvent, WebhookRejected
+from omnigent.messaging.identity import (
+    MESSAGING_REPLY_SESSION_LABEL_KEY,
+    MESSAGING_REPLY_THREAD_LABEL_KEY,
+    REMOTE_CHANNEL_SESSION_LABEL_KEY,
+    is_memory_isolated_session,
+)
 from omnigent.messaging.store import ChannelRecord, MessagingStore, PairingRecord
 from omnigent.planes.session_harness import resolve_continuation_harness
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -691,8 +696,19 @@ def create_bots_router(
             source = require_private_bound_source(
                 request, user_id, conversation_store, permission_store, owner_private=True
             )
+            if is_memory_isolated_session(source.labels):
+                raise OmnigentError(
+                    "Private bot tools and memory are unavailable in isolated sessions",
+                    code=ErrorCode.FORBIDDEN,
+                )
             return user_id, source
-        return user_id, conversation_store.get_conversation(raw_source_id)
+        source = conversation_store.get_conversation(raw_source_id)
+        if source is not None and is_memory_isolated_session(source.labels):
+            raise OmnigentError(
+                "Private bot tools and memory are unavailable in isolated sessions",
+                code=ErrorCode.FORBIDDEN,
+            )
+        return user_id, source
 
     def _require_bot(user_id: str | None, bot_id: str) -> BotRecord:
         bot = bot_store.get_bot(user_id, bot_id)
@@ -995,6 +1011,7 @@ def create_bots_router(
         handoff_mode: str | None = None,
         handoff_source_harness: str | None = None,
         fallback_agent_id: str | None = None,
+        extra_labels: dict[str, str] | None = None,
     ) -> tuple[Any, str]:
         session_create = getattr(request.app.state, "session_create", None)
         if session_create is None:
@@ -1044,23 +1061,25 @@ def create_bots_router(
             project_id=project_id,
             initial_input=initial_input,
         )
-        extra_labels: dict[str, str] = {
+        session_labels: dict[str, str] = {
             BOT_ID_LABEL_KEY: bot.id,
             BOT_SLUG_LABEL_KEY: bot.slug,
             BOT_THREAD_KIND_LABEL_KEY: thread_kind,
         }
         if handoff_source_id:
-            extra_labels[HANDOFF_SOURCE_LABEL_KEY] = handoff_source_id
+            session_labels[HANDOFF_SOURCE_LABEL_KEY] = handoff_source_id
         if handoff_mode:
-            extra_labels[HANDOFF_MODE_LABEL_KEY] = handoff_mode
+            session_labels[HANDOFF_MODE_LABEL_KEY] = handoff_mode
         if handoff_source_harness:
-            extra_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = handoff_source_harness
+            session_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = handoff_source_harness
+        if extra_labels:
+            session_labels.update(extra_labels)
 
         session_resp = await session_create(
             request,
             user_id,
             create_body,
-            extra_labels=extra_labels,
+            extra_labels=session_labels,
             bot_policies=tuple(bot.session_policies),
             allow_agent_caller=True,
         )
@@ -2872,20 +2891,66 @@ def create_bots_router(
         event: VerifiedInboundEvent,
         channel: ChannelRecord,
         pairing: PairingRecord,
+        session_scope: str,
     ) -> str:
-        del channel, pairing
-        resolver = getattr(request.app.state, "messaging_session_resolver", None)
-        if resolver is not None:
-            result = resolver(request, user_id, bot, event)
-            if inspect.isawaitable(result):
-                result = await result
-            return str(result)
+        del pairing
+        if session_scope == "home":
+            if channel.channel_type != "dm" or event.channel_type is not ChannelType.DM:
+                raise WebhookRejected(
+                    403,
+                    "home_scope_forbidden",
+                    "Private Home Chat is available only for explicit 1:1 owner DMs",
+                )
+            home_id = bot.home_session_id
+            if not home_id:
+                raise WebhookRejected(
+                    403,
+                    "home_scope_unavailable",
+                    "This bot has no private Home Chat session to continue",
+                )
+            home = await asyncio.to_thread(conversation_store.get_conversation, home_id)
+            if (
+                home is None
+                or home.archived
+                or (home.labels or {}).get(BOT_ID_LABEL_KEY) != bot.id
+            ):
+                raise WebhookRejected(
+                    403,
+                    "home_scope_unavailable",
+                    "This bot's private Home Chat session is unavailable",
+                )
+            if permission_store is not None:
+                from omnigent.server.session_orchestration import require_owned_session
+
+                try:
+                    await asyncio.to_thread(
+                        require_owned_session,
+                        home_id,
+                        user_id or RESERVED_USER_LOCAL,
+                        conversation_store,
+                        permission_store,
+                        private=True,
+                        owner_private=True,
+                    )
+                except OmnigentError as exc:
+                    raise WebhookRejected(
+                        403,
+                        "home_scope_denied",
+                        "The owner does not have private access to this Home Chat session",
+                    ) from exc
+            return home_id
+        isolated_labels = {
+            BOT_NO_MEMORY_LABEL_KEY: "1",
+            REMOTE_CHANNEL_SESSION_LABEL_KEY: "1",
+            MESSAGING_REPLY_SESSION_LABEL_KEY: "1",
+        }
         session_resp, _resolved_agent = await _create_bot_session(
             request,
             user_id,
             bot,
             thread_kind="topic",
-            title=f"{bot.name} · {event.provider.value} channel",
+            title=f"{bot.name} · {event.provider.value} {event.external_channel_id}",
+            extra_labels=isolated_labels,
         )
         await asyncio.to_thread(
             bot_store.update_bot,
@@ -2894,6 +2959,21 @@ def create_bots_router(
             thread_session_ids=_append_thread_id(bot.thread_session_ids, session_resp.id),
         )
         return str(session_resp.id)
+
+    async def _messaging_bind_thread(
+        request: Request,
+        session_id: str,
+        thread_id: str,
+    ) -> None:
+        del request
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            session_id,
+            {
+                MESSAGING_REPLY_SESSION_LABEL_KEY: "1",
+                MESSAGING_REPLY_THREAD_LABEL_KEY: thread_id,
+            },
+        )
 
     async def _messaging_dispatch(
         request: Request,
@@ -2904,13 +2984,7 @@ def create_bots_router(
         channel: ChannelRecord,
         pairing: PairingRecord,
     ) -> bool:
-        del channel, pairing
-        override = getattr(request.app.state, "messaging_dispatcher", None)
-        if override is not None:
-            result = override(request, user_id, session_id, envelope, event)
-            if inspect.isawaitable(result):
-                result = await result
-            return bool(result)
+        del channel, pairing, event
         delivered, _failure = await _dispatch_bot_envelope(
             request,
             user_id,
@@ -2932,6 +3006,7 @@ def create_bots_router(
                 permission_store=permission_store,
                 session_bridge=_messaging_create_session,
                 dispatch_bridge=_messaging_dispatch,
+                thread_binder=_messaging_bind_thread,
             )
         )
 

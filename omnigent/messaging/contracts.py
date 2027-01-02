@@ -89,6 +89,7 @@ class AdapterCapabilities:
     native_replies: bool
     native_attachments: bool
     native_delivery_receipts: bool
+    outbound_text_replies: bool
     max_text_chars: int
     max_attachment_bytes: int
     max_attachments: int
@@ -103,6 +104,7 @@ class AdapterCapabilities:
             "native_replies": self.native_replies,
             "native_attachments": self.native_attachments,
             "native_delivery_receipts": self.native_delivery_receipts,
+            "outbound_text_replies": self.outbound_text_replies,
             "max_text_chars": self.max_text_chars,
             "max_attachment_bytes": self.max_attachment_bytes,
             "max_attachments": self.max_attachments,

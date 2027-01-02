@@ -102,6 +102,7 @@ class TelegramAdapter:
         native_attachments=True,
         # Telegram has no delivery receipts in Bot API updates.
         native_delivery_receipts=False,
+        outbound_text_replies=True,
         max_text_chars=4096,
         max_attachment_bytes=5_000_000,
         max_attachments=10,

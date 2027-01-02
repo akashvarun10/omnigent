@@ -133,6 +133,7 @@ def upgrade() -> None:
         sa.Column("owner_user_id", sa.String(length=128), nullable=False),
         sa.Column("bot_id", sa.String(length=64), nullable=False),
         sa.Column("pairing_id", sa.String(length=64), nullable=False),
+        sa.Column("channel_id", sa.String(length=64), nullable=False),
         sa.Column("provider", sa.String(length=32), nullable=False),
         sa.Column("external_workspace_id", sa.String(length=128), nullable=False),
         sa.Column("external_channel_id", sa.String(length=128), nullable=False),
@@ -151,6 +152,11 @@ def upgrade() -> None:
         "ix_messaging_threads_owner",
         "messaging_threads",
         ["workspace_id", "owner_user_id", "bot_id", "updated_at", "id"],
+    )
+    op.create_index(
+        "ix_messaging_threads_session",
+        "messaging_threads",
+        ["workspace_id", "session_id", "updated_at", "id"],
     )
 
     op.create_table(
@@ -181,6 +187,7 @@ def upgrade() -> None:
         sa.Column("owner_user_id", sa.String(length=128), nullable=False),
         sa.Column("bot_id", sa.String(length=64), nullable=False),
         sa.Column("channel_id", sa.String(length=64), nullable=False),
+        sa.Column("pairing_id", sa.String(length=64), nullable=True),
         sa.Column("provider", sa.String(length=32), nullable=False),
         sa.Column("external_workspace_id", sa.String(length=128), nullable=False),
         sa.Column("external_channel_id", sa.String(length=128), nullable=False),
@@ -254,6 +261,7 @@ def downgrade() -> None:
     op.drop_index("ix_messaging_events_expiry", table_name="messaging_events")
     op.drop_table("messaging_events")
     op.drop_index("ix_messaging_threads_owner", table_name="messaging_threads")
+    op.drop_index("ix_messaging_threads_session", table_name="messaging_threads")
     op.drop_table("messaging_threads")
     op.drop_index("ix_messaging_pairing_codes_expiry", table_name="messaging_pairing_codes")
     op.drop_table("messaging_pairing_codes")

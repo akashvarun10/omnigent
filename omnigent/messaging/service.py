@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -31,12 +32,15 @@ from omnigent.messaging.store import (
 
 ApprovalGate = Callable[[VerifiedInboundEvent, ChannelSettings], Any]
 SessionCreator = Callable[
-    [VerifiedInboundEvent, ChannelRecord, PairingRecord], Awaitable[str] | str
+    [VerifiedInboundEvent, ChannelRecord, PairingRecord, str], Awaitable[str] | str
 ]
 MessageDispatcher = Callable[
     [str, str, VerifiedInboundEvent, ChannelRecord, PairingRecord], Awaitable[bool] | bool
 ]
 AccessChecker = Callable[[str | None, str], None]
+ThreadBinder = Callable[[str, str], Awaitable[None] | None]
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -59,6 +63,7 @@ class MessagingService:
         dispatcher: MessageDispatcher | None = None,
         approval_gate: ApprovalGate | None = None,
         access_checker: AccessChecker | None = None,
+        thread_binder: ThreadBinder | None = None,
         permission_store: Any | None = None,
         conversation_store: Any | None = None,
     ) -> None:
@@ -67,6 +72,7 @@ class MessagingService:
         self.dispatcher = dispatcher
         self.approval_gate = approval_gate
         self.access_checker = access_checker
+        self.thread_binder = thread_binder
         self.permission_store = permission_store
         self.conversation_store = conversation_store
 
@@ -298,7 +304,19 @@ class MessagingService:
                 pairing_id=pairing.id,
             )
 
-        effective_scope = (
+        if settings.session_scope == "home" and (
+            event.channel_type is not ChannelType.DM or channel.channel_type != "dm"
+        ):
+            self._reject(
+                event,
+                status_code=403,
+                code="home_scope_forbidden",
+                message="Private Home Chat is available only for explicit 1:1 owner DMs",
+                owner_user_id=channel.owner_user_id,
+                channel_id=channel.id,
+                pairing_id=pairing.id,
+            )
+        requested_scope = (
             "home"
             if settings.session_scope == "home" and event.channel_type is ChannelType.DM
             else "channel"
@@ -322,9 +340,21 @@ class MessagingService:
                     channel_id=channel.id,
                     pairing_id=pairing.id,
                 )
-            created = creator(event, channel, pairing)
-            if inspect.isawaitable(created):
-                created = await created
+            try:
+                created = creator(event, channel, pairing, requested_scope)
+                if inspect.isawaitable(created):
+                    created = await created
+            except WebhookRejected as exc:
+                self._reject(
+                    event,
+                    status_code=exc.status_code,
+                    code=exc.code,
+                    message=exc.message,
+                    detail=exc.detail,
+                    owner_user_id=channel.owner_user_id,
+                    channel_id=channel.id,
+                    pairing_id=pairing.id,
+                )
             session_id = str(created)
             try:
                 self._check_access(channel.owner_user_id, session_id)
@@ -343,12 +373,13 @@ class MessagingService:
                 owner_user_id=channel.owner_user_id,
                 bot_id=channel.bot_id,
                 pairing_id=pairing.id,
+                channel_id=channel.id,
                 provider=event.provider,
                 external_workspace_id=event.external_workspace_id,
                 external_channel_id=event.external_channel_id,
                 thread_key=event.thread_key,
                 channel_type=event.channel_type.value,
-                session_scope=effective_scope,
+                session_scope=requested_scope,
                 session_id=session_id,
                 now=timestamp,
             )
@@ -367,6 +398,18 @@ class MessagingService:
                     owner_user_id=channel.owner_user_id,
                     channel_id=channel.id,
                     pairing_id=pairing.id,
+                )
+        effective_scope = thread.session_scope
+        if self.thread_binder is not None:
+            try:
+                bound = self.thread_binder(session_id, thread.id)
+                if inspect.isawaitable(bound):
+                    await bound
+            except Exception:
+                _logger.warning(
+                    "Could not bind messaging reply thread for session %s",
+                    session_id,
+                    exc_info=True,
                 )
         if not self.store.advance_thread_order(
             thread.id, event.occurred_at_ms, event.event_id, now=timestamp

@@ -72,6 +72,7 @@ class DiscordAdapter:
         native_replies=True,
         native_attachments=True,
         native_delivery_receipts=False,
+        outbound_text_replies=False,
         max_text_chars=2000,
         max_attachment_bytes=5_000_000,
         max_attachments=10,
@@ -85,6 +86,7 @@ class DiscordAdapter:
             "interactions and accepts gateway-shaped message fixtures.",
             "Discord has no read receipts.",
             "Attachment downloads require authenticated CDN fetches and are outside this adapter.",
+            "Outbound replies are not wired for Discord; the preview formatter is available only.",
         ),
     )
 
