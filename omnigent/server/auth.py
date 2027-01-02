@@ -498,6 +498,7 @@ class AuthProvider(ABC):
 
 
 _CONNECTION_IDENTITY_KEY = "omnigent.account_identity"
+_MACHINE_PRINCIPAL_SCOPE_KEY = "omnigent.machine_principal"
 
 
 @dataclass(frozen=True)
@@ -800,6 +801,8 @@ class UnifiedAuthProvider(AuthProvider):
             # replaced, so it keeps that authority (revocable via ``grant_id``).
             if scope is not None and not delegated_path_allowed(request.url.path):
                 return None
+            if scope is not None and grant_id is None:
+                request.scope[_MACHINE_PRINCIPAL_SCOPE_KEY] = True
             return user_id
 
         if self._account_check is None:
@@ -903,6 +906,11 @@ def canonical_grantee_id(provider: AuthProvider | None, user_id: str) -> str:
     if auth_mode(provider) in ("oidc", "accounts") and trimmed != configured_machine_sub():
         return trimmed.lower()
     return trimmed
+
+
+def request_is_machine_principal(request: HTTPConnection) -> bool:
+    """Whether *request* authenticated with a non-human machine credential."""
+    return bool(request.scope.get(_MACHINE_PRINCIPAL_SCOPE_KEY))
 
 
 class AccountAuthorityMiddleware:

@@ -31,6 +31,8 @@ import { Button } from "@/components/ui/button";
 import { authenticatedFetch } from "@/lib/identity";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { formatPreview } from "@/lib/previewFormat";
+import { type ApprovalAction, decideApproval, decisionBodyFor } from "@/lib/approvalsApi";
+import { ApprovalActionDetails } from "@/components/approvals/ApprovalActionDetails";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
@@ -45,6 +47,7 @@ interface ElicitationData {
   native_delivery?: NativePermissionDelivery;
   permission_directories?: string[];
   file_edit?: unknown;
+  approval?: ApprovalAction | null;
 }
 
 type PageState =
@@ -68,6 +71,8 @@ export function ApprovePage() {
     "checking" | "answerable" | "read-only" | "unavailable"
   >("checking");
   const [sessionCheckAttempt, setSessionCheckAttempt] = useState(0);
+  const [requestChangesOpen, setRequestChangesOpen] = useState(false);
+  const [requestChangesText, setRequestChangesText] = useState("");
   const verdictBlocked = sessionCheck !== "answerable";
 
   useEffect(() => {
@@ -218,32 +223,24 @@ export function ApprovePage() {
         setState({ kind: "submitted", action, sending: true });
       }
       try {
-        const res = await authenticatedFetch(
-          `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}/resolve`,
-          {
-            method: "POST",
-            // Waits out a rate limit and sends it again, like the in-chat card's approve().
-            retryRateLimited: true,
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action,
-              ...(content ? { content } : {}),
-              ...(meta ? { _meta: meta } : {}),
-            }),
-          },
+        const pendingApproval = state.kind === "pending" ? state.data.approval : null;
+        await decideApproval(
+          sessionId,
+          elicitationId,
+          decisionBodyFor(action, pendingApproval?.payload_digest ?? "", content, meta),
         );
         if (submission.current === submitted) {
-          if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
-          else
-            setState((current) =>
-              current.kind === "submitted"
-                ? { kind: "submitted", action, sending: false }
-                : current,
-            );
+          setState((current) =>
+            current.kind === "submitted" ? { kind: "submitted", action, sending: false } : current,
+          );
         }
       } catch (err) {
         if (submission.current === submitted) {
-          setState({ kind: "error", message: `Network error: ${String(err)}` });
+          if (err instanceof ApiError) {
+            setState({ kind: "error", message: `Resolve failed: ${err.status}` });
+          } else {
+            setState({ kind: "error", message: `Network error: ${String(err)}` });
+          }
         }
       } finally {
         submitted.pending = false;
@@ -271,6 +268,10 @@ export function ApprovePage() {
     (Boolean(state.data.native_delivery) ||
       Boolean(state.data.permission_directories?.length) ||
       fileEdit !== null);
+  const approvalAction = state.kind === "pending" ? (state.data.approval ?? null) : null;
+  const approvalExpired =
+    approvalAction !== null &&
+    (approvalAction.status === "expired" || approvalAction.expires_at * 1000 <= Date.now());
 
   return (
     <div className="mx-auto flex min-h-screen max-w-xl items-center justify-center p-6">
@@ -347,6 +348,7 @@ export function ApprovePage() {
             nativeDelivery={state.data.native_delivery}
             permissionDirectories={state.data.permission_directories}
             fileEdit={fileEdit}
+            approvalAction={approvalAction}
             readOnly={sessionCheck === "read-only"}
             onSubmit={(_id, action, content, meta) => void submit(action, content, meta)}
           />
@@ -364,35 +366,89 @@ export function ApprovePage() {
             )}
           </AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
-            <ElicitationMessage message={state.data.message ?? ""} />
-            {state.data.content_preview && (
+            <ElicitationMessage message={approvalAction?.message ?? state.data.message ?? ""} />
+            {approvalAction && <ApprovalActionDetails action={approvalAction} />}
+            {!approvalAction && state.data.content_preview && (
               <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
                 {formatPreview(state.data.content_preview)}
               </pre>
             )}
-            {sessionCheck === "unavailable" ? (
+            {approvalExpired ? (
+              <span className="text-sm text-destructive" data-testid="approval-expired-notice">
+                This approval request expired. Ask the agent to request approval again.
+              </span>
+            ) : sessionCheck === "unavailable" ? (
               sessionCheckRetry
             ) : sessionCheck === "read-only" ? (
               <span className="text-sm text-muted-foreground">This session is read-only.</span>
             ) : (
-              <div className="flex flex-wrap gap-2 pt-1">
-                <Button
-                  size="sm"
-                  onClick={() => void submit("accept")}
-                  componentId="approve.approve"
-                >
-                  <CheckIcon className="mr-1 size-3.5" />
-                  Approve
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void submit("decline")}
-                  componentId="approve.reject"
-                >
-                  <XIcon className="mr-1 size-3.5" />
-                  Reject
-                </Button>
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button
+                    size="sm"
+                    onClick={() => void submit("accept")}
+                    componentId="approve.approve"
+                  >
+                    <CheckIcon className="mr-1 size-3.5" />
+                    Approve
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void submit("decline")}
+                    componentId="approve.reject"
+                  >
+                    <XIcon className="mr-1 size-3.5" />
+                    Reject
+                  </Button>
+                  {approvalAction && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setRequestChangesOpen((open) => !open)}
+                      componentId="approve.request_changes"
+                    >
+                      Request changes
+                    </Button>
+                  )}
+                </div>
+                {approvalAction && requestChangesOpen && (
+                  <div className="flex flex-col gap-2" data-testid="approval-request-changes">
+                    <textarea
+                      aria-label="Requested changes"
+                      className="min-h-16 w-full rounded-md border border-input bg-transparent px-2 py-1 text-sm"
+                      placeholder="What should change?"
+                      value={requestChangesText}
+                      onChange={(event) => setRequestChangesText(event.target.value)}
+                    />
+                    <div className="flex gap-2">
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          const feedback = requestChangesText.trim();
+                          void submit(
+                            "decline",
+                            feedback
+                              ? { request_changes: true, feedback }
+                              : { request_changes: true },
+                          );
+                          setRequestChangesOpen(false);
+                        }}
+                        componentId="approve.request_changes.submit"
+                      >
+                        Send request
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setRequestChangesOpen(false)}
+                        componentId="approve.request_changes.cancel"
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </AlertDescription>

@@ -34,6 +34,47 @@ function jsonResponse(body: unknown, { ok = true, status = 200 } = {}): Response
   } as unknown as Response;
 }
 
+const APPROVAL_DIGEST = "a".repeat(64);
+
+function approvalFixture(overrides: Record<string, unknown> = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    id: "eli_1",
+    elicitation_id: "eli_1",
+    session_id: "sess_1",
+    status: "pending",
+    connection: "connected",
+    message: "Approval required",
+    phase: "tool_call",
+    policy_name: "policy",
+    requester: {
+      user_id: null,
+      session_id: "sess_1",
+      root_session_id: "sess_1",
+      parent_session_id: null,
+      turn_id: null,
+      item_id: null,
+      link: "/c/sess_1",
+    },
+    bot: { agent_id: "agent_1", name: "Test bot", harness: null },
+    thread: {
+      session_id: "sess_1",
+      root_session_id: "sess_1",
+      parent_session_id: null,
+      title: "Test thread",
+      link: "/c/sess_1",
+    },
+    host: { host_id: null, runner_id: null, workspace: null, online: true },
+    target: { kind: "approval", summary: "Approval required" },
+    payload_digest: APPROVAL_DIGEST,
+    risk: "medium" as const,
+    expires_at: now + 600,
+    created_at: now,
+    required_approver: "editor" as const,
+    ...overrides,
+  };
+}
+
 /** Render the page at a concrete `/approve/:sessionId/:elicitationId` route. */
 function renderPage(sessionId = "sess_1", elicitationId = "eli_1") {
   return render(
@@ -184,38 +225,59 @@ describe("ApprovePage states", () => {
     {
       button: "Approve & allow directories for this session",
       verdict: { action: "accept", content: { allow_directories: true } },
+      decision: "approve",
+      content: { allow_directories: true },
+      confirmation: "Approved",
     },
-    { button: "Approve", verdict: { action: "accept" } },
-    { button: "Reject", verdict: { action: "decline" } },
-  ])("offers directory scope while preserving the $button choice", async ({ button, verdict }) => {
-    const directories = ["/worktrees/branch", "/mount/real-branch"];
-    vi.mocked(identity.authenticatedFetch)
-      .mockResolvedValueOnce(
-        jsonResponse({
-          status: "pending",
-          message: "Claude wants to call **Edit**",
-          policy_name: "claude_native_permission",
-          permission_directories: directories,
-        }),
-      )
-      .mockResolvedValueOnce(jsonResponse({ queued: false }));
-    renderPage();
+    {
+      button: "Approve",
+      verdict: { action: "accept" },
+      decision: "approve",
+      content: undefined,
+      confirmation: "Approved",
+    },
+    {
+      button: "Reject",
+      verdict: { action: "decline" },
+      decision: "deny",
+      content: undefined,
+      confirmation: "Rejected",
+    },
+  ])(
+    "offers directory scope while preserving the $button choice",
+    async ({ button, decision, content, confirmation }) => {
+      const directories = ["/worktrees/branch", "/mount/real-branch"];
+      vi.mocked(identity.authenticatedFetch)
+        .mockResolvedValueOnce(
+          jsonResponse({
+            status: "pending",
+            message: "Claude wants to call **Edit**",
+            policy_name: "claude_native_permission",
+            permission_directories: directories,
+            approval: approvalFixture({ risk: "high" }),
+          }),
+        )
+        .mockResolvedValueOnce(jsonResponse({ queued: false }));
+      renderPage();
 
-    const control = await screen.findByRole("button", { name: button });
-    for (const directory of directories) {
-      expect(screen.getByText(directory, { selector: "code" })).toBeInTheDocument();
-    }
-    fireEvent.click(control);
-    const posts = vi
-      .mocked(identity.authenticatedFetch)
-      .mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(posts).toHaveLength(1);
-    expect(posts[0]![0]).toBe("/v1/sessions/sess_1/elicitations/eli_1/resolve");
-    expect(JSON.parse(posts[0]![1]!.body as string)).toEqual(verdict);
-    expect(
-      await screen.findByText(verdict.action === "accept" ? "Approved" : "Rejected"),
-    ).toBeInTheDocument();
-  });
+      const control = await screen.findByRole("button", { name: button });
+      for (const directory of directories) {
+        expect(screen.getByText(directory, { selector: "code" })).toBeInTheDocument();
+      }
+      fireEvent.click(control);
+      const posts = vi
+        .mocked(identity.authenticatedFetch)
+        .mock.calls.filter(([, init]) => init?.method === "POST");
+      expect(posts).toHaveLength(1);
+      expect(posts[0]![0]).toBe("/v1/approvals/sess_1/eli_1/decision");
+      expect(JSON.parse(posts[0]![1]!.body as string)).toEqual({
+        decision,
+        expected_digest: APPROVAL_DIGEST,
+        ...(content ? { content } : {}),
+      });
+      expect(await screen.findByText(confirmation)).toBeInTheDocument();
+    },
+  );
 
   it("shows a gated edit as a diff and submits the verdict", async () => {
     const toolInput = {
@@ -231,6 +293,7 @@ describe("ApprovePage states", () => {
           policy_name: "claude_native_permission",
           content_preview: `Edit(${JSON.stringify(toolInput)})`,
           file_edit: { tool_name: "Edit", tool_input: toolInput },
+          approval: approvalFixture({ target: { kind: "file_edit", summary: "Edit 1 file" } }),
         }),
       )
       .mockResolvedValueOnce(jsonResponse({ queued: false }));
@@ -244,7 +307,11 @@ describe("ApprovePage states", () => {
     const posts = vi
       .mocked(identity.authenticatedFetch)
       .mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(JSON.parse(posts[0]![1]!.body as string)).toEqual({ action: "accept" });
+    expect(posts[0]![0]).toBe("/v1/approvals/sess_1/eli_1/decision");
+    expect(JSON.parse(posts[0]![1]!.body as string)).toEqual({
+      decision: "approve",
+      expected_digest: APPROVAL_DIGEST,
+    });
     expect(await screen.findByText("Approved")).toBeInTheDocument();
   });
 
@@ -293,7 +360,13 @@ describe("ApprovePage states", () => {
     // it, closing the page would drop the retry, so the page mustn't say it's safe to.
     let accept!: (res: Response) => void;
     vi.mocked(identity.authenticatedFetch)
-      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          status: "pending",
+          message: "Run the migration?",
+          approval: approvalFixture(),
+        }),
+      )
       .mockReturnValueOnce(
         new Promise<Response>((resolve) => {
           accept = resolve;
@@ -338,52 +411,93 @@ describe("ApprovePage submission", () => {
     // First call (GET) returns a pending prompt; later calls (POST) are set
     // per-test below.
     vi.mocked(identity.authenticatedFetch).mockResolvedValue(
-      jsonResponse({ status: "pending", message: "Run the migration?" }),
+      jsonResponse({
+        status: "pending",
+        message: "Run the migration?",
+        approval: approvalFixture(),
+      }),
     );
   });
 
-  it("approves: posts accept and shows the Approved confirmation", async () => {
-    // WHY: clicking Approve POSTs `{action: "accept"}` to the resolve endpoint
-    // and lands on the `submitted` (Approved) state.
+  it("approves: posts the digest-bound decision and shows the Approved confirmation", async () => {
     renderPage("sess_a", "eli_a");
     fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
 
     await waitFor(() => expect(screen.getByText("Approved")).toBeInTheDocument());
-    const resolveCall = vi
+    const decisionCall = vi
       .mocked(identity.authenticatedFetch)
-      .mock.calls.find(([url]) => String(url).includes("/resolve"));
-    expect(resolveCall).toBeDefined();
-    expect(String(resolveCall![0])).toContain("/v1/sessions/sess_a/elicitations/eli_a/resolve");
-    expect(JSON.parse(String(resolveCall![1]!.body))).toEqual({ action: "accept" });
+      .mock.calls.find(([url]) => String(url).includes("/decision"));
+    expect(decisionCall).toBeDefined();
+    expect(String(decisionCall![0])).toBe("/v1/approvals/sess_a/eli_a/decision");
+    expect(JSON.parse(String(decisionCall![1]!.body))).toEqual({
+      decision: "approve",
+      expected_digest: APPROVAL_DIGEST,
+    });
   });
 
-  it("rejects: posts decline and shows the Rejected confirmation", async () => {
-    // WHY: clicking Reject POSTs `{action: "decline"}` and lands on the
-    // `submitted` (Rejected) state.
+  it("rejects: posts deny and shows the Rejected confirmation", async () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /Reject/ }));
 
     await waitFor(() => expect(screen.getByText("Rejected")).toBeInTheDocument());
-    const resolveCall = vi
+    const decisionCall = vi
       .mocked(identity.authenticatedFetch)
-      .mock.calls.find(([url]) => String(url).includes("/resolve"));
-    expect(JSON.parse(String(resolveCall![1]!.body))).toEqual({ action: "decline" });
+      .mock.calls.find(([url]) => String(url).includes("/decision"));
+    expect(String(decisionCall![0])).toBe("/v1/approvals/sess_1/eli_1/decision");
+    expect(JSON.parse(String(decisionCall![1]!.body))).toEqual({
+      decision: "deny",
+      expected_digest: APPROVAL_DIGEST,
+    });
   });
 
-  it("shows a resolve error when the POST returns a non-ok status", async () => {
-    // WHY: a failed resolve POST routes to the `error` branch with the status.
+  it("requests changes with feedback through the decision endpoint", async () => {
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    fireEvent.change(screen.getByLabelText("Requested changes"), {
+      target: { value: "Use the staging migration" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send request" }));
+    await waitFor(() =>
+      expect(identity.authenticatedFetch).toHaveBeenCalledWith(
+        "/v1/approvals/sess_1/eli_1/decision",
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+    const call = vi
+      .mocked(identity.authenticatedFetch)
+      .mock.calls.find(([url]) => String(url).endsWith("/decision"));
+    expect(JSON.parse(String(call![1]!.body))).toEqual({
+      decision: "request_changes",
+      comment: "Use the staging migration",
+      expected_digest: APPROVAL_DIGEST,
+    });
+    expect(await screen.findByText("Rejected")).toBeInTheDocument();
+  });
+
+  it("shows a decision error when the POST returns a non-ok status", async () => {
     vi.mocked(identity.authenticatedFetch)
-      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          status: "pending",
+          message: "Run the migration?",
+          approval: approvalFixture(),
+        }),
+      )
       .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 409 }));
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
     expect(await screen.findByText("Resolve failed: 409")).toBeInTheDocument();
   });
 
-  it("shows a network error when the resolve POST throws", async () => {
-    // WHY: a thrown resolve POST routes to the `error` branch (network error).
+  it("shows a network error when the decision POST throws", async () => {
     vi.mocked(identity.authenticatedFetch)
-      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          status: "pending",
+          message: "Run the migration?",
+          approval: approvalFixture(),
+        }),
+      )
       .mockRejectedValueOnce(new Error("boom"));
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /Reject/ }));
@@ -399,6 +513,7 @@ it.each(["success", "http error", "network error"])(
       status: "pending",
       policy_name: "kiro_native_permission",
       message: "Approve pwd",
+      approval: approvalFixture(),
       native_delivery: { state: "unconfirmed", attempt: "retry-2", action: "accept" },
     };
     let finishPoll!: (response: Response) => void;
@@ -458,7 +573,8 @@ it.each(["success", "http error", "network error"])(
       const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
       expect(posts).toHaveLength(1);
       expect(JSON.parse(posts[0]![1]!.body as string)).toEqual({
-        action: "accept",
+        decision: "approve",
+        expected_digest: APPROVAL_DIGEST,
         _meta: { native_delivery_attempt: "retry-2" },
       });
     } finally {
@@ -486,7 +602,12 @@ it.each(
           submissions.push({ resolve, reject });
         });
       }
-      return jsonResponse({ status: "pending", message: "Approve pwd", native_delivery: delivery });
+      return jsonResponse({
+        status: "pending",
+        message: "Approve pwd",
+        approval: approvalFixture(),
+        native_delivery: delivery,
+      });
     });
     const poll = () =>
       act(async () => {
@@ -515,7 +636,8 @@ it.each(
       expect(submissions).toHaveLength(2);
       const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
       expect(JSON.parse(posts[1]![1]!.body as string)).toEqual({
-        action: "accept",
+        decision: "approve",
+        expected_digest: APPROVAL_DIGEST,
         _meta: { native_delivery_attempt: "second" },
       });
       await act(async () => {
@@ -538,6 +660,7 @@ it.each([false, true])(
     const waiting = {
       status: "pending",
       message: "Approve pwd",
+      approval: approvalFixture(),
       native_delivery: { state: "unconfirmed", attempt: "recovered", action: "decline" },
     };
     const expired = { status: "resolved", resolution: "unanswered" };
@@ -569,7 +692,8 @@ it.each([false, true])(
       const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
       expect(posts).toHaveLength(1);
       expect(JSON.parse(posts[0]![1]!.body as string)).toEqual({
-        action: "decline",
+        decision: "deny",
+        expected_digest: APPROVAL_DIGEST,
         _meta: { native_delivery_attempt: "recovered" },
       });
       fetch.mockResolvedValue(jsonResponse({ status: "resolved", resolution: "confirmed" }));

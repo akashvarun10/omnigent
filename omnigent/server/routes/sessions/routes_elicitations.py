@@ -11,6 +11,7 @@ from fastapi import (
     HTTPException,
     Request,
 )
+from pydantic import Field
 
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
@@ -25,11 +26,17 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.approval_center import (
+    get_pending_action,
+    resolve_approval,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
+    request_is_machine_principal,
 )
 from omnigent.server.preference_requests import read_preference_payload
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -51,6 +58,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _resolve_elicitation,
 )
+from omnigent.server.routes.approvals import approval_store_for_request
 from omnigent.server.schemas import (
     ElicitationResult,
 )
@@ -66,6 +74,14 @@ from omnigent.stores.permission_store import PermissionStore
 # decision that needs a "waiting for the owner" UI state first.
 ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
 CHILD_QUESTION_ANSWER_MAX_BYTES = 32 * 1024
+
+
+class ResolveElicitationRequest(ElicitationResult):
+    """Legacy resolve body, optionally carrying the Approval Center digest."""
+
+    expected_digest: str | None = Field(
+        default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"
+    )
 
 
 def register_elicitations_routes(
@@ -92,7 +108,7 @@ def register_elicitations_routes(
         request: Request,
         session_id: str,
         elicitation_id: str,
-        body: ElicitationResult,
+        body: ResolveElicitationRequest,
     ) -> dict[str, bool]:
         """
         Resolve an outstanding elicitation by its URL (URL-based
@@ -140,13 +156,33 @@ def register_elicitations_routes(
             if conv is None:
                 raise _session_not_found()
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
-        await _resolve_elicitation(
-            session_id,
-            _resolve_data,
-            runner_router,
-            conversation_store,
-            resolved_by=_attribution_user(user_id),
+        supplied_digest = _resolve_data.pop("expected_digest", None)
+        _record, handled = await resolve_approval(
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            data=_resolve_data,
+            decision=None,
+            expected_digest=supplied_digest,
+            comment=None,
+            actor=_attribution_user(user_id),
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            approval_store=approval_store_for_request(request),
+            runner_router=runner_router,
+            agent_store=agent_store,
+            require_pending=False,
+            human_caller=not is_agent_connection(request)
+            and not request_is_machine_principal(request),
         )
+        if not handled:
+            await _resolve_elicitation(
+                session_id,
+                _resolve_data,
+                runner_router,
+                conversation_store,
+                resolved_by=_attribution_user(user_id),
+            )
         await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.
@@ -286,12 +322,20 @@ def register_elicitations_routes(
         params = params_value if isinstance(params_value, dict) else {}
         if params.get("target_session_id") not in (None, session_id):
             return {"status": "resolved"}
+        approval = await asyncio.to_thread(
+            get_pending_action,
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            conversation_store=conversation_store,
+            agent_store=agent_store,
+        )
         return {
             "status": "pending",
             "message": params.get("message", "Approval required"),
             "phase": params.get("phase", ""),
             "policy_name": params.get("policy_name", ""),
             "content_preview": params.get("content_preview", ""),
+            "approval": approval,
             **{
                 key: params[key]
                 for key in ("native_delivery", "permission_directories", "file_edit")

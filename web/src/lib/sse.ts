@@ -1069,6 +1069,22 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
   if (eventType === "response.elicitation_request") {
     const elicitationId = data.elicitation_id;
     if (typeof elicitationId !== "string" || !elicitationId) return null;
+    const approvalRaw = data.approval;
+    const approvalRecord =
+      approvalRaw && typeof approvalRaw === "object" && !Array.isArray(approvalRaw)
+        ? (approvalRaw as Record<string, unknown>)
+        : null;
+    const approval =
+      approvalRecord &&
+      typeof approvalRecord.session_id === "string" &&
+      approvalRecord.session_id &&
+      typeof approvalRecord.payload_digest === "string" &&
+      approvalRecord.payload_digest
+        ? {
+            session_id: approvalRecord.session_id,
+            payload_digest: approvalRecord.payload_digest,
+          }
+        : null;
     const params = data.params;
     if (!params || typeof params !== "object" || Array.isArray(params)) return null;
     const p = params as Record<string, unknown>;
@@ -1164,6 +1180,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         : {}),
       ...(p.is_blocking === false ? { isBlocking: false as const } : {}),
       elicitationId,
+      ...(approval ? { approval } : {}),
       targetSessionId:
         typeof targetSessionId === "string" && targetSessionId ? targetSessionId : null,
       message: String(p.message ?? ""),

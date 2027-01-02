@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { type InboxItem, collectInboxItems } from "@/lib/inbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
+import * as approvalsApi from "@/lib/approvalsApi";
 import * as sessionsApi from "@/lib/sessionsApi";
 
 import {
@@ -16,8 +17,11 @@ import {
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
-  approve: vi.fn(),
   getSession: vi.fn(),
+}));
+vi.mock("@/lib/approvalsApi", async (importActual) => ({
+  ...(await importActual<typeof approvalsApi>()),
+  decideApproval: vi.fn(),
 }));
 
 function conversation(): Conversation {
@@ -36,7 +40,11 @@ function promptItems(elicitationId: string, message: string): InboxItem[] {
     {
       row: conversation(),
       pendingElicitations: [
-        { elicitation_id: elicitationId, params: { message, mode: "form", requested_schema: {} } },
+        {
+          elicitation_id: elicitationId,
+          approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
+          params: { message, mode: "form", requested_schema: {} },
+        },
       ],
     },
   ]);
@@ -57,7 +65,7 @@ function deferred() {
 
 afterEach(() => {
   resetLocalElicitationResolutionsForTests();
-  vi.mocked(sessionsApi.approve).mockReset();
+  vi.mocked(approvalsApi.decideApproval).mockReset();
   vi.mocked(sessionsApi.getSession).mockReset();
   vi.useRealTimers();
 });
@@ -128,7 +136,7 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
   it("shows a failed send for its own request and not for a request that reuses its prompt id", async () => {
     const first = promptItems("eli_1", "Run command A");
     const second = promptItems("eli_1", "Run command B");
-    vi.mocked(sessionsApi.approve).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    vi.mocked(approvalsApi.decideApproval).mockRejectedValueOnce(new TypeError("Failed to fetch"));
     const { result, rerender } = renderHook(
       ({ items }: { items: InboxItem[] }) => useApprovalVerdicts(items, "1"),
       { initialProps: { items: first }, wrapper },
@@ -147,7 +155,7 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
     const first = promptItems("eli_1", "Run command A");
     const second = promptItems("eli_1", "Run command B");
     const late = deferred();
-    vi.mocked(sessionsApi.approve).mockReturnValueOnce(late.promise as never);
+    vi.mocked(approvalsApi.decideApproval).mockReturnValueOnce(late.promise as never);
     const { result, rerender } = renderHook(
       ({ items }: { items: InboxItem[] }) => useApprovalVerdicts(items, "1"),
       { initialProps: { items: first }, wrapper },
@@ -168,7 +176,7 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
   it("still shows a late rejection for the request that was sent", async () => {
     const first = promptItems("eli_1", "Run command A");
     const late = deferred();
-    vi.mocked(sessionsApi.approve).mockReturnValueOnce(late.promise as never);
+    vi.mocked(approvalsApi.decideApproval).mockReturnValueOnce(late.promise as never);
     const { result } = renderHook(
       ({ items }: { items: InboxItem[] }) => useApprovalVerdicts(items, "1"),
       { initialProps: { items: first }, wrapper },

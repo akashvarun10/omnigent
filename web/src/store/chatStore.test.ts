@@ -5101,14 +5101,12 @@ describe("chatStore — submitApproval", () => {
 
     await useChatStore.getState().submitApproval("elic_xyz", "accept");
 
-    // URL-based elicitation: verdict goes to the dedicated resolve
-    // URL (elicitation id in the path), with the bare MCP body.
     const events = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_abc/elicitations/elic_xyz/resolve"),
+      String(u).endsWith("/v1/approvals/conv_abc/elic_xyz/decision"),
     );
     expect(events).toHaveLength(1);
     const body = JSON.parse((events[0]![1] as RequestInit).body as string);
-    expect(body).toEqual({ action: "accept" });
+    expect(body).toEqual({ decision: "approve", expected_digest: "a".repeat(64) });
 
     const block = useChatStore.getState().blocks[0];
     if (block?.type === "elicitation") {
@@ -5128,11 +5126,15 @@ describe("chatStore — submitApproval", () => {
       .submitApproval("elic_codex_mcp", "accept", undefined, { persist: "session" });
 
     const events = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_abc/elicitations/elic_codex_mcp/resolve"),
+      String(u).endsWith("/v1/approvals/conv_abc/elic_codex_mcp/decision"),
     );
     expect(events).toHaveLength(1);
     const body = JSON.parse((events[0]![1] as RequestInit).body as string);
-    expect(body).toEqual({ action: "accept", _meta: { persist: "session" } });
+    expect(body).toEqual({
+      decision: "approve",
+      expected_digest: "a".repeat(64),
+      _meta: { persist: "session" },
+    });
 
     const block = useChatStore.getState().blocks[0];
     expect(block?.type).toBe("elicitation");
@@ -5154,12 +5156,13 @@ describe("chatStore — submitApproval", () => {
     });
 
     const events = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_abc/elicitations/elic_cmd/resolve"),
+      String(u).endsWith("/v1/approvals/conv_abc/elic_cmd/decision"),
     );
     expect(events).toHaveLength(1);
     const body = JSON.parse((events[0]![1] as RequestInit).body as string);
     expect(body).toEqual({
-      action: "accept",
+      decision: "approve",
+      expected_digest: "a".repeat(64),
       content: { execpolicy_amendment: amendment },
     });
 
@@ -5184,15 +5187,15 @@ describe("chatStore — submitApproval", () => {
     await useChatStore.getState().submitApproval("elic_child", "accept");
 
     const childCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_child/elicitations/elic_child/resolve"),
+      String(u).endsWith("/v1/approvals/conv_child/elic_child/decision"),
     );
     const parentCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_parent/elicitations/elic_child/resolve"),
+      String(u).endsWith("/v1/approvals/conv_parent/elic_child/decision"),
     );
     expect(childCalls).toHaveLength(1);
     expect(parentCalls).toHaveLength(0);
     const body = JSON.parse((childCalls[0]![1] as RequestInit).body as string);
-    expect(body).toEqual({ action: "accept" });
+    expect(body).toEqual({ decision: "approve", expected_digest: "a".repeat(64) });
   });
 
   it("targets the passed conversation (side chat), not the active one", async () => {
@@ -5211,10 +5214,10 @@ describe("chatStore — submitApproval", () => {
       .submitApproval("elic_side", "accept", undefined, undefined, "conv_side_x");
 
     const childCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_side_x/elicitations/elic_side/resolve"),
+      String(u).endsWith("/v1/approvals/conv_side_x/elic_side/decision"),
     );
     const parentCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_parent_x/elicitations/elic_side/resolve"),
+      String(u).endsWith("/v1/approvals/conv_parent_x/elic_side/decision"),
     );
     expect(childCalls).toHaveLength(1);
     expect(parentCalls).toHaveLength(0);
@@ -5287,7 +5290,7 @@ describe("chatStore — submitApproval", () => {
     let failResolve: (() => void) | null = null;
     fetchMock.mockImplementation((input, init) => {
       const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_approve/elicitations/elic_late/resolve")) {
+      if (url.endsWith("/v1/approvals/conv_approve/elic_late/decision")) {
         return new Promise<Response>((resolve) => {
           failResolve = () => resolve(mockResponse({}, { ok: false, status: 500 }));
         });
@@ -11539,6 +11542,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       {
         type: "response.elicitation_request",
         elicitation_id: "elic_keep",
+        approval: { session_id: "conv_keep", payload_digest: "a".repeat(64) },
         params: {
           mode: "form",
           message: "Allow the tool call?",
@@ -12585,6 +12589,7 @@ describe("chatStore — live delta streaming (claude-native)", () => {
   function elicitationReq(id: string): string {
     return sse("response.elicitation_request", {
       elicitation_id: id,
+      approval: { session_id: "conv_abc", payload_digest: "a".repeat(64) },
       params: {
         mode: "form",
         message: "approve?",
@@ -13635,6 +13640,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
     return {
       type: "response.elicitation_request",
       elicitation_id: id,
+      approval: { session_id: "conv_abc", payload_digest: "a".repeat(64) },
       params: {
         mode: "form",
         message,
@@ -13650,6 +13656,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
   function elicitationReqFrame(id: string, message: string): string {
     return sse("response.elicitation_request", {
       elicitation_id: id,
+      approval: { session_id: "conv_abc", payload_digest: "a".repeat(64) },
       params: {
         mode: "form",
         message,
@@ -13663,6 +13670,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
   function codexCommandReqFrame(id: string, command: string, prefix: string[]): string {
     return sse("response.elicitation_request", {
       elicitation_id: id,
+      approval: { session_id: "conv_abc", payload_digest: "a".repeat(64) },
       params: {
         mode: "form",
         message: `Codex wants to run ${command}`,
@@ -13691,7 +13699,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
     });
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (/\/elicitations\/[^/]+\/resolve$/.test(url)) await held;
+      if (/\/v1\/approvals\/[^/]+\/[^/]+\/decision$/.test(url)) await held;
       return route(input, init);
     });
     return release;
