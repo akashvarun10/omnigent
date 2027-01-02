@@ -401,28 +401,20 @@ def _belongs_to_bot(
     bot: BotRecord,
     visible_by_id: dict[str, Conversation],
 ) -> bool:
-    if conv.id == bot.home_session_id or conv.id in bot.thread_session_ids:
-        return True
-    if (conv.labels or {}).get(BOT_ID_LABEL_KEY) == bot.id:
-        return True
-    # A nested task (sub-agent) belongs to whichever bot owns its root/parent.
     seen: set[str] = set()
-    current: Conversation | None = conv
-    while current is not None and current.id not in seen:
+    pending = [conv]
+    while pending:
+        current = pending.pop()
+        if current.id in seen:
+            continue
         seen.add(current.id)
         if current.id == bot.home_session_id or current.id in bot.thread_session_ids:
             return True
         if (current.labels or {}).get(BOT_ID_LABEL_KEY) == bot.id:
             return True
-        parent_id = current.parent_conversation_id
-        if parent_id is None or parent_id == current.id:
-            break
-        current = visible_by_id.get(parent_id)
-    root_id = conv.root_conversation_id
-    if root_id and root_id != conv.id:
-        root = visible_by_id.get(root_id)
-        if root is not None and _belongs_to_bot(root, bot, visible_by_id):
-            return True
+        for ancestor in (current.parent_conversation_id, current.root_conversation_id):
+            if ancestor and ancestor in visible_by_id and ancestor not in seen:
+                pending.append(visible_by_id[ancestor])
     return False
 
 
@@ -914,9 +906,6 @@ def create_mission_control_router(
         now = now_epoch()
         return {
             "items": page,
-            "data": page,
-            "bots": page,
-            "activity": page,
             "next_cursor": _encode_cursor(next_offset) if has_more else None,
             "has_more": has_more,
             "total": total,
@@ -959,24 +948,6 @@ def create_mission_control_router(
         filter: str | None = Query(default=None, max_length=128),
     ) -> dict[str, Any]:
         """Alias for ``GET /v1/mission-control/activity``."""
-        return await _activity(
-            request,
-            limit=limit,
-            after=after,
-            cursor=cursor,
-            state=state or filter,
-        )
-
-    @router.get("/bots/activity")
-    async def get_bots_activity(
-        request: Request,
-        limit: int = Query(default=_DEFAULT_PAGE_LIMIT, ge=1, le=_MAX_PAGE_LIMIT),
-        after: str | None = Query(default=None, max_length=256),
-        cursor: str | None = Query(default=None, max_length=256),
-        state: str | None = Query(default=None, max_length=128),
-        filter: str | None = Query(default=None, max_length=128),
-    ) -> dict[str, Any]:
-        """Alias for ``GET /v1/mission-control/activity`` under the bots tree."""
         return await _activity(
             request,
             limit=limit,

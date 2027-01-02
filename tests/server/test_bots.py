@@ -1276,7 +1276,7 @@ async def test_mission_control_activity_batches_nested_tasks_approvals_and_unkno
             "/v1/bots",
             headers=_OWNER_HEADERS,
             json={
-                "slug": "release-manager",
+                "slug": "activity",
                 "name": "Release Manager",
                 "title": "Release Manager",
                 "default_agent_id": agent["id"],
@@ -1417,10 +1417,10 @@ async def test_mission_control_activity_batches_nested_tasks_approvals_and_unkno
             specialist["id"],
         }
 
-        # The same batch is reachable under the bots activity alias.
-        alias = await client.get("/v1/bots/activity", headers=_OWNER_HEADERS)
-        assert alias.status_code == 200
-        assert len(alias.json()["items"]) == 2
+        # Mission Control must not shadow a bot with the slug "activity".
+        detail = await client.get("/v1/bots/activity", headers=_OWNER_HEADERS)
+        assert detail.status_code == 200
+        assert detail.json()["bot"]["id"] == specialist["id"]
     finally:
         pending_elicitations.resolve(specialist_session, elicitation_id)
         _session_status_cache.pop(child.id, None)
