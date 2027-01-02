@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import re
+import socket
 import time
-from collections.abc import Callable, Mapping
+import zlib
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from omnigent.entities.monitor import (
     MAX_MONITOR_ERROR_CHARS,
@@ -26,10 +29,16 @@ from omnigent.entities.monitor import (
 )
 
 MAX_PAYLOAD_BYTES = 1_000_000
+MAX_RESPONSE_RAW_BYTES = 1_000_000
+MAX_RESPONSE_DECODED_BYTES = 1_000_000
 MAX_EXTRACT_PATTERN_CHARS = 512
 MAX_EXTRACT_INPUT_CHARS = 1_000_000
 MAX_EXTRACT_PATH_CHARS = 256
 MAX_EVIDENCE_TEXT_CHARS = 500
+MAX_REDIRECTS = 5
+MAX_FETCH_SECONDS = 15.0
+MAX_REGEX_SECONDS = 0.05
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 _BLOCKED_PAGE_MARKERS = (
     "captcha",
@@ -52,6 +61,18 @@ _GITHUB_METRIC_PATHS = {
 
 class SourceParseError(ValueError):
     """The source returned content the configured extraction rule cannot read."""
+
+
+class SourceDestinationError(ValueError):
+    """A network destination is not a public internet destination."""
+
+
+class SourceResponseTooLarge(ValueError):
+    """A response exceeded the raw or decoded byte cap."""
+
+
+class SourceResponseError(ValueError):
+    """A response used an unsupported or invalid encoding."""
 
 
 @dataclass(frozen=True)
@@ -80,11 +101,6 @@ class SourceObservation:
     event_id: str | None = None
 
 
-@dataclass(frozen=True)
-class _Adapter:
-    source_type: str
-
-
 def _bounded_error(error: object) -> str:
     text = str(error).strip() or error.__class__.__name__
     return text[:MAX_MONITOR_ERROR_CHARS]
@@ -110,23 +126,227 @@ def sanitize_url(url: object) -> str | None:
     return value
 
 
-def default_http_fetcher(url: str) -> HttpResponse:
-    """Fetch *url* with a bounded timeout; shared by network-backed adapters."""
-    import httpx
+def _is_public_ip(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
 
+
+def resolve_public_ip(host: str, port: int) -> str:
+    """Resolve *host* and require every answer to be a public IP address."""
+    if not host:
+        raise SourceDestinationError("destination host is required")
+    literal = host.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(literal)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_ip(literal):
+            raise SourceDestinationError(f"destination host {host!r} is not a public address")
+        return literal
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise SourceDestinationError(f"could not resolve destination host {host!r}") from exc
+    addresses: list[str] = []
+    for info in infos:
+        try:
+            address = str(info[4][0])
+        except (IndexError, TypeError):
+            continue
+        if address and address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise SourceDestinationError(f"destination host {host!r} resolved to no addresses")
+    for address in addresses:
+        if not _is_public_ip(address):
+            raise SourceDestinationError(
+                f"destination host {host!r} resolves to a non-public address"
+            )
+    return addresses[0]
+
+
+def require_public_url(url: object) -> str:
+    """Validate an HTTP(S) URL and require its host to resolve only publicly."""
     target = sanitize_url(url)
     assert target is not None
-    with httpx.Client(
-        follow_redirects=True,
-        timeout=httpx.Timeout(10.0, connect=5.0),
-        headers={"User-Agent": "OmnigentMonitor/1.0"},
-    ) as client:
-        response = client.get(target)
-        return HttpResponse(
-            status_code=response.status_code,
-            text=response.text[:MAX_EXTRACT_INPUT_CHARS],
-            final_url=str(response.url),
-        )
+    parts = urlsplit(target)
+    default_port = 443 if parts.scheme.lower() == "https" else 80
+    resolve_public_ip(parts.hostname or "", parts.port or default_port)
+    return target
+
+
+def _public_network_backend() -> Any:
+    import httpcore
+
+    class _PublicOnlyNetworkBackend(httpcore.SyncBackend):
+        """Resolve and verify at TCP connect time, then connect to the checked IP."""
+
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> Any:
+            address = resolve_public_ip(host, port)
+            return super().connect_tcp(
+                address,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+    return _PublicOnlyNetworkBackend()
+
+
+def _public_http_transport() -> Any:
+    """Build an HTTP transport with no proxy, no ambient env, and public-only DNS."""
+    import httpcore
+    import httpx
+
+    class _PublicOnlyTransport(httpx.HTTPTransport):
+        def __init__(self) -> None:
+            super().__init__(verify=True, trust_env=False, proxy=None)
+            ssl_context = httpx.create_ssl_context(verify=True, trust_env=False)
+            self._pool = httpcore.ConnectionPool(
+                ssl_context=ssl_context,
+                max_connections=1,
+                max_keepalive_connections=0,
+                keepalive_expiry=0.0,
+                network_backend=_public_network_backend(),
+            )
+
+    return _PublicOnlyTransport()
+
+
+def _public_http_client() -> Any:
+    import httpx
+
+    return httpx.Client(
+        transport=_public_http_transport(),
+        trust_env=False,
+        proxy=None,
+        auth=None,
+        cookies=None,
+        follow_redirects=False,
+        timeout=httpx.Timeout(10.0, connect=5.0, read=5.0, write=5.0, pool=5.0),
+        headers={
+            "User-Agent": "OmnigentMonitor/1.0",
+            "Accept-Encoding": "identity",
+        },
+    )
+
+
+def _decode_bounded_body(
+    raw_chunks: Iterable[bytes],
+    content_encoding: str,
+    *,
+    max_raw: int | None = None,
+    max_decoded: int | None = None,
+    deadline: float | None = None,
+) -> bytes:
+    """Read a response stream with independent raw and decoded byte caps."""
+    max_raw = MAX_RESPONSE_RAW_BYTES if max_raw is None else max_raw
+    max_decoded = MAX_RESPONSE_DECODED_BYTES if max_decoded is None else max_decoded
+    encoding = (content_encoding or "").strip().lower()
+    if encoding in {"", "identity"}:
+        decompressor: Any = None
+    elif encoding == "gzip":
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decompressor = zlib.decompressobj()
+    else:
+        raise SourceResponseError(f"unsupported content encoding: {encoding}")
+    raw_total = 0
+    decoded_total = 0
+    chunks: list[bytes] = []
+    for chunk in raw_chunks:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("source fetch exceeded its time limit")
+        raw_total += len(chunk)
+        if raw_total > max_raw:
+            raise SourceResponseTooLarge("source response exceeds the raw byte limit")
+        if decompressor is None:
+            decoded = chunk
+        else:
+            remaining = max_decoded - decoded_total
+            try:
+                decoded = decompressor.decompress(chunk, remaining + 1)
+            except zlib.error as exc:
+                raise SourceResponseError("invalid compressed response") from exc
+        decoded_total += len(decoded)
+        if decoded_total > max_decoded:
+            raise SourceResponseTooLarge("source response exceeds the decoded byte limit")
+        chunks.append(decoded)
+    if decompressor is not None:
+        remaining = max_decoded - decoded_total
+        if getattr(decompressor, "unconsumed_tail", b""):
+            raise SourceResponseTooLarge("source response exceeds the decoded byte limit")
+        try:
+            tail = decompressor.flush(remaining + 1)
+        except zlib.error as exc:
+            raise SourceResponseError("invalid compressed response") from exc
+        if len(tail) > remaining:
+            raise SourceResponseTooLarge("source response exceeds the decoded byte limit")
+        chunks.append(tail)
+    return b"".join(chunks)
+
+
+def _read_response_text(response: Any, *, deadline: float) -> str:
+    body = _decode_bounded_body(
+        response.iter_raw(chunk_size=8192),
+        response.headers.get("content-encoding", ""),
+        deadline=deadline,
+    )
+    charset = response.encoding or "utf-8"
+    try:
+        text = body.decode(charset, errors="replace")
+    except LookupError:
+        text = body.decode("utf-8", errors="replace")
+    return text[:MAX_EXTRACT_INPUT_CHARS]
+
+
+def default_http_fetcher(url: str) -> HttpResponse:
+    """Fetch *url* through public-only connections and manual bounded redirects."""
+    target = require_public_url(url)
+    deadline = time.monotonic() + MAX_FETCH_SECONDS
+    with _public_http_client() as client:
+        for redirect_count in range(MAX_REDIRECTS + 1):
+            if time.monotonic() > deadline:
+                raise TimeoutError("source fetch exceeded its time limit")
+            target = require_public_url(target)
+            with client.stream("GET", target) as response:
+                if response.status_code in _REDIRECT_STATUSES:
+                    location = response.headers.get("location")
+                    if redirect_count >= MAX_REDIRECTS:
+                        raise ValueError("source redirected too many times")
+                    if not location:
+                        raise ValueError("source redirect is missing a location")
+                    target = urljoin(target, location)
+                    continue
+                text = _read_response_text(response, deadline=deadline)
+                return HttpResponse(
+                    status_code=response.status_code,
+                    text=text,
+                    final_url=target,
+                )
+    raise ValueError("source redirected too many times")
 
 
 def _lookup_json_path(value: Any, path: str) -> Any:
@@ -153,16 +373,127 @@ def _lookup_json_path(value: Any, path: str) -> Any:
     return current
 
 
+_UNSAFE_REGEX_MARKERS = (
+    "(?=",
+    "(?!",
+    "(?<=",
+    "(?<!",
+    "(?>",
+    "(?(",
+    "(?P=",
+    "\\g<",
+    "\\1",
+    "\\2",
+    "\\3",
+    "\\4",
+    "\\5",
+    "\\6",
+    "\\7",
+    "\\8",
+    "\\9",
+)
+
+
+def _validate_restricted_regex(pattern: str, *, strict_fallback: bool = False) -> None:
+    """Reject constructs that make regex extraction unbounded in practice."""
+    if any(marker in pattern for marker in _UNSAFE_REGEX_MARKERS):
+        raise SourceParseError("extraction regex uses a restricted construct")
+    try:
+        from re import _parser as sre_parse  # type: ignore[attr-defined]
+    except ImportError:
+        return
+
+    def has_unbounded_repeat(sub: Any) -> bool:
+        for op, av in sub.data:
+            if op in {
+                sre_parse.MAX_REPEAT,
+                sre_parse.MIN_REPEAT,
+                getattr(sre_parse, "POSSESSIVE_REPEAT", object()),
+            }:
+                if av[1] is None or av[1] > 10:
+                    return True
+            if op is sre_parse.SUBPATTERN and has_unbounded_repeat(av[3]):
+                return True
+        return False
+
+    def has_branch(sub: Any) -> bool:
+        for op, av in sub.data:
+            if op is sre_parse.BRANCH:
+                return True
+            if op is sre_parse.SUBPATTERN and has_branch(av[3]):
+                return True
+            if op in {
+                sre_parse.MAX_REPEAT,
+                sre_parse.MIN_REPEAT,
+                getattr(sre_parse, "POSSESSIVE_REPEAT", object()),
+            } and has_branch(av[2]):
+                return True
+        return False
+
+    def walk(sub: Any, repeat_depth: int = 0) -> None:
+        for op, av in sub.data:
+            if op in {
+                sre_parse.MAX_REPEAT,
+                sre_parse.MIN_REPEAT,
+                getattr(sre_parse, "POSSESSIVE_REPEAT", object()),
+            }:
+                child = av[2]
+                if strict_fallback and has_branch(child):
+                    raise SourceParseError("extraction regex uses an ambiguous repetition")
+                if repeat_depth > 0 and (
+                    av[1] is None or av[1] > 10 or has_unbounded_repeat(child) or has_branch(child)
+                ):
+                    raise SourceParseError("extraction regex has nested ambiguous repetition")
+                walk(child, repeat_depth + 1)
+            elif op is sre_parse.SUBPATTERN:
+                walk(av[3], repeat_depth)
+            elif op is sre_parse.BRANCH:
+                for branch in av[1]:
+                    walk(branch, repeat_depth)
+            elif op in {
+                sre_parse.ASSERT,
+                sre_parse.ASSERT_NOT,
+                sre_parse.GROUPREF,
+                getattr(sre_parse, "GROUPREF_EXISTS", object()),
+            }:
+                raise SourceParseError("extraction regex uses a restricted construct")
+
+    walk(sre_parse.parse(pattern))
+
+
+def _compile_extraction_regex(pattern: str) -> Any:
+    try:
+        import regex as bounded_regex
+    except ImportError:
+        _validate_restricted_regex(pattern, strict_fallback=True)
+        try:
+            return re.compile(pattern)
+        except re.error as exc:
+            raise SourceParseError(f"invalid extraction regex: {exc}") from exc
+    _validate_restricted_regex(pattern)
+    try:
+        return bounded_regex.compile(pattern)
+    except bounded_regex.error as exc:
+        raise SourceParseError(f"invalid extraction regex: {exc}") from exc
+
+
+def _search_bounded_regex(compiled: Any, text: str) -> Any:
+    bounded_input = text[:MAX_EXTRACT_INPUT_CHARS]
+    try:
+        if "regex" in compiled.__class__.__module__:
+            return compiled.search(bounded_input, timeout=MAX_REGEX_SECONDS)
+        return compiled.search(bounded_input)
+    except TimeoutError as exc:
+        raise SourceParseError("extraction regex timed out") from exc
+
+
 def _extract_from_text(extraction: Mapping[str, Any], text: str) -> Any:
     pattern = extraction.get("regex")
     if pattern is not None:
         if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_EXTRACT_PATTERN_CHARS:
             raise SourceParseError("extraction regex must be 1-512 characters")
-        try:
-            compiled = re.compile(pattern)
-        except re.error as exc:
-            raise SourceParseError(f"invalid extraction regex: {exc}") from exc
-        match = compiled.search(text[:MAX_EXTRACT_INPUT_CHARS])
+        compiled = _compile_extraction_regex(pattern)
+        match = _search_bounded_regex(compiled, text)
         if match is None:
             return None
         group = extraction.get("group", 1)
@@ -436,6 +767,14 @@ def _fetch_url(
             source_url=url,
             evidence=_base_evidence(monitor, url),
             error=_bounded_error(exc),
+            observed_at=now,
+        )
+    if len(response.text.encode("utf-8", errors="ignore")) > MAX_RESPONSE_DECODED_BYTES:
+        return SourceObservation(
+            status="error",
+            source_url=url,
+            evidence=_base_evidence(monitor, url),
+            error="source response exceeds the decoded byte limit",
             observed_at=now,
         )
     final_url = response.final_url or url

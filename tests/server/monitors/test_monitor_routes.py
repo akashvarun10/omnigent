@@ -146,3 +146,42 @@ async def test_webhook_validates_signature_and_dedupes_replays(
         assert replay.json()["duplicate"] is True
         events = (await client.get(f"/v1/monitors/{monitor_id}/events")).json()["events"]
         assert len(events) == 1
+
+        mismatch = await client.post(
+            f"/v1/monitors/{monitor_id}/webhook",
+            content=body,
+            headers={**headers, "X-Monitor-Event-Id": "unsigned-override"},
+        )
+        assert mismatch.status_code == 400
+        events = (await client.get(f"/v1/monitors/{monitor_id}/events")).json()["events"]
+        assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_webhook_streams_and_caps_oversized_body(db_uri: str, tmp_path: Path) -> None:
+    async with _client(db_uri, tmp_path) as client:
+        created = await client.post(
+            "/v1/monitors",
+            json=_create_body(
+                name="Webhook cap",
+                source_type="generic",
+                source_config={},
+                extraction={},
+                comparison="exists",
+                schedule_rrule=None,
+                webhook_secret="webhook-secret",
+            ),
+        )
+        assert created.status_code == 201, created.text
+        monitor_id = created.json()["monitor"]["id"]
+
+        async def oversized_chunks():
+            yield b"x" * 600_000
+            yield b"x" * 500_000
+
+        response = await client.post(
+            f"/v1/monitors/{monitor_id}/webhook",
+            content=oversized_chunks(),
+            headers={"X-Monitor-Signature": "ignored"},
+        )
+        assert response.status_code == 413

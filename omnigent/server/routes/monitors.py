@@ -25,6 +25,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.monitors.service import MonitorProcessResult, MonitorService
 from omnigent.server.monitors.sources import (
+    MAX_PAYLOAD_BYTES,
     SourceObservation,
     parse_source_payload,
 )
@@ -405,13 +406,30 @@ def create_monitors_router(
         events = await asyncio.to_thread(store.list_events, monitor.id, limit=limit)
         return {"events": [event_json(item) for item in events]}
 
+    async def _read_webhook_body(request: Request) -> bytes:
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > MAX_PAYLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="webhook body is too large")
+            except ValueError:
+                pass
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_PAYLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="webhook body is too large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
     @router.post("/monitors/{monitor_id}/webhook")
     async def monitor_webhook(request: Request, monitor_id: str) -> dict[str, Any]:
         """Validate and ingest a signed webhook for *monitor_id*."""
         monitor = await asyncio.to_thread(store.get_monitor, monitor_id)
         if monitor is None or monitor.webhook_secret is None:
             raise HTTPException(status_code=404, detail="not found")
-        raw_body = await request.body()
+        raw_body = await _read_webhook_body(request)
         signature = request.headers.get("X-Monitor-Signature")
         header_event_id = request.headers.get("X-Monitor-Event-Id")
         result = await asyncio.to_thread(

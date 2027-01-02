@@ -27,6 +27,7 @@ from omnigent.server.monitors.engine import (
     quiet_hours_bounds,
 )
 from omnigent.server.monitors.sources import (
+    MAX_PAYLOAD_BYTES,
     HttpFetcher,
     SourceObservation,
     fetch_source_observation,
@@ -596,6 +597,8 @@ class MonitorService:
             raise _invalid("unsupported monitor source")
         if not monitor.webhook_secret:
             raise OmnigentError("webhook is not configured", code=ErrorCode.NOT_FOUND)
+        if len(raw_body) > MAX_PAYLOAD_BYTES:
+            raise _invalid("webhook body is too large")
         if not verify_webhook_signature(monitor.webhook_secret, raw_body, signature):
             raise OmnigentError("invalid webhook signature", code=ErrorCode.FORBIDDEN)
         try:
@@ -608,10 +611,8 @@ class MonitorService:
             body, event_id = validate_webhook_payload(parsed)
         except ValueError as exc:
             raise _invalid(str(exc)) from exc
-        if header_event_id:
-            if len(header_event_id) > 128:
-                raise _invalid("webhook event id is too long")
-            event_id = header_event_id
+        if header_event_id is not None and header_event_id != event_id:
+            raise _invalid("webhook event id header does not match the signed payload")
         current_time = self._now() if now is None else int(now)
         observed_at = body.get("observed_at", current_time)
         source_url = body.get("source_url")
