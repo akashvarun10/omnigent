@@ -40,3 +40,13 @@ export function saveBotDraft(sessionId: string, prompt: string) {
     text: draft?.text ? prompt + "\n\n" + draft.text : prompt,
   });
 }
+
+export async function launchBotRunner(
+  sessionId: string,
+  session: { host_id?: string | null; runner_id?: string | null; workspace?: string | null },
+) {
+  if (session.host_id && !session.runner_id) {
+    if (!session.workspace) throw new Error("Choose a workspace before starting the runner.");
+    await launchRunner(session.host_id, sessionId, session.workspace);
+  }
+}

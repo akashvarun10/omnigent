@@ -30,15 +30,24 @@ import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAge
 import { BOTS_QUERY_KEY, botQueryKey, useSwitchBotRuntime } from "@/hooks/useBots";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import type { BotExecutionMode, BotSummary, SwitchBotRuntimeResult } from "@/lib/botsApi";
+import {
+  recommendBotRuntime,
+  retryBotHandoffTransfer,
+  type BotExecutionMode,
+  type BotSummary,
+  type SwitchBotRuntimeResult,
+} from "@/lib/botsApi";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import {
   getOnDemandExecutionEligibility,
   type OnDemandExecutionMode,
 } from "@/lib/onDemandExecution";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { recommendBotRuntime } from "@/lib/botsApi";
-import { deliverBotInput } from "@/lib/botDelivery";
+import { deliverBotInput, launchBotRunner } from "@/lib/botDelivery";
+import {
+  BotHandoffTransferPanel,
+  type BotHandoffTransferPanelResult,
+} from "@/components/bots/BotHandoffTransferPanel";
 
 const DEFAULT_EFFORT_SENTINEL = "__default__";
 
@@ -93,6 +102,7 @@ export function BotRuntimeSwitchDialog({
   const [workspace, setWorkspace] = useState<string>(bot.default_workspace ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [transferResult, setTransferResult] = useState<SwitchBotRuntimeResult | null>(null);
 
   const currentAgent =
     selectableAgents.find((agent) => agent.id === bot.default_agent_id) ??
@@ -212,17 +222,26 @@ export function BotRuntimeSwitchDialog({
         },
       });
 
+      let finalResult: SwitchBotRuntimeResult = result;
+      if (!result.switched_in_place && result.session) {
+        finalResult = {
+          ...result,
+          session: {
+            ...result.session,
+            host_id: result.session.host_id ?? resolvedHostId,
+            workspace: result.session.workspace ?? resolvedWorkspace,
+          },
+        };
+      }
+
       let delivered = true;
-      if (!result.switched_in_place && nextHostType !== "managed" && result.handoff_prompt) {
+      if (!finalResult.switched_in_place && !finalResult.transfer && finalResult.handoff_prompt) {
+        // Compatibility with servers that still return a prompt without a transfer.
         try {
           await deliverBotInput(
-            result.session_id,
-            {
-              ...result.session,
-              host_id: result.session.host_id ?? resolvedHostId,
-              workspace: result.session.workspace ?? resolvedWorkspace,
-            },
-            result.handoff_prompt,
+            finalResult.session_id,
+            finalResult.session,
+            finalResult.handoff_prompt,
           );
         } catch (deliveryError) {
           delivered = false;
@@ -232,17 +251,63 @@ export function BotRuntimeSwitchDialog({
         }
       }
 
+      // The target may not have a runner yet. Launch it and redeliver through the
+      // server transfer path when the pending target is on an external host.
+      if (
+        finalResult.transfer &&
+        !finalResult.switched_in_place &&
+        nextHostType !== "managed" &&
+        (finalResult.transfer.delivery_status === "unavailable" ||
+          finalResult.transfer.delivery_status === "failed") &&
+        finalResult.session?.host_id &&
+        !finalResult.session.runner_id
+      ) {
+        try {
+          await launchBotRunner(finalResult.session_id, finalResult.session);
+          const retried = await retryBotHandoffTransfer(bot.id, finalResult.transfer.id, {
+            idempotency_key: `launch-${finalResult.transfer.id}`,
+          });
+          finalResult = {
+            ...finalResult,
+            ...retried,
+            session: retried.session ?? finalResult.session,
+            session_id: retried.session_id ?? finalResult.session_id,
+            bot: retried.bot ?? finalResult.bot,
+            exchange: retried.exchange ?? finalResult.exchange,
+          };
+        } catch (deliveryError) {
+          toast.error("Could not deliver the handoff context yet.", {
+            description: deliveryError instanceof Error ? deliveryError.message : undefined,
+          });
+        }
+      }
+
       void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: botQueryKey(bot.id) });
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
 
+      if (finalResult.transfer && finalResult.transfer.status !== "promoted") {
+        setTransferResult(finalResult);
+        onSwitched?.(finalResult);
+        if (finalResult.transfer.status === "failed") {
+          toast.error("Runtime switch is pending. Handoff delivery failed.", {
+            description: finalResult.transfer.error ?? finalResult.message,
+          });
+        } else {
+          toast.info("Runtime switch is pending verification.", {
+            description: "Review the receiver summary before Home Chat changes.",
+          });
+        }
+        return;
+      }
+
       if (delivered)
         toast.success(
-          result.switched_in_place
+          finalResult.switched_in_place
             ? `Updated ${bot.name} runtime`
             : `Switched ${bot.name} to ${targetAgent?.display_name ?? targetHarness ?? "new runtime"}`,
         );
-      onSwitched?.(result);
+      onSwitched?.(finalResult);
       onOpenChange(false);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not switch runtime.";
@@ -256,7 +321,10 @@ export function BotRuntimeSwitchDialog({
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen) setError(null);
+        if (!nextOpen) {
+          setError(null);
+          setTransferResult(null);
+        }
         onOpenChange(nextOpen);
       }}
     >
@@ -527,6 +595,58 @@ export function BotRuntimeSwitchDialog({
                 />
               </label>
             </div>
+          )}
+
+          {transferResult?.transfer && (
+            <BotHandoffTransferPanel
+              botId={bot.id}
+              transfer={transferResult.transfer}
+              testIdPrefix="bot-runtime-switch"
+              onClose={() => {
+                setTransferResult(null);
+                onOpenChange(false);
+              }}
+              onBeforeRetry={async () => {
+                if (
+                  transferResult.session &&
+                  !transferResult.session.runner_id &&
+                  transferResult.session.host_id
+                ) {
+                  await launchBotRunner(transferResult.session_id, transferResult.session);
+                }
+              }}
+              onResult={(updated: BotHandoffTransferPanelResult) => {
+                if (!("bot" in updated)) return;
+                setTransferResult((previous) => {
+                  if (!previous) return previous;
+                  const merged: SwitchBotRuntimeResult = {
+                    ...previous,
+                    ...updated,
+                    bot: updated.bot ?? previous.bot,
+                    session: updated.session ?? previous.session,
+                    session_id: updated.session_id ?? previous.session_id,
+                    handoff_prompt: updated.handoff_prompt ?? previous.handoff_prompt,
+                    exchange: updated.exchange ?? previous.exchange,
+                    transfer: updated.transfer,
+                    transfer_id: updated.transfer_id,
+                    transfer_status: updated.transfer_status,
+                  };
+                  return merged;
+                });
+                if (updated.transfer_status === "promoted" && transferResult) {
+                  toast.success(`Switched ${bot.name} to the new runtime.`);
+                  onSwitched?.({
+                    ...transferResult,
+                    ...updated,
+                    session: updated.session ?? transferResult.session,
+                    session_id: updated.session_id ?? transferResult.session_id,
+                    transfer: updated.transfer,
+                  });
+                } else if (updated.transfer_status === "returned") {
+                  toast.info("Returned to the original Home Chat.");
+                }
+              }}
+            />
           )}
 
           {error && (

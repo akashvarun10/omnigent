@@ -77,6 +77,7 @@ async def phase1_env(
     async with _app_client(app, mock_llm, tmp_path) as client:
         async with app.router.lifespan_context(app):
             bot_store: BotStore = app.state.bot_store
+            stores["app"] = app
             yield client, stores, bot_store
     clear_bot_store_cache(db_uri)
 
@@ -345,24 +346,71 @@ async def test_phase1_scoped_fts5_recall_no_memory_and_preflush(
     j_conv = conv_store.get_conversation(jarvis_sid)
     assert j_conv is not None and j_conv.labels.get(BOT_NO_MEMORY_LABEL_KEY) == "1"
 
-    sw_blocked = await client.post(
-        f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
-        headers=_OWNER_HEADERS,
-        json={"agent_id": codex_agent["id"], "context_mode": "status"},
-    )
-    assert sw_blocked.status_code == 201, sw_blocked.text
-    assert sw_blocked.json()["pre_flushed"] is False
-    new_sid = sw_blocked.json()["session_id"]
+    app = stores["app"]
+    original_dispatch = app.state.session_event_dispatch
 
-    # On the new session (no_memory off by default), add a turn and switch back -> pre_flushed=True
-    _append_msg(conv_store, new_sid, "user", "Remember to ship Phase 1 with FTS5 recall.")
-    sw_ok = await client.post(
-        f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
-        headers=_OWNER_HEADERS,
-        json={"agent_id": claude_agent["id"], "context_mode": "status"},
-    )
-    assert sw_ok.status_code == 201, sw_ok.text
-    assert sw_ok.json()["pre_flushed"] is True
+    async def fake_dispatch(_ctx: Any, session_id: str, event_body: Any) -> dict[str, Any]:
+        assert event_body.type == "message"
+        prompt_text = event_body.data["content"][0]["text"]
+        stable_id = event_body.data.get("stable_id")
+        conv_store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"resp_{uuid.uuid4().hex[:8]}",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": prompt_text}],
+                    ),
+                    stable_id=stable_id,
+                )
+            ],
+        )
+        item = conv_store.get_item(session_id, stable_id) if stable_id else None
+        _append_msg(conv_store, session_id, "assistant", f"Summary: {prompt_text}")
+        return {"queued": True, "item_id": item.id if item else None}
+
+    app.state.session_event_dispatch = fake_dispatch
+    try:
+        sw_blocked = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": codex_agent["id"], "context_mode": "status"},
+        )
+        assert sw_blocked.status_code == 201, sw_blocked.text
+        assert sw_blocked.json()["pre_flushed"] is False
+        new_sid = sw_blocked.json()["session_id"]
+        transfer_id = sw_blocked.json()["transfer_id"]
+        # Old Home Chat stays active until the pending target verifies.
+        home_before = (
+            await client.get(f"/v1/bots/{PRIMARY_BOT_ID}", headers=_OWNER_HEADERS)
+        ).json()["bot"]["home_session_id"]
+        assert home_before == jarvis_sid
+        verified = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{transfer_id}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["transfer_status"] == "promoted"
+
+        # On the new session (no_memory off), add a turn and switch back -> pre_flushed=True.
+        _append_msg(conv_store, new_sid, "user", "Remember to ship Phase 1 with FTS5 recall.")
+        sw_ok = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": claude_agent["id"], "context_mode": "status"},
+        )
+        assert sw_ok.status_code == 201, sw_ok.text
+        assert sw_ok.json()["pre_flushed"] is True
+        sw_verified = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{sw_ok.json()['transfer_id']}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert sw_verified.status_code == 200, sw_verified.text
+        assert sw_verified.json()["transfer_status"] == "promoted"
+    finally:
+        app.state.session_event_dispatch = original_dispatch
     mem_entries = bot_store.list_memory_readonly(_OWNER, PRIMARY_BOT_ID)
     handoff_note = next(
         (e for e in mem_entries if e.path == "topics/runtime-handoff-latest.md"),

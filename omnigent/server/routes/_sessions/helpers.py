@@ -12726,6 +12726,9 @@ def _reject_server_reserved_label_seed(
         HANDOFF_MODE_LABEL_KEY,
         HANDOFF_SOURCE_HARNESS_LABEL_KEY,
         HANDOFF_SOURCE_LABEL_KEY,
+        HANDOFF_STATUS_LABEL_KEY,
+        HANDOFF_TOOL_FREE_LABEL_KEY,
+        HANDOFF_TRANSFER_LABEL_KEY,
         LOOP_TIMER_LABEL_PREFIX,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -12796,6 +12799,9 @@ def _reject_server_reserved_label_seed(
         HANDOFF_SOURCE_LABEL_KEY,
         HANDOFF_MODE_LABEL_KEY,
         HANDOFF_SOURCE_HARNESS_LABEL_KEY,
+        HANDOFF_TRANSFER_LABEL_KEY,
+        HANDOFF_STATUS_LABEL_KEY,
+        HANDOFF_TOOL_FREE_LABEL_KEY,
     ):
         if key in labels:
             raise OmnigentError(

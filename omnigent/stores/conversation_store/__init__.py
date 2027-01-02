@@ -158,6 +158,9 @@ FORK_SOURCE_LABEL_KEY = "omnigent.fork.source_id"
 HANDOFF_SOURCE_LABEL_KEY = "omnigent.handed_off_from"
 HANDOFF_MODE_LABEL_KEY = "omnigent.handoff.mode"
 HANDOFF_SOURCE_HARNESS_LABEL_KEY = "omnigent.handoff.source_harness"
+HANDOFF_TRANSFER_LABEL_KEY = "omnigent.handoff.transfer_id"
+HANDOFF_STATUS_LABEL_KEY = "omnigent.handoff.status"
+HANDOFF_TOOL_FREE_LABEL_KEY = "omnigent.handoff.tool_free"
 
 # Server-owned bot identity and delegation provenance labels. Clients, bundles,
 # and policies cannot write any key matching ``BOT_LABEL_PREFIX`` (case-folded).

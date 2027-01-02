@@ -336,3 +336,206 @@ def test_render_transcript_entry_preserves_role_labels() -> None:
     assert _render_transcript_entry(dev_item) == "Developer: Follow style."
     assert _render_transcript_entry(usr_item) == "User: Hello."
     assert _render_transcript_entry(ast_item) == "Assistant: Hi!"
+
+
+def test_extract_structured_transfer_captures_goal_constraints_artifacts_and_next_step() -> None:
+    from omnigent.server.session_handoff import (
+        compare_receiver_summary,
+        compute_source_revision,
+        extract_structured_transfer,
+        render_verified_transfer_prompt,
+    )
+
+    source = _conversation(title="Deploy")
+    items = [
+        _msg("hidden", "user", [{"type": "input_text", "text": "Secret meta"}], is_meta=True),
+        _msg(
+            "u1",
+            "user",
+            [{"type": "input_text", "text": "Ship release codename ORCHID-742"}],
+        ),
+        _msg(
+            "u_constraint",
+            "user",
+            [{"type": "input_text", "text": "You must not skip verification."}],
+        ),
+        _tool_call("t1", "read_file", json.dumps({"file_path": "src/release.py"})),
+        _msg(
+            "u2",
+            "user",
+            [{"type": "input_text", "text": "Next update the rollback plan."}],
+        ),
+    ]
+    structured = extract_structured_transfer(source, items)
+
+    assert "ORCHID-742" in structured.goal
+    assert "must not skip verification" in structured.constraints
+    assert any("src/release.py" in artifact for artifact in structured.artifacts)
+    assert "rollback plan" in structured.next_step
+    assert "Secret meta" not in structured.goal
+    assert any("ORCHID-742" in fact for fact in structured.required_facts)
+    assert any("rollback plan" in fact for fact in structured.required_facts)
+
+    prompt = render_verified_transfer_prompt("base prompt", structured, mode="status")
+    assert "## Structured transfer" in prompt
+    assert "ORCHID-742" in prompt
+    assert "src/release.py" in prompt
+    assert "## Receiver verification (tool-free)" in prompt
+    assert "Do not call tools" in prompt
+
+    assert (
+        compare_receiver_summary(
+            "Goal: Ship release codename ORCHID-742; constraints: must not skip verification; "
+            "artifact src/release.py; next: update the rollback plan.",
+            structured.required_facts,
+        )
+        == []
+    )
+    missing = compare_receiver_summary(
+        "I received the transcript and will continue.", structured.required_facts
+    )
+    assert missing
+
+    revision = compute_source_revision(source, items)
+    assert revision == compute_source_revision(source, items)
+    assert revision != compute_source_revision(
+        source, [*items, _msg("u3", "user", [{"type": "input_text", "text": "New"}])]
+    )
+
+
+def test_extract_structured_transfer_respects_no_memory_flag() -> None:
+    from omnigent.server.session_handoff import extract_structured_transfer
+
+    source = _conversation()
+    items = [_msg("u1", "user", [{"type": "input_text", "text": "Fix the test."}])]
+    structured = extract_structured_transfer(source, items, no_memory=True)
+    assert structured.no_memory is True
+    assert structured.as_dict()["no_memory"] is True
+    assert structured.goal == "Fix the test."
+
+
+def test_compare_receiver_summary_fails_closed_on_polarity_numbers_and_empty_facts() -> None:
+    from omnigent.server.session_handoff import compare_receiver_summary
+
+    required = "Do not deploy the release to production using build 1234"
+    assert compare_receiver_summary(required, [required]) == []
+    # Missing polarity must fail.
+    assert compare_receiver_summary(
+        "Deploy the release to production using build 1234", [required]
+    )
+    # Changed number must fail.
+    assert compare_receiver_summary(
+        "Do not deploy the release to production using build 5678", [required]
+    )
+    # Added polarity to a positive fact must fail.
+    assert compare_receiver_summary(
+        "Do not ship the release codename ORCHID-742",
+        ["Ship the release codename ORCHID-742"],
+    )
+    # Missing identifier must fail.
+    assert compare_receiver_summary(
+        "Ship the release codename ORCHID-999",
+        ["Ship the release codename ORCHID-742"],
+    )
+    # Empty, uncheckable, and missing required-fact sets fail closed.
+    assert compare_receiver_summary("anything", [])
+    assert compare_receiver_summary("anything", [""])
+    assert compare_receiver_summary("anything", ["   "])
+    assert compare_receiver_summary("anything", ["not"])
+    assert compare_receiver_summary("", ["Ship release 1234"])
+    # A correct summary that mentions the negative constraint separately passes.
+    assert (
+        compare_receiver_summary(
+            "Goal: Ship release codename ORCHID-742. Constraints: Do not deploy build 1234.",
+            ["Ship release codename ORCHID-742", "Do not deploy build 1234"],
+        )
+        == []
+    )
+
+
+def _assistant_item(item_id: str, text: str, *, status: str = "completed") -> ConversationItem:
+    item = _msg(item_id, "assistant", [{"type": "output_text", "text": text}])
+    return item.model_copy(update={"status": status})
+
+
+def test_extract_receiver_summary_binds_receipt_to_attempt_and_completed_response() -> None:
+    from omnigent.server.session_handoff import (
+        extract_receiver_summary,
+        find_attempt_receiver_summary,
+    )
+
+    attempt = _msg("attempt_id", "user", [{"type": "input_text", "text": "transfer"}])
+    stale_assistant = _assistant_item("a0", "Old unrelated reply")
+    attempt_with_completed = _assistant_item("a1", "Bound receiver summary")
+
+    # Missing dispatch ID must not scan whole history.
+    items = [stale_assistant, attempt, attempt_with_completed]
+    assert extract_receiver_summary(items, after_item_id=None, baseline_count=1) is None
+    assert extract_receiver_summary(items, after_item_id="missing_id") is None
+
+    # The completed response after the exact attempt item is selected.
+    assert extract_receiver_summary(items, after_item_id="attempt_id") == "Bound receiver summary"
+    assert (
+        find_attempt_receiver_summary(items, attempt_item_id="attempt_id").summary
+        == "Bound receiver summary"
+    )
+
+    # Stale assistant before the attempt item is ignored; incomplete response is ignored.
+    stale_only = [stale_assistant, attempt, _assistant_item("a2", "Partial", status="incomplete")]
+    assert extract_receiver_summary(stale_only, after_item_id="attempt_id") is None
+    incomplete_status = find_attempt_receiver_summary(stale_only, attempt_item_id="attempt_id")
+    assert incomplete_status.summary is None
+    assert incomplete_status.error is None
+
+
+def test_extract_receiver_summary_rejects_overlapping_turns_and_tool_activity() -> None:
+    from omnigent.server.session_handoff import find_attempt_receiver_summary
+
+    attempt = _msg("attempt_id", "user", [{"type": "input_text", "text": "transfer"}])
+    overlapping = [
+        attempt,
+        _msg("other_user", "user", [{"type": "input_text", "text": "new turn"}]),
+        _assistant_item("a1", "Reply for the newer turn"),
+    ]
+    lookup = find_attempt_receiver_summary(overlapping, attempt_item_id="attempt_id")
+    assert lookup.summary is None
+    assert lookup.error == "Another user turn started before verification completed."
+
+    with_tool = [
+        attempt,
+        _tool_call("tool_1", "bash", json.dumps({"command": "pwd"})),
+        _assistant_item("a1", "Summary after using a tool"),
+    ]
+    tool_lookup = find_attempt_receiver_summary(with_tool, attempt_item_id="attempt_id")
+    assert tool_lookup.summary is None
+    assert tool_lookup.error == "Tool activity occurred during the tool-free verification turn."
+
+    not_completed_attempt = attempt.model_copy(update={"status": "in_progress"})
+    receipt_lookup = find_attempt_receiver_summary(
+        [not_completed_attempt, _assistant_item("a1", "Summary")],
+        attempt_item_id="attempt_id",
+    )
+    assert receipt_lookup.summary is None
+    assert receipt_lookup.error == (
+        "The delivery receipt for this transfer attempt is not complete."
+    )
+
+
+def test_compare_receiver_summary_checks_polarity_per_fact() -> None:
+    from omnigent.server.session_handoff import compare_receiver_summary
+
+    required = [
+        "Ship the release codename ORCHID-742",
+        "Do not deploy build 1234",
+    ]
+    summary = "Do not ship the release codename ORCHID-742. Do not deploy build 1234."
+    missing = compare_receiver_summary(summary, required)
+    assert missing == ["Ship the release codename ORCHID-742"]
+    # The correctly polarized summary still passes.
+    assert (
+        compare_receiver_summary(
+            "Ship the release codename ORCHID-742. Do not deploy build 1234.",
+            required,
+        )
+        == []
+    )
