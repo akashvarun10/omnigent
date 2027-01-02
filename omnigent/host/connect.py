@@ -147,6 +147,8 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostModelOptionsFrame,
     HostModelOptionsResultFrame,
+    HostPluginHubFrame,
+    HostPluginHubResultFrame,
     HostPluginsFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
@@ -5124,6 +5126,31 @@ class HostProcess:
             )
         return HostPluginsResultFrame(request_id=frame.request_id, status="ok", plugins=plugins)
 
+    def _handle_plugin_hub(self, frame: HostPluginHubFrame) -> HostPluginHubResultFrame:
+        """Run a plugin hub operation off the event loop."""
+        from omnigent.plugin_hub.adapters import execute_plugin_action
+
+        try:
+            result = execute_plugin_action(
+                action=frame.action,
+                harness=frame.harness,
+                plugin_id=frame.plugin_id,
+                bot_id=frame.bot_id,
+                connection_id=frame.connection_id,
+                auth_ref=frame.auth_ref,
+            )
+        except Exception:  # noqa: BLE001 — never surface host file contents or secrets
+            return HostPluginHubResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error="plugin operation failed",
+            )
+        return HostPluginHubResultFrame(
+            request_id=frame.request_id,
+            status="ok",
+            result=result,
+        )
+
     def _handle_skill_content(self, frame: HostSkillContentFrame) -> HostSkillContentResultFrame:
         from omnigent.host.skill_content import read_skill_content
 
@@ -7721,6 +7748,9 @@ class HostProcess:
         elif isinstance(frame, HostPluginsFrame):
             plugins_result = await asyncio.to_thread(self._handle_plugins, frame)
             await self._send_text(ws, self._encode_frame(plugins_result))
+        elif isinstance(frame, HostPluginHubFrame):
+            hub_result = await asyncio.to_thread(self._handle_plugin_hub, frame)
+            await self._send_text(ws, self._encode_frame(hub_result))
         elif isinstance(frame, HostSkillContentFrame):
             content_result = await asyncio.to_thread(self._handle_skill_content, frame)
             await self._send_text(ws, self._encode_frame(content_result))

@@ -1,0 +1,6 @@
+{
+  "name": "review-toolkit",
+  "version": "1.0.0",
+  "description": "Adds a structured review checklist skill and command.",
+  "author": {"name": "Omnigent"}
+}

@@ -14,11 +14,15 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
 import { markConversationUnread } from "@/hooks/useUnseenConversations";
 import * as sessionsApi from "@/lib/sessionsApi";
+import * as approvalsApi from "@/lib/approvalsApi";
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
-  approve: vi.fn(),
+}));
+vi.mock("@/lib/approvalsApi", async (importActual) => ({
+  ...(await importActual<typeof approvalsApi>()),
+  decideApproval: vi.fn(),
 }));
 
 import {
@@ -159,7 +163,7 @@ describe("SpaceOpenSessionButton", () => {
     vi.useFakeTimers();
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     vi.mocked(sessionsApi.getSession).mockReset();
-    vi.mocked(sessionsApi.approve).mockReset();
+    vi.mocked(approvalsApi.decideApproval).mockReset();
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -555,6 +559,7 @@ describe("SpaceOpenSessionButton", () => {
         pendingElicitations: [
           {
             elicitation_id: "eli_q1",
+            approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
             params: {
               message: "Pick an output format",
               mode: "form",
@@ -576,7 +581,7 @@ describe("SpaceOpenSessionButton", () => {
           },
         ],
       } as never);
-      vi.mocked(sessionsApi.approve).mockResolvedValue(undefined as never);
+      vi.mocked(approvalsApi.decideApproval).mockResolvedValue(undefined as never);
       listSession({ id: "conv_wait", status: "running", pending_elicitations_count: 1 });
       renderButton({ sessionId: "conv_wait" });
 
@@ -595,11 +600,12 @@ describe("SpaceOpenSessionButton", () => {
       fireEvent.click(within(popover).getByRole("radio", { name: /Parquet/i }));
       fireEvent.click(within(popover).getByRole("button", { name: "Submit" }));
       await waitFor(() =>
-        expect(sessionsApi.approve).toHaveBeenCalledWith(
+        expect(approvalsApi.decideApproval).toHaveBeenCalledWith(
           "conv_wait",
           "eli_q1",
           expect.objectContaining({
-            action: "accept",
+            decision: "approve",
+            expected_digest: "a".repeat(64),
             content: { "Which format should we export?": "Parquet" },
           }),
         ),
@@ -636,6 +642,7 @@ describe("SpaceOpenSessionButton", () => {
         pendingElicitations: [
           {
             elicitation_id: "eli_1",
+            approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
             params: { message: "Approve run?", mode: "form", requested_schema: {} },
           },
         ],
@@ -669,6 +676,7 @@ describe("SpaceOpenSessionButton", () => {
         pendingElicitations: [
           {
             elicitation_id: "eli_esc",
+            approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
             params: { message: "Approve run?", mode: "form", requested_schema: {} },
           },
         ],
@@ -715,6 +723,7 @@ describe("SpaceOpenSessionButton", () => {
         pendingElicitations: [
           {
             elicitation_id: "eli_edit",
+            approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
             params: {
               message: "Claude wants to call Edit",
               mode: "form",
@@ -764,6 +773,7 @@ describe("SpaceOpenSessionButton", () => {
         pendingElicitations: [
           {
             elicitation_id: "eli_keys",
+            approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
             params: {
               message: "Pick an output format",
               mode: "form",
@@ -785,7 +795,7 @@ describe("SpaceOpenSessionButton", () => {
           },
         ],
       } as never);
-      vi.mocked(sessionsApi.approve).mockResolvedValue(undefined as never);
+      vi.mocked(approvalsApi.decideApproval).mockResolvedValue(undefined as never);
       listSession({ id: "conv_keys", status: "running", pending_elicitations_count: 1 });
       renderButton({ sessionId: "conv_keys" });
 
@@ -801,11 +811,12 @@ describe("SpaceOpenSessionButton", () => {
 
       fireEvent.keyDown(csvRadio, { key: "Enter" });
       await waitFor(() =>
-        expect(sessionsApi.approve).toHaveBeenCalledWith(
+        expect(approvalsApi.decideApproval).toHaveBeenCalledWith(
           "conv_keys",
           "eli_keys",
           expect.objectContaining({
-            action: "accept",
+            decision: "approve",
+            expected_digest: "a".repeat(64),
             content: { "Which format should we export?": "CSV" },
           }),
         ),

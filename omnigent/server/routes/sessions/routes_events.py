@@ -3374,24 +3374,55 @@ def register_events_routes(
             activity.attributes["outcome"] = "accepted"
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
-            # Deliver the verdict through the shared resolver: it
-            # sets any server-side harness Future (owner-checked),
-            # clears the sidebar badge, and forwards
-            # to the runner for runner-side (policy) elicitations.
-            # The dedicated URL endpoint (``.../elicitations/{eid}/
-            # resolve``) routes through the same helper.
-            await _resolve_elicitation(
-                session_id,
-                body.data,
-                runner_router,
-                conversation_store,
-                resolved_by=created_by,
+            # Deliver the verdict through the shared Approval Center path,
+            # which validates expiry/digest, claims the decision atomically,
+            # and then calls the shared resolver for the matching paused op.
+            from omnigent.server.approval_center import resolve_approval
+            from omnigent.server.auth import request_is_machine_principal
+            from omnigent.server.routes._agent_origin import is_agent_connection
+            from omnigent.server.routes.approvals import approval_store_for_request
+
+            approval_data = dict(body.data)
+            supplied_digest = approval_data.pop("expected_digest", None)
+            human_caller = (
+                isinstance(request, Request)
+                and not is_agent_connection(request)
+                and not request_is_machine_principal(request)
             )
+            _record, handled = await resolve_approval(
+                session_id=session_id,
+                elicitation_id=str(approval_data.get("elicitation_id", "")),
+                data=approval_data,
+                decision=None,
+                expected_digest=supplied_digest,
+                comment=None,
+                actor=created_by,
+                user_id=user_id,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                approval_store=approval_store_for_request(request),
+                runner_router=runner_router,
+                agent_store=agent_store,
+                require_pending=False,
+                human_caller=human_caller,
+            )
+            if not handled:
+                # Deliver the verdict through the shared resolver: it
+                # sets any server-side harness Future (owner-checked),
+                # clears the sidebar badge, and forwards
+                # to the runner for runner-side (policy) elicitations.
+                await _resolve_elicitation(
+                    session_id,
+                    approval_data,
+                    runner_router,
+                    conversation_store,
+                    resolved_by=created_by,
+                )
             await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
             await _apply_pending_policy_ask_writes(
-                session_id, conv, conversation_store, agent_store, body.data
+                session_id, conv, conversation_store, agent_store, approval_data
             )
             activity.attributes["outcome"] = "accepted"
             return {"queued": False}
@@ -4065,6 +4096,17 @@ def register_events_routes(
                     conversation_store,
                     owner_id=user_id,
                     before_position=conv.next_position,
+                )
+                from omnigent.server.bot_budgets import (
+                    complete_budget_reservations_for_session,
+                )
+
+                await asyncio.to_thread(
+                    complete_budget_reservations_for_session,
+                    conversation_store,
+                    session_id,
+                    conv=conv,
+                    failed=status == "failed",
                 )
                 _tel_emit(
                     _TelTurnEndEvent(

@@ -131,7 +131,9 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    BOT_BUDGETS = "bot_budgets"
     UNIVERSAL_MESSAGING = "universal_messaging"
+    ENGINEERING_QA = "engineering_qa"
 
 
 class FeatureIntent(StrEnum):
@@ -1005,10 +1007,32 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.BOT_BUDGETS,
+        description=(
+            "Record bot/task usage in the bot budget ledger and enforce configured "
+            "daily bot ceilings; off stops all ledger writes and dispatch holds"
+        ),
+        owner="server",
+        review_by_release="0.35.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.UNIVERSAL_MESSAGING,
         description=(
             "Verified inbound messaging channels: explicit account pairing, "
             "identity boundaries, provider webhooks and the delivery ledger"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.ENGINEERING_QA,
+        description=(
+            "Isolated pull-request QA runs: run project checks without credentials, "
+            "review the diff, capture redacted UI evidence, and publish stale-aware reports"
         ),
         owner="server",
         review_by_release="0.34.0",

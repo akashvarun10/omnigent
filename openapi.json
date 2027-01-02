@@ -685,6 +685,97 @@
         "title": "AgentObject",
         "type": "object"
       },
+      "ApprovalDecisionRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/{session_id}/{elicitation_id}/decision`.",
+        "properties": {
+          "_meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meta"
+          },
+          "comment": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comment"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "decision": {
+            "enum": [
+              "approve",
+              "deny",
+              "request_changes",
+              "cancel"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "expected_digest": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Expected Digest",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "expected_digest"
+        ],
+        "title": "ApprovalDecisionRequest",
+        "type": "object"
+      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -4903,6 +4994,19 @@
       "ElicitationRequestEvent": {
         "description": "Synchronous request for a decision from upstream.\n\nEmitted by Omnigent (or, under the new contract, by a harness)\nwhen the LLM / a tool / a policy needs a verdict before\nproceeding. The consumer replies via\n`POST /v1/sessions/{session_id}/events` with\n`type == \"approval\"` and\n`omnigent.server.schemas.ElicitationResult` fields in\n`data`. This preserves MCP request/reply correlation by id\nwithout threading elicitations through PATCH.\n\nWire shape matches the existing emit at\n`omnigent/runtime/policies/approval.py:175`.",
         "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Approval"
+          },
           "elicitation_id": {
             "description": "Unique correlation id for this request \u2014 appears in the consumer's approval event payload, e.g. `\"elicit_abc123\"`.",
             "title": "Elicitation Id",
@@ -9211,6 +9315,34 @@
         "title": "PickerInfo",
         "type": "object"
       },
+      "PluginActionRequest": {
+        "properties": {
+          "harness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          }
+        },
+        "title": "PluginActionRequest",
+        "type": "object"
+      },
       "PluginAsset": {
         "properties": {
           "id": {
@@ -9229,6 +9361,63 @@
           "name"
         ],
         "title": "PluginAsset",
+        "type": "object"
+      },
+      "PluginInstallRequest": {
+        "properties": {
+          "auth_ref": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Ref"
+          },
+          "confirm_permissions": {
+            "default": false,
+            "title": "Confirm Permissions",
+            "type": "boolean"
+          },
+          "connection_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection Id"
+          },
+          "harness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          }
+        },
+        "title": "PluginInstallRequest",
         "type": "object"
       },
       "PluginSummary": {
@@ -9255,7 +9444,8 @@
               "claude",
               "codex",
               "antigravity",
-              "hermes"
+              "hermes",
+              "pi"
             ],
             "title": "Harness",
             "type": "string"
@@ -9363,6 +9553,39 @@
           "has_commands"
         ],
         "title": "PluginSummary",
+        "type": "object"
+      },
+      "PluginUpgradeRequest": {
+        "properties": {
+          "confirm_permissions": {
+            "default": false,
+            "title": "Confirm Permissions",
+            "type": "boolean"
+          },
+          "harness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          }
+        },
+        "title": "PluginUpgradeRequest",
         "type": "object"
       },
       "PluginsResponse": {
@@ -11516,6 +11739,11 @@
           "agent_install": {
             "default": false,
             "title": "Agent Install",
+            "type": "boolean"
+          },
+          "approval_center_available": {
+            "default": false,
+            "title": "Approval Center Available",
             "type": "boolean"
           },
           "archive_worktree_cleanup": {
@@ -19700,6 +19928,1518 @@
         "title": "StoreHarnessCredentialRequest",
         "type": "object"
       },
+      "SwarmApprovalRequest": {
+        "additionalProperties": false,
+        "description": "Explicit approval for a sensitive node before it can spawn a child.",
+        "properties": {
+          "note": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "title": "SwarmApprovalRequest",
+        "type": "object"
+      },
+      "SwarmArtifact": {
+        "additionalProperties": false,
+        "description": "An attributable artifact reference produced by one node.",
+        "properties": {
+          "attempt": {
+            "default": 1,
+            "format": "int64",
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "fingerprint": {
+            "title": "Fingerprint",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "patch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Patch"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "storage_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Key"
+          },
+          "uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uri"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "fingerprint",
+          "node_id",
+          "role",
+          "created_at"
+        ],
+        "title": "SwarmArtifact",
+        "type": "object"
+      },
+      "SwarmArtifactInput": {
+        "additionalProperties": false,
+        "description": "Artifact supplied by a child callback or a conflict resolution.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "content_hash": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Hash"
+          },
+          "patch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Patch"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "storage_key": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Key"
+          },
+          "uri": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uri"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "SwarmArtifactInput",
+        "type": "object"
+      },
+      "SwarmCallbackRequest": {
+        "additionalProperties": false,
+        "description": "A child's completion or failure callback for one node.",
+        "properties": {
+          "accepted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted"
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmArtifactInput"
+            },
+            "maxItems": 24,
+            "title": "Artifacts",
+            "type": "array"
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt"
+          },
+          "callback_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Callback Id"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmCheckResult"
+            },
+            "maxItems": 32,
+            "title": "Checks",
+            "type": "array"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "output": {
+            "default": "",
+            "maxLength": 16000,
+            "title": "Output",
+            "type": "string"
+          },
+          "spend_usd": {
+            "default": 0.0,
+            "format": "double",
+            "maximum": 1000.0,
+            "minimum": 0.0,
+            "title": "Spend Usd",
+            "type": "number"
+          },
+          "status": {
+            "default": "completed",
+            "enum": [
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "uncertain": {
+            "default": false,
+            "title": "Uncertain",
+            "type": "boolean"
+          }
+        },
+        "title": "SwarmCallbackRequest",
+        "type": "object"
+      },
+      "SwarmCallbackResult": {
+        "description": "Outcome returned for one child callback.",
+        "properties": {
+          "duplicate": {
+            "default": false,
+            "title": "Duplicate",
+            "type": "boolean"
+          },
+          "ignored": {
+            "default": false,
+            "title": "Ignored",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "run": {
+            "$ref": "#/components/schemas/SwarmRun"
+          }
+        },
+        "required": [
+          "run"
+        ],
+        "title": "SwarmCallbackResult",
+        "type": "object"
+      },
+      "SwarmCancelRequest": {
+        "description": "Optional reason for cancelling a run.",
+        "properties": {
+          "reason": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "SwarmCancelRequest",
+        "type": "object"
+      },
+      "SwarmCheckResult": {
+        "additionalProperties": false,
+        "description": "One acceptance check result reported by a node or reviewer.",
+        "properties": {
+          "check": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Check",
+            "type": "string"
+          },
+          "evidence": {
+            "default": "",
+            "maxLength": 4000,
+            "title": "Evidence",
+            "type": "string"
+          },
+          "passed": {
+            "default": false,
+            "title": "Passed",
+            "type": "boolean"
+          },
+          "uncertain": {
+            "default": false,
+            "title": "Uncertain",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "check"
+        ],
+        "title": "SwarmCheckResult",
+        "type": "object"
+      },
+      "SwarmConflict": {
+        "additionalProperties": false,
+        "description": "Concurrent outputs for one artifact path that disagree.",
+        "properties": {
+          "artifact_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Artifact Ids",
+            "type": "array"
+          },
+          "chosen_artifact_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chosen Artifact Id"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "fingerprints": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Fingerprints",
+            "type": "object"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "merged_content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merged Content"
+          },
+          "node_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Node Ids",
+            "type": "array"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "resolution": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution"
+          },
+          "resolution_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Note"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "resolved_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved By"
+          },
+          "status": {
+            "default": "open",
+            "enum": [
+              "open",
+              "resolved"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "node_ids",
+          "artifact_ids",
+          "fingerprints",
+          "description",
+          "created_at"
+        ],
+        "title": "SwarmConflict",
+        "type": "object"
+      },
+      "SwarmConflictResolveRequest": {
+        "additionalProperties": false,
+        "description": "Resolve conflicting patches for one artifact path.",
+        "properties": {
+          "artifact_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Artifact Id"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "maxLength": 16000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "note": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Note",
+            "type": "string"
+          },
+          "resolution": {
+            "default": "choose",
+            "enum": [
+              "choose",
+              "merge",
+              "dismiss"
+            ],
+            "title": "Resolution",
+            "type": "string"
+          }
+        },
+        "title": "SwarmConflictResolveRequest",
+        "type": "object"
+      },
+      "SwarmNodeResolveRequest": {
+        "additionalProperties": false,
+        "description": "Resolve an uncertain result or a rejected review before consolidation.",
+        "properties": {
+          "accepted": {
+            "default": true,
+            "title": "Accepted",
+            "type": "boolean"
+          },
+          "note": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "title": "SwarmNodeResolveRequest",
+        "type": "object"
+      },
+      "SwarmNodeRun": {
+        "additionalProperties": false,
+        "description": "Persisted state of one node: spec, child session, heartbeat and output.",
+        "properties": {
+          "accepted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted"
+          },
+          "approval_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval Note"
+          },
+          "approved": {
+            "default": false,
+            "title": "Approved",
+            "type": "boolean"
+          },
+          "approved_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved At"
+          },
+          "approved_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved By"
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmArtifact"
+            },
+            "title": "Artifacts",
+            "type": "array"
+          },
+          "attempt": {
+            "default": 0,
+            "format": "int64",
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "callback_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Callback Ids",
+            "type": "array"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmCheckResult"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "deadline_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deadline At"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "exchange_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exchange Id"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "heartbeat_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heartbeat At"
+          },
+          "isolated_workspace": {
+            "default": false,
+            "title": "Isolated Workspace",
+            "type": "boolean"
+          },
+          "output": {
+            "default": "",
+            "title": "Output",
+            "type": "string"
+          },
+          "review_context": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Context"
+          },
+          "review_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Note"
+          },
+          "review_resolved": {
+            "default": false,
+            "title": "Review Resolved",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SwarmNodeSpec"
+          },
+          "spend_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Spend Usd",
+            "type": "number"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "default": "pending",
+            "enum": [
+              "pending",
+              "waiting_for_approval",
+              "running",
+              "completed",
+              "failed",
+              "timed_out",
+              "cancelled",
+              "blocked"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "uncertain": {
+            "default": false,
+            "title": "Uncertain",
+            "type": "boolean"
+          },
+          "uncertainty_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uncertainty Note"
+          },
+          "uncertainty_resolved": {
+            "default": false,
+            "title": "Uncertainty Resolved",
+            "type": "boolean"
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace"
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "title": "SwarmNodeRun",
+        "type": "object"
+      },
+      "SwarmNodeSpec": {
+        "additionalProperties": false,
+        "description": "One node in a swarm dependency graph.",
+        "properties": {
+          "acceptance_checks": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Acceptance Checks",
+            "type": "array"
+          },
+          "bot_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Id"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Depends On",
+            "type": "array"
+          },
+          "expected_artifacts": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 24,
+            "title": "Expected Artifacts",
+            "type": "array"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "inputs": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Inputs",
+            "type": "array"
+          },
+          "max_retries": {
+            "default": 1,
+            "format": "int64",
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Max Retries",
+            "type": "integer"
+          },
+          "name": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Name",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Permissions",
+            "type": "array"
+          },
+          "requires_approval": {
+            "default": false,
+            "title": "Requires Approval",
+            "type": "boolean"
+          },
+          "role": {
+            "default": "worker",
+            "enum": [
+              "planner",
+              "worker",
+              "reviewer",
+              "specialist"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "task": {
+            "maxLength": 8000,
+            "minLength": 1,
+            "title": "Task",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 600,
+            "format": "int64",
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "title": "Timeout Seconds",
+            "type": "integer"
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace"
+          },
+          "writes_workspace": {
+            "default": false,
+            "title": "Writes Workspace",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "task"
+        ],
+        "title": "SwarmNodeSpec",
+        "type": "object"
+      },
+      "SwarmReport": {
+        "description": "Combined report: per-agent output, artifacts, incomplete work and spend.",
+        "properties": {
+          "acceptance_checks": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Acceptance Checks",
+            "type": "array"
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmArtifact"
+            },
+            "title": "Artifacts",
+            "type": "array"
+          },
+          "completed_nodes": {
+            "default": 0,
+            "format": "int64",
+            "title": "Completed Nodes",
+            "type": "integer"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmConflict"
+            },
+            "title": "Conflicts",
+            "type": "array"
+          },
+          "generated_at": {
+            "default": 0,
+            "format": "int64",
+            "title": "Generated At",
+            "type": "integer"
+          },
+          "goal": {
+            "title": "Goal",
+            "type": "string"
+          },
+          "incomplete_work": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Incomplete Work",
+            "type": "array"
+          },
+          "outputs": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Outputs",
+            "type": "array"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review"
+          },
+          "spend": {
+            "$ref": "#/components/schemas/SwarmSpend"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "total_nodes": {
+            "default": 0,
+            "format": "int64",
+            "title": "Total Nodes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "goal",
+          "summary",
+          "spend"
+        ],
+        "title": "SwarmReport",
+        "type": "object"
+      },
+      "SwarmRetryRequest": {
+        "additionalProperties": false,
+        "description": "Optional body for retrying one failed branch.",
+        "properties": {
+          "include_dependents": {
+            "default": true,
+            "title": "Include Dependents",
+            "type": "boolean"
+          }
+        },
+        "title": "SwarmRetryRequest",
+        "type": "object"
+      },
+      "SwarmRun": {
+        "additionalProperties": false,
+        "description": "Persisted state of one swarm run.",
+        "properties": {
+          "allowed_permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Permissions",
+            "type": "array"
+          },
+          "cancel_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancel Reason"
+          },
+          "cancelled_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled At"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmConflict"
+            },
+            "title": "Conflicts",
+            "type": "array"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "delegation_depth": {
+            "default": 0,
+            "format": "int64",
+            "title": "Delegation Depth",
+            "type": "integer"
+          },
+          "depths": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "title": "Depths",
+            "type": "object"
+          },
+          "goal": {
+            "title": "Goal",
+            "type": "string"
+          },
+          "heartbeat_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heartbeat At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "max_delegation_depth": {
+            "default": 4,
+            "format": "int64",
+            "title": "Max Delegation Depth",
+            "type": "integer"
+          },
+          "max_parallelism": {
+            "default": 2,
+            "format": "int64",
+            "title": "Max Parallelism",
+            "type": "integer"
+          },
+          "max_spend_usd": {
+            "default": 5.0,
+            "format": "double",
+            "title": "Max Spend Usd",
+            "type": "number"
+          },
+          "name": {
+            "default": "",
+            "title": "Name",
+            "type": "string"
+          },
+          "node_order": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Node Order",
+            "type": "array"
+          },
+          "nodes": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SwarmNodeRun"
+            },
+            "title": "Nodes",
+            "type": "object"
+          },
+          "owner_instance_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Instance Id"
+          },
+          "parent_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Run Id"
+          },
+          "parent_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Session Id"
+          },
+          "processed_callbacks": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Processed Callbacks",
+            "type": "array"
+          },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SwarmReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "default": "queued",
+            "enum": [
+              "queued",
+              "running",
+              "waiting_for_approval",
+              "needs_resolution",
+              "completed",
+              "partially_completed",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "version": {
+            "default": 0,
+            "format": "int64",
+            "title": "Version",
+            "type": "integer"
+          },
+          "workflow_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Id"
+          }
+        },
+        "required": [
+          "id",
+          "user_id",
+          "goal",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SwarmRun",
+        "type": "object"
+      },
+      "SwarmRunCreateRequest": {
+        "additionalProperties": false,
+        "description": "Request body for starting a swarm run.",
+        "properties": {
+          "allowed_permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Permissions",
+            "type": "array"
+          },
+          "delegation_depth": {
+            "default": 0,
+            "format": "int64",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Delegation Depth",
+            "type": "integer"
+          },
+          "goal": {
+            "maxLength": 8000,
+            "minLength": 1,
+            "title": "Goal",
+            "type": "string"
+          },
+          "max_delegation_depth": {
+            "default": 4,
+            "format": "int64",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Max Delegation Depth",
+            "type": "integer"
+          },
+          "max_parallelism": {
+            "default": 2,
+            "format": "int64",
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Max Parallelism",
+            "type": "integer"
+          },
+          "max_spend_usd": {
+            "default": 5.0,
+            "exclusiveMinimum": 0.0,
+            "format": "double",
+            "maximum": 100.0,
+            "title": "Max Spend Usd",
+            "type": "number"
+          },
+          "name": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Name",
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmNodeSpec"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "Nodes",
+            "type": "array"
+          },
+          "parent_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Run Id"
+          },
+          "parent_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Session Id"
+          },
+          "workflow_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Id"
+          }
+        },
+        "required": [
+          "goal",
+          "nodes"
+        ],
+        "title": "SwarmRunCreateRequest",
+        "type": "object"
+      },
+      "SwarmRunListResponse": {
+        "description": "Run list response.",
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/SwarmRun"
+            },
+            "title": "Runs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "title": "SwarmRunListResponse",
+        "type": "object"
+      },
+      "SwarmSpend": {
+        "description": "Spend rolled up for a run and retained in its report.",
+        "properties": {
+          "by_node": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "title": "By Node",
+            "type": "object"
+          },
+          "cap_exceeded": {
+            "default": false,
+            "title": "Cap Exceeded",
+            "type": "boolean"
+          },
+          "cap_usd": {
+            "format": "double",
+            "title": "Cap Usd",
+            "type": "number"
+          },
+          "total_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Total Usd",
+            "type": "number"
+          }
+        },
+        "required": [
+          "cap_usd"
+        ],
+        "title": "SwarmSpend",
+        "type": "object"
+      },
       "TerminalCommandData": {
         "description": "Data payload for a runner-side terminal command (`!cmd`) observed\nin a harness transcript (today: Claude Code's embedded TUI).\n\nListed in `NON_CONTENT_ITEM_TYPES` so the agent loop never\ninjects this as phantom content into the LLM's message history.\n\nClaude Code writes two sibling transcript records per `!cmd`\ninvocation: one `<bash-input>` record and one combined\n`<bash-stdout>`/`<bash-stderr>` record. Each maps to one\n`terminal_command` item with `kind=\"input\"` or\n`kind=\"output\"` respectively.",
         "properties": {
@@ -22631,6 +24371,172 @@
         ]
       }
     },
+    "/v1/approvals": {
+      "get": {
+        "description": "List every pending approval the caller may decide.",
+        "operationId": "list_approvals_v1_approvals_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Approvals V1 Approvals Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Approvals",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/approvals/count": {
+      "get": {
+        "description": "Return the caller's live pending count and queue revision.",
+        "operationId": "count_approvals_v1_approvals_count_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Count Approvals V1 Approvals Count Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Count Approvals",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/approvals/{session_id}/{elicitation_id}": {
+      "get": {
+        "description": "Return one normalized pending action the caller may decide.",
+        "operationId": "get_approval_v1_approvals__session_id___elicitation_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "elicitation_id",
+            "required": true,
+            "schema": {
+              "title": "Elicitation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Approval V1 Approvals  Session Id   Elicitation Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Approval",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/approvals/{session_id}/{elicitation_id}/decision": {
+      "post": {
+        "description": "Atomically decide one frozen pending payload.",
+        "operationId": "decide_approval_v1_approvals__session_id___elicitation_id__decision_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "elicitation_id",
+            "required": true,
+            "schema": {
+              "title": "Elicitation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Decide Approval V1 Approvals  Session Id   Elicitation Id  Decision Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Approval",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/bots": {
       "get": {
         "operationId": "list_bots_v1_bots_get",
@@ -24233,6 +26139,487 @@
         "summary": "Generate Bot Playbooks",
         "tags": [
           "bots"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/plugins": {
+      "get": {
+        "operationId": "list_bot_plugins_v1_bots__bot_id__plugins_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "harness",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Harness"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Query"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Bot Plugins V1 Bots  Bot Id  Plugins Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Bot Plugins",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/plugins/{plugin_id}/disable": {
+      "post": {
+        "operationId": "disable_bot_plugin_v1_bots__bot_id__plugins__plugin_id__disable_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "plugin_id",
+            "required": true,
+            "schema": {
+              "title": "Plugin Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Disable Bot Plugin V1 Bots  Bot Id  Plugins  Plugin Id  Disable Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Disable Bot Plugin",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/plugins/{plugin_id}/enable": {
+      "post": {
+        "operationId": "enable_bot_plugin_v1_bots__bot_id__plugins__plugin_id__enable_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "plugin_id",
+            "required": true,
+            "schema": {
+              "title": "Plugin Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Enable Bot Plugin V1 Bots  Bot Id  Plugins  Plugin Id  Enable Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Enable Bot Plugin",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/plugins/{plugin_id}/install": {
+      "post": {
+        "operationId": "install_bot_plugin_v1_bots__bot_id__plugins__plugin_id__install_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "plugin_id",
+            "required": true,
+            "schema": {
+              "title": "Plugin Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginInstallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Install Bot Plugin V1 Bots  Bot Id  Plugins  Plugin Id  Install Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Install Bot Plugin",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/plugins/{plugin_id}/probe": {
+      "post": {
+        "operationId": "probe_bot_plugin_v1_bots__bot_id__plugins__plugin_id__probe_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "plugin_id",
+            "required": true,
+            "schema": {
+              "title": "Plugin Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Probe Bot Plugin V1 Bots  Bot Id  Plugins  Plugin Id  Probe Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Probe Bot Plugin",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/plugins/{plugin_id}/rollback": {
+      "post": {
+        "operationId": "rollback_bot_plugin_v1_bots__bot_id__plugins__plugin_id__rollback_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "plugin_id",
+            "required": true,
+            "schema": {
+              "title": "Plugin Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Rollback Bot Plugin V1 Bots  Bot Id  Plugins  Plugin Id  Rollback Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rollback Bot Plugin",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/plugins/{plugin_id}/upgrade": {
+      "post": {
+        "operationId": "upgrade_bot_plugin_v1_bots__bot_id__plugins__plugin_id__upgrade_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "plugin_id",
+            "required": true,
+            "schema": {
+              "title": "Plugin Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginUpgradeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Upgrade Bot Plugin V1 Bots  Bot Id  Plugins  Plugin Id  Upgrade Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upgrade Bot Plugin",
+        "tags": [
+          "plugins"
         ]
       }
     },
@@ -26529,7 +28916,8 @@
                 "claude",
                 "codex",
                 "antigravity",
-                "hermes"
+                "hermes",
+                "pi"
               ],
               "title": "Harness",
               "type": "string"
@@ -40246,6 +42634,667 @@
         "summary": "Revoke Space Permission",
         "tags": [
           "spaces"
+        ]
+      }
+    },
+    "/v1/swarm-runs": {
+      "get": {
+        "description": "List the caller's swarm runs newest first.",
+        "operationId": "list_swarm_runs_v1_swarm_runs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRunListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Swarm Runs",
+        "tags": [
+          "swarms"
+        ]
+      },
+      "post": {
+        "description": "Validate and start a swarm dependency graph.",
+        "operationId": "create_swarm_run_v1_swarm_runs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwarmRunCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Swarm Run",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}": {
+      "get": {
+        "description": "Return one swarm run with its graph, outputs, conflicts and report.",
+        "operationId": "get_swarm_run_v1_swarm_runs__run_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Swarm Run",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/cancel": {
+      "post": {
+        "description": "Cancel pending/running nodes; completed work stays in the report.",
+        "operationId": "cancel_swarm_run_v1_swarm_runs__run_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SwarmCancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Swarm Run",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/conflicts/{conflict_id}/resolve": {
+      "post": {
+        "description": "Resolve conflicting patches/files before consolidation.",
+        "operationId": "resolve_conflict_v1_swarm_runs__run_id__conflicts__conflict_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "conflict_id",
+            "required": true,
+            "schema": {
+              "title": "Conflict Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwarmConflictResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Conflict",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/nodes/{node_id}/approve": {
+      "post": {
+        "description": "Approve a sensitive node before its child is spawned.",
+        "operationId": "approve_node_v1_swarm_runs__run_id__nodes__node_id__approve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SwarmApprovalRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Node",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/nodes/{node_id}/callback": {
+      "post": {
+        "description": "Accept a child's idempotent completion or failure callback.",
+        "operationId": "node_callback_v1_swarm_runs__run_id__nodes__node_id__callback_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwarmCallbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmCallbackResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Node Callback",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/nodes/{node_id}/heartbeat": {
+      "post": {
+        "description": "Record a child heartbeat for timeout and restart recovery.",
+        "operationId": "node_heartbeat_v1_swarm_runs__run_id__nodes__node_id__heartbeat_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Node Heartbeat",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/nodes/{node_id}/resolve": {
+      "post": {
+        "description": "Resolve uncertain results or a rejected review before consolidation.",
+        "operationId": "resolve_node_v1_swarm_runs__run_id__nodes__node_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwarmNodeResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Node",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/nodes/{node_id}/retry": {
+      "post": {
+        "description": "Retry one failed branch while keeping completed siblings.",
+        "operationId": "retry_node_v1_swarm_runs__run_id__nodes__node_id__retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SwarmRetryRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retry Node",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/recover": {
+      "post": {
+        "description": "Requeue or fail interrupted running children after a restart.",
+        "operationId": "recover_swarm_run_v1_swarm_runs__run_id__recover_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "force_orphans",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Force Orphans",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Recover Swarm Run",
+        "tags": [
+          "swarms"
+        ]
+      }
+    },
+    "/v1/swarm-runs/{run_id}/tick": {
+      "post": {
+        "description": "Reap timed-out workers and start ready nodes up to the run's caps.",
+        "operationId": "tick_swarm_run_v1_swarm_runs__run_id__tick_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Tick Swarm Run",
+        "tags": [
+          "swarms"
         ]
       }
     },

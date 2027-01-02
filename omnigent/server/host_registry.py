@@ -48,6 +48,7 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
+    HostPluginHubResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostSetMcpServerEnabledResultFrame,
@@ -154,6 +155,14 @@ def _fail_pending_plugins(conn: HostConnection) -> None:
     """Fail plugin requests as soon as their tunnel disconnects or is replaced."""
     while conn.pending_plugins:
         _request_id, future = conn.pending_plugins.popitem()
+        if not future.done():
+            future.set_exception(ConnectionError(f"host '{conn.host_id}' disconnected"))
+
+
+def _fail_pending_plugin_hub(conn: HostConnection) -> None:
+    """Fail plugin hub operations as soon as their tunnel disconnects or is replaced."""
+    while conn.pending_plugin_hub:
+        _request_id, future = conn.pending_plugin_hub.popitem()
         if not future.done():
             future.set_exception(ConnectionError(f"host '{conn.host_id}' disconnected"))
 
@@ -728,6 +737,9 @@ class HostConnection:
     pending_plugins: dict[str, asyncio.Future[HostPluginsResultFrame]] = field(
         default_factory=dict
     )
+    pending_plugin_hub: dict[str, asyncio.Future[HostPluginHubResultFrame]] = field(
+        default_factory=dict
+    )
     pending_skill_content: dict[str, asyncio.Future[HostSkillContentResultFrame]] = field(
         default_factory=dict
     )
@@ -921,6 +933,7 @@ class HostRegistry:
                 _fail_pending_imports(old)
                 _fail_pending_harness_startup(old)
                 _fail_pending_plugins(old)
+                _fail_pending_plugin_hub(old)
                 _fail_pending_workspace_calls(old)
                 _fail_pending_skill_content(old)
                 _fail_pending_mcp_tools(old)
@@ -1008,6 +1021,7 @@ class HostRegistry:
         _fail_pending_imports(removed)
         _fail_pending_harness_startup(removed)
         _fail_pending_plugins(removed)
+        _fail_pending_plugin_hub(removed)
         _fail_pending_workspace_calls(removed)
         _fail_pending_skill_content(removed)
         _fail_pending_mcp_tools(removed)

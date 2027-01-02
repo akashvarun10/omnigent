@@ -23,6 +23,7 @@ from starlette.datastructures import Headers
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ConversationItem, MessageData
+from omnigent.entities.bot_budget import BotBudgetConfig
 from omnigent.entities.scheduled_task import MAX_SCHEDULED_TASK_POLICIES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness
@@ -164,6 +165,7 @@ class BotCreateRequest(BaseModel):
     linked_project_ids: list[str] = Field(default_factory=list, max_length=MAX_LINKED_PROJECT_IDS)
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int = Field(default=MAX_BOT_HOP_DEPTH, ge=0, le=10)
+    budget: BotBudgetConfig | None = None
     use_shared_profile: bool | None = None
     playbook_write_approval: bool | None = None
 
@@ -205,6 +207,7 @@ class BotUpdateRequest(BaseModel):
     playbook_write_approval: bool | None = None
     dream_enabled: bool | None = None
     hindsight_recall_mode: HindsightRecallMode | None = None
+    budget: BotBudgetConfig | None = None
     sync_active_session: bool = True
 
 
@@ -284,6 +287,10 @@ class BotMessageRequest(BaseModel):
     context_mode: Literal["none", "status", "transcript"] | None = "none"
     isolated_worktree: bool = False
     create_topic_thread: bool = False
+    estimated_cost_usd: float | None = Field(default=None, ge=0)
+    estimated_tokens: int | None = Field(default=None, ge=0)
+    current_model: str | None = Field(default=None, max_length=128)
+    candidate_models: list[str] | None = None
 
 
 class BotHandoffSessionRequest(BaseModel):
@@ -306,6 +313,10 @@ class BotHandoffSessionRequest(BaseModel):
     host_id: str | None = None
     workspace: str | None = None
     send_immediately: bool = False
+    estimated_cost_usd: float | None = Field(default=None, ge=0)
+    estimated_tokens: int | None = Field(default=None, ge=0)
+    current_model: str | None = Field(default=None, max_length=128)
+    candidate_models: list[str] | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 
@@ -1213,6 +1224,7 @@ def create_bots_router(
         envelope: str,
         *,
         exchange_id: str,
+        budget_estimates: dict[str, Any] | None = None,
     ) -> tuple[bool, str | None]:
         dispatch = getattr(request.app.state, "session_event_dispatch", None)
         if dispatch is None:
@@ -1225,13 +1237,13 @@ def create_bots_router(
             # Bot-to-bot traffic must never look like a human turn for hop-depth resets.
             user_authored=False,
         )
-        event_body = SessionEventInput(
-            type="message",
-            data={
-                "role": "user",
-                "content": [{"type": "input_text", "text": envelope}],
-            },
-        )
+        event_data: dict[str, Any] = {
+            "role": "user",
+            "content": [{"type": "input_text", "text": envelope}],
+        }
+        if budget_estimates:
+            event_data.update(budget_estimates)
+        event_body = SessionEventInput(type="message", data=event_data)
         try:
             result = await dispatch(ctx, target_session_id, event_body)
             if isinstance(result, dict) and (result.get("rejected") or result.get("denied")):
@@ -1337,6 +1349,7 @@ def create_bots_router(
         attempt: int,
         suffix: str = "",
         tool_free: bool = True,
+        budget_estimates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         stable_id = _transfer_input_stable_id(transfer_id, attempt, suffix)
         existing = await asyncio.to_thread(
@@ -1380,11 +1393,13 @@ def create_bots_router(
                 "baseline_count": baseline_count,
                 "error": "No session event dispatcher is available on this server.",
             }
-        event_data = {
+        event_data: dict[str, Any] = {
             "role": "user",
             "content": [{"type": "input_text", "text": prompt}],
             "stable_id": stable_id,
         }
+        if budget_estimates:
+            event_data.update(budget_estimates)
         event_body = SessionEventInput(type="message", data=event_data)
         try:
             result = await dispatch(request, target_session_id, event_body)
@@ -1970,6 +1985,7 @@ def create_bots_router(
             playbook_write_approval=(
                 True if body.playbook_write_approval is None else body.playbook_write_approval
             ),
+            budget=body.budget,
             created_by_bot_id=created_by_bot_id,
         )
         return _serialize_bot_summary(bot, None, [])
@@ -2226,6 +2242,12 @@ def create_bots_router(
             updates["linked_project_ids"] = await asyncio.to_thread(
                 _validate_linked_projects, user_id, body.linked_project_ids
             )
+        if "budget" in fields_set and body.budget is not None:
+            if request_from_agent(request):
+                raise OmnigentError(
+                    "Only a person can change bot budgets", code=ErrorCode.FORBIDDEN
+                )
+            updates["budget"] = body.budget
 
         updated = await asyncio.to_thread(bot_store.update_bot, user_id, existing.id, **updates)
 
@@ -2884,6 +2906,16 @@ def create_bots_router(
             target_session_id,
             envelope,
             exchange_id=exchange_id,
+            budget_estimates={
+                key: value
+                for key, value in {
+                    "estimated_cost_usd": body.estimated_cost_usd,
+                    "estimated_tokens": body.estimated_tokens,
+                    "current_model": body.current_model,
+                    "candidate_models": body.candidate_models,
+                }.items()
+                if value is not None
+            },
         )
         status: Literal["delivered", "runner_unavailable"] = (
             "delivered" if delivered else "runner_unavailable"
@@ -3087,6 +3119,16 @@ def create_bots_router(
                     transfer_prompt,
                     transfer_id=transfer_id,
                     attempt=1,
+                    budget_estimates={
+                        key: value
+                        for key, value in {
+                            "estimated_cost_usd": body.estimated_cost_usd,
+                            "estimated_tokens": body.estimated_tokens,
+                            "current_model": body.current_model,
+                            "candidate_models": body.candidate_models,
+                        }.items()
+                        if value is not None
+                    },
                 )
                 transfer = _apply_transfer_delivery(transfer, delivery, now_ts=now_ts)
                 delivered = transfer.delivery_status in ("accepted", "duplicate")

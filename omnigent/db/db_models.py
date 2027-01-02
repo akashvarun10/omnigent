@@ -2109,6 +2109,204 @@ class SqlUserDailyCost(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(Integer)
 
 
+class SqlBotUsageLedger(OmnigentBase):
+    """Deduplicated LLM usage receipts attributed to a bot and session.
+
+    One row per provider request (or explicit receipt key). The unique
+    ``(workspace_id, user_id, provider_request_id)`` constraint makes retries
+    idempotent, so a replayed receipt never double-counts spend.
+    """
+
+    __tablename__ = "bot_usage_ledger"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    bot_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parent_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_request_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    reservation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    value_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    day_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, server_default="UTC")
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "value_kind IN ('billed', 'estimated', 'unknown')",
+            name="ck_bot_usage_ledger_value_kind",
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "user_id",
+            "provider_request_id",
+            name="uq_bot_usage_ledger_provider_request",
+        ),
+        Index(
+            "ix_bot_usage_ledger_user_bot_time",
+            "workspace_id",
+            "user_id",
+            "bot_id",
+            "created_at",
+        ),
+        Index(
+            "ix_bot_usage_ledger_user_session",
+            "workspace_id",
+            "user_id",
+            "session_id",
+        ),
+        Index(
+            "ix_bot_usage_ledger_user_task",
+            "workspace_id",
+            "user_id",
+            "task_id",
+        ),
+    )
+
+
+class SqlBotBudgetReservation(OmnigentBase):
+    """An atomic pre-dispatch budget hold, reconciled after completion."""
+
+    __tablename__ = "bot_budget_reservations"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    bot_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parent_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_request_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    estimated_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="reserved")
+    actual_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    actual_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    value_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    day_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, server_default="UTC")
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('reserved', 'committed', 'released', 'expired')",
+            name="ck_bot_budget_reservations_status",
+        ),
+        CheckConstraint(
+            "value_kind IS NULL OR value_kind IN ('billed', 'estimated', 'unknown')",
+            name="ck_bot_budget_reservations_value_kind",
+        ),
+        Index(
+            "ix_bot_budget_reservations_active",
+            "workspace_id",
+            "user_id",
+            "bot_id",
+            "status",
+            "expires_at",
+        ),
+        Index(
+            "ix_bot_budget_reservations_session",
+            "workspace_id",
+            "user_id",
+            "session_id",
+            "status",
+        ),
+    )
+
+
+class SqlBotBudgetWarning(OmnigentBase):
+    """Warning history: one row per ceiling threshold crossed in a period."""
+
+    __tablename__ = "bot_budget_warnings"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    bot_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    day_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    metric: Mapped[str] = mapped_column(String(16), nullable=False)
+    threshold_value: Mapped[float] = mapped_column(Float, nullable=False)
+    observed_value: Mapped[float] = mapped_column(Float, nullable=False)
+    resets_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "user_id",
+            "dedupe_key",
+            name="uq_bot_budget_warnings_dedupe",
+        ),
+        Index(
+            "ix_bot_budget_warnings_bot_day",
+            "workspace_id",
+            "user_id",
+            "bot_id",
+            "day_key",
+            "created_at",
+        ),
+    )
+
+
+class SqlBotBudgetOverride(OmnigentBase):
+    """A temporary bot- or task-scoped ceiling override."""
+
+    __tablename__ = "bot_budget_overrides"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    bot_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    daily_cost_limit_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    daily_token_limit: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reason: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_bot_budget_overrides_bot",
+            "workspace_id",
+            "user_id",
+            "bot_id",
+            "created_at",
+        ),
+    )
+
+
 class SqlScheduledTask(OmnigentBase):
     """
     SQLAlchemy model for the ``scheduled_tasks`` table.
@@ -2760,6 +2958,7 @@ class SqlWorkflowShare(OmnigentBase):
 
 # Largest stored (compressed) value for a new column, per the database guide.
 INBOX_MAX_STORED_BYTES = 16_383
+APPROVAL_ACTION_MAX_STORED_BYTES = 16_383
 
 
 class SqlInboxItem(OmnigentBase):
@@ -2871,6 +3070,90 @@ class SqlInboxItem(OmnigentBase):
             "user_id",
             "dedupe_key",
             unique=True,
+        ),
+    )
+
+
+class SqlApprovalDecision(OmnigentBase):
+    """Durable decisions and execution outcomes for the Approval Center.
+
+    One row per ``(session_id, elicitation_id, payload_digest)``. The payload
+    digest binds the decision to the exact pending payload, so a changed
+    amount, recipient, command, or deletion list needs a fresh decision. The
+    unique constraint makes concurrent/replayed decisions collide atomically.
+    """
+
+    __tablename__ = "approval_decisions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    elicitation_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    comment: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    required_approver: Mapped[str] = mapped_column(String(32), nullable=False)
+    risk: Mapped[str] = mapped_column(String(32), nullable=False)
+    target: Mapped[dict[str, Any]] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=APPROVAL_ACTION_MAX_STORED_BYTES), nullable=False
+    )
+    execution_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    execution_result: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=APPROVAL_ACTION_MAX_STORED_BYTES), nullable=True
+    )
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('approve', 'deny', 'request_changes', 'cancel')",
+            name="ck_approval_decisions_decision",
+        ),
+        CheckConstraint(
+            "execution_status IN ('pending', 'succeeded', 'failed', 'disconnected')",
+            name="ck_approval_decisions_execution_status",
+        ),
+        CheckConstraint(
+            "workspace_id IS NULL OR typeof(workspace_id) = 'integer'",
+            name="ck_approval_decisions_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "created_at IS NULL OR typeof(created_at) = 'integer'",
+            name="ck_approval_decisions_created_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "updated_at IS NULL OR typeof(updated_at) = 'integer'",
+            name="ck_approval_decisions_updated_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(id AS BLOB)) = 16",
+            name="ck_approval_decisions_id_uuid",
+        ).ddl_if(callable_=_on_sqlite_family),
+        UniqueConstraint(
+            "workspace_id",
+            "session_id",
+            "elicitation_id",
+            "payload_digest",
+            name="uq_approval_decisions_action_digest",
+        ),
+        Index(
+            "ix_approval_decisions_session_elicitation",
+            "workspace_id",
+            "session_id",
+            "elicitation_id",
+            "created_at",
+        ),
+        Index(
+            "ix_approval_decisions_actor_created",
+            "workspace_id",
+            "actor",
+            "created_at",
         ),
     )
 
@@ -3079,4 +3362,81 @@ class SqlMonitorEvent(OmnigentBase):
             "observed_at",
             "id",
         ),
+    )
+
+
+QA_MAX_STORED_BYTES = 16_383
+
+
+class SqlQaRun(OmnigentBase):
+    """One isolated engineering QA run and its report.
+
+    Columns route, deduplicate and supersede runs; the resolved check
+    configuration and the report payload live in bounded JSON envelopes.
+    There are no database-level foreign keys (schema Rule R032).
+    """
+
+    __tablename__ = "qa_runs"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    repository: Mapped[str] = mapped_column(String(512), nullable=False)
+    pull_request_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    base_sha: Mapped[str] = mapped_column(String(64), nullable=False)
+    head_sha: Mapped[str] = mapped_column(String(64), nullable=False)
+    trigger: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    trusted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    fork_repository: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    verdict: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approved: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stale: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stale_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    previous_run_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    check_config: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=QA_MAX_STORED_BYTES), nullable=True
+    )
+    config_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    report: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=QA_MAX_STORED_BYTES), nullable=True
+    )
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    started_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    completed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    pr_updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "uq_qa_runs_dedupe_key",
+            "workspace_id",
+            "user_id",
+            "dedupe_key",
+            unique=True,
+        ),
+        Index(
+            "uq_qa_runs_event_id",
+            "workspace_id",
+            "user_id",
+            "event_id",
+            unique=True,
+        ),
+        Index(
+            "ix_qa_runs_repo_created",
+            "workspace_id",
+            "user_id",
+            "repository",
+            "pull_request_number",
+            "created_at",
+            "id",
+        ),
+        Index("ix_qa_runs_user_created", "workspace_id", "user_id", "created_at", "id"),
     )

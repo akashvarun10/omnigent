@@ -31,6 +31,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.entities.bot_budget import BotBudgetConfig
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -140,6 +141,7 @@ _UPDATABLE_BOT_FIELDS = frozenset(
         "playbook_write_approval",
         "dream_enabled",
         "hindsight_recall_mode",
+        "budget",
     }
 )
 
@@ -177,6 +179,7 @@ class BotRecord(BaseModel):
     playbook_write_approval: bool = True
     dream_enabled: bool = True
     hindsight_recall_mode: Literal["off", "tools", "prefetch", "hybrid"] = "off"
+    budget: BotBudgetConfig = Field(default_factory=BotBudgetConfig)
     created_by_bot_id: str | None = None
     created_at: int
     updated_at: int
@@ -1050,6 +1053,7 @@ class BotStore:
         max_hop_depth: int = 2,
         use_shared_profile: bool = True,
         playbook_write_approval: bool = True,
+        budget: BotBudgetConfig | None = None,
         created_by_bot_id: str | None = None,
     ) -> BotRecord:
         """Create a new specialist bot enforcing slug uniqueness and the per-user cap."""
@@ -1107,6 +1111,7 @@ class BotStore:
                 max_hop_depth=cleaned_hop_depth,
                 use_shared_profile=bool(use_shared_profile),
                 playbook_write_approval=bool(playbook_write_approval),
+                budget=budget if budget is not None else BotBudgetConfig(),
                 created_by_bot_id=created_by_bot_id,
                 created_at=now_ts,
                 updated_at=now_ts,
@@ -1197,6 +1202,16 @@ class BotStore:
             )
         if "max_hop_depth" in sanitized:
             sanitized["max_hop_depth"] = _validate_max_hop_depth(sanitized["max_hop_depth"])
+        if "budget" in sanitized:
+            raw_budget = sanitized["budget"]
+            try:
+                sanitized["budget"] = (
+                    raw_budget
+                    if isinstance(raw_budget, BotBudgetConfig)
+                    else BotBudgetConfig.model_validate(raw_budget)
+                )
+            except ValidationError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
         pref_uid = _pref_user_id(user_id)
         now_ts = int(time.time())

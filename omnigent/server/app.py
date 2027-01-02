@@ -180,6 +180,7 @@ from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, Prefe
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
+from omnigent.server.routes.bot_budgets import create_bot_budgets_router
 from omnigent.server.routes.bots import create_bots_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.checkpoints import create_checkpoints_router
@@ -206,6 +207,7 @@ from omnigent.server.routes.proactive_agent_settings import (
     create_proactive_agent_settings_router,
 )
 from omnigent.server.routes.projects import create_projects_router
+from omnigent.server.routes.qa import create_qa_router
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_sharing_supported
 from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
@@ -259,6 +261,10 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.approval_decision_store import (
+    ApprovalDecisionStore,
+    SqlAlchemyApprovalDecisionStore,
+)
 from omnigent.stores.bot_store import open_bot_store
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
@@ -271,6 +277,7 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.memory_store import MemoryStore
 from omnigent.stores.monitor_store import MonitorStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.plugin_hub_store import open_plugin_hub_store
 from omnigent.stores.policy_store import PolicyStore
 from omnigent.stores.preference_store import PreferenceStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
@@ -426,6 +433,8 @@ class ServerInfoResponse(BaseModel):
     inbox_items_available: bool = False
     # Whether proactive monitors (``/v1/monitors``) are configured.
     monitors_available: bool = False
+    # Whether the Approval Center queue and atomic decision routes are mounted.
+    approval_center_available: bool = False
     # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
     # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
@@ -561,6 +570,8 @@ class ServerInfoResponse(BaseModel):
     # ``GET /v1/workflows/shared`` lists those shared with the caller: needs
     # ``workflows`` and a store that keeps workflow grants.
     workflow_sharing: bool = False
+    # /v1/qa runs isolated pull-request QA reports when engineering_qa is enabled.
+    engineering_qa: bool = False
     # /v1/spaces, with the ``spaces`` feature and a space store; absent on older
     # servers, which clients treat as unsupported.
     spaces: bool = False
@@ -2744,6 +2755,7 @@ def create_app(
     scheduled_task_scheduler_config: ScheduledTaskSchedulerConfig | None = None,
     inbox_item_store: InboxItemStore | None = None,
     monitor_store: MonitorStore | None = None,
+    approval_decision_store: ApprovalDecisionStore | None = None,
     sidebar_owner_filter_all_default: DeploymentGate | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
@@ -2801,6 +2813,8 @@ def create_app(
     :param comment_store: Store for per-conversation review comments.
     :param inbox_item_store: Store for agent-posted Inbox items; ``None`` leaves
         the Inbox item routes unmounted.
+    :param approval_decision_store: Durable decision ledger for the Approval
+        Center. ``None`` opens one on the conversation store's database.
     :param policy_store: Store for server-persisted policies
         (session-scoped and server-wide defaults). ``None``
         disables both the session policy and default policy
@@ -3233,6 +3247,7 @@ def create_app(
     )
     user_settings_store = open_user_settings_store(conversation_store)
     bot_store = open_bot_store(conversation_store)
+    plugin_hub_store = open_plugin_hub_store(conversation_store)
     swarm_store = open_swarm_store(conversation_store)
     from omnigent.server.swarm_orchestration import SwarmOrchestrationService
 
@@ -4268,8 +4283,13 @@ def create_app(
             lambda: app.state.feature_flags.enabled_for(Feature.FACTORY, owner_id), "factory"
         )
 
+    if approval_decision_store is None:
+        approval_storage_location = getattr(conversation_store, "storage_location", None)
+        if isinstance(approval_storage_location, str) and approval_storage_location:
+            approval_decision_store = SqlAlchemyApprovalDecisionStore(approval_storage_location)
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
+    app.state.approval_decision_store = approval_decision_store
     app.state.factory_enabled_for = factory_enabled_for
     # The forwarded cap switch is read with no user, neither a named owner nor the current
     # request's, so saving, enforcing and clearing a cap all get the same switch answer.
@@ -5815,6 +5835,7 @@ def create_app(
                 "workflows": workflows_available,
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
+                "engineering_qa": app.state.feature_flags.enabled(Feature.ENGINEERING_QA),
                 "spaces": app.state.spaces_available(),
                 "space_sharing": app.state.space_sharing_available()
                 and stores_space_grants(permission_store),
@@ -5883,6 +5904,7 @@ def create_app(
                 "monitors_available": monitor_store is not None,
                 "inbox_mark_all_read": app.state.inbox_items_available(),
                 "inbox_dismiss_all": app.state.inbox_items_available(),
+                "approval_center_available": app.state.approval_decision_store is not None,
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),
@@ -6088,6 +6110,7 @@ def create_app(
         create_harness_usage_router(
             conversation_store,
             auth_provider=auth_provider,
+            bot_store=bot_store,
         ),
         prefix="/v1",
         tags=["usage"],
@@ -6242,6 +6265,16 @@ def create_app(
         prefix="/v1",
         tags=["workflows"],
     )
+    # Always mounted: each route checks the live engineering_qa flag before any I/O.
+    app.include_router(
+        create_qa_router(
+            conversation_store,
+            artifact_store,
+            auth_provider=auth_provider,
+        ),
+        prefix="/v1",
+        tags=["qa"],
+    )
     if swarm_service is not None:
         app.include_router(
             create_swarm_runs_router(
@@ -6334,6 +6367,34 @@ def create_app(
             ),
             prefix="/v1",
             tags=["bots"],
+        )
+        app.include_router(
+            create_bot_budgets_router(
+                bot_store,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["bot_budgets"],
+        )
+    if (
+        bot_store is not None
+        and plugin_hub_store is not None
+        and host_store is not None
+        and host_registry is not None
+    ):
+        from omnigent.server.routes.plugin_hub import create_plugin_hub_router
+
+        app.include_router(
+            create_plugin_hub_router(
+                host_registry,
+                host_store,
+                bot_store,
+                plugin_hub_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["plugins"],
         )
     if comment_store is not None:
         app.include_router(
