@@ -501,6 +501,7 @@ class SwarmRun(BaseModel):
     id: str
     user_id: str
     workflow_id: str | None = None
+    project_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     name: str = ""
     goal: str
     status: SwarmRunStatus = "queued"
@@ -550,6 +551,7 @@ class SwarmRunCreateRequest(BaseModel):
     name: str = Field(default="", max_length=120)
     goal: str = Field(min_length=1, max_length=MAX_SWARM_TASK_CHARS)
     workflow_id: str | None = None
+    project_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     nodes: list[SwarmNodeSpec] = Field(min_length=1, max_length=MAX_SWARM_NODES)
     max_parallelism: int = Field(default=DEFAULT_SWARM_PARALLELISM, ge=1, le=MAX_SWARM_PARALLELISM)
     max_delegation_depth: int = Field(

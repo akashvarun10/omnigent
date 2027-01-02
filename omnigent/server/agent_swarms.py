@@ -158,7 +158,7 @@ class BotSwarmExecutor:
             return SwarmDelegationResult(
                 error="No available agent found to delegate the swarm node; failing closed."
             )
-        host_type = bot.default_host_type or "external"
+        host_type = "external" if run.project_id else bot.default_host_type or "external"
         host_id, workspace = await self._resolve_workspace_target(bot, node)
         isolated = node.spec.writes_workspace
         if isolated:
@@ -181,7 +181,8 @@ class BotSwarmExecutor:
                 sandbox_provider=bot.default_sandbox_provider,
                 host_id=host_id,
                 workspace=workspace,
-                project_id=(
+                project_id=run.project_id
+                or (
                     bot.linked_project_ids[0]
                     if self.project_store is not None and bot.linked_project_ids
                     else None
@@ -403,6 +404,41 @@ def create_swarm_runs_router(
         """Validate and start a swarm dependency graph."""
         user_id = _user(request)
         workflow_id = await _validate_workflow_id(user_id, body.workflow_id)
+        if body.project_id:
+            from omnigent.server.routes._session_create_validation import (
+                _require_absolute_host_workspace,
+            )
+
+            project = (
+                await asyncio.to_thread(project_store.get, body.project_id, user_id=user_id)
+                if project_store is not None
+                else None
+            )
+            if project is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if project.config.get("host_type") == "managed":
+                raise OmnigentError(
+                    "Swarm projects need a connected host.", code=ErrorCode.INVALID_INPUT
+                )
+            # Snapshot one target for the entire graph, including later retries.
+            # Never mix a different host with a saved checkout path.
+            first = body.nodes[0]
+            host = project.config.get("host_id") or first.host_id
+            workspace = project.config.get("workspace") or first.workspace
+            if not isinstance(host, str) or not host or not isinstance(workspace, str):
+                raise OmnigentError(
+                    "Choose a host and Git workspace for this project.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            _require_absolute_host_workspace(workspace)
+            for node in body.nodes:
+                if node.host_id not in (None, host) or node.workspace not in (None, workspace):
+                    raise OmnigentError(
+                        "Project target changed. Refresh before starting.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                node.host_id = host
+                node.workspace = workspace
         if body.parent_run_id:
             parent = await _service().get_run(user_id, body.parent_run_id)
             if parent is None:

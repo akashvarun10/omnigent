@@ -452,6 +452,7 @@ class SwarmOrchestrationService:
             id=run_id,
             user_id=user_id or "local",
             workflow_id=workflow_id or request.workflow_id,
+            project_id=request.project_id,
             name=request.name.strip(),
             goal=request.goal,
             created_at=now,

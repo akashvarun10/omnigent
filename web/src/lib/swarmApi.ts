@@ -152,6 +152,8 @@ export interface SwarmNodeSpecInput {
   timeout_seconds?: number;
   max_retries?: number;
   requires_approval?: boolean;
+  host_id?: string;
+  workspace?: string;
 }
 
 export interface SwarmReportOutput {
@@ -193,6 +195,7 @@ export interface SwarmRun {
   id: string;
   user_id: string;
   workflow_id: string | null;
+  project_id?: string | null;
   name: string;
   goal: string;
   status: SwarmRunStatus;
@@ -221,6 +224,7 @@ export interface CreateSwarmRunPayload {
   name?: string;
   goal: string;
   workflow_id?: string | null;
+  project_id?: string | null;
   max_parallelism?: number;
   max_delegation_depth?: number;
   max_spend_usd?: number;
