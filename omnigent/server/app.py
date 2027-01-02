@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import StatementError
+from sqlalchemy.exc import DBAPIError, StatementError
 from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
@@ -44,7 +44,7 @@ from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
-from omnigent.db.utils import shared_read_scope
+from omnigent.db.utils import is_sqlite_writer_busy, shared_read_scope
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -5079,6 +5079,17 @@ def create_app(
             return JSONResponse(
                 status_code=malformed_id.http_status,
                 content={"error": {"code": malformed_id.code, "message": malformed_id.message}},
+            )
+        if isinstance(exc, DBAPIError) and is_sqlite_writer_busy(exc):
+            return JSONResponse(
+                status_code=503,
+                headers={"Retry-After": "2"},
+                content={
+                    "error": {
+                        "code": "database_busy",
+                        "message": "The local database is busy. Please retry shortly.",
+                    }
+                },
             )
         _logger.error(
             "Database error: %s",

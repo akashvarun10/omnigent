@@ -17,6 +17,10 @@ import type * as RoutingModule from "@/lib/routing";
 import { WorkflowsPage } from "./WorkflowsPage";
 import { useCloneWorkflow, useCreateWorkflowDraft } from "@/hooks/useWorkflow";
 
+vi.mock("@/components/swarms/SwarmRunPanel", () => ({
+  SwarmRunPanel: () => <div>Swarm controls</div>,
+}));
+
 vi.mock("@/hooks/useWorkflow", () => ({
   useCloneWorkflow: vi.fn(),
   useCreateWorkflowDraft: vi.fn(),
@@ -367,6 +371,18 @@ describe("WorkflowsPage", () => {
     fireEvent.change(screen.getByTestId("workflows-search"), { target: { value: "deploy" } });
     expect(rows()).toHaveLength(0);
     expect(screen.getByTestId("workflows-empty-state")).toHaveTextContent("No workflows found");
+  });
+
+  it("opens and closes Agent Swarm even without saved workflows", () => {
+    mockWorkflows({ workflows: [] });
+    render(<WorkflowsPage />);
+    const button = screen.getByRole("button", { name: "Agent Swarm" });
+    expect(screen.queryByText("Swarm controls")).toBeNull();
+    fireEvent.click(button);
+    expect(screen.getByText("Swarm controls")).toBeVisible();
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(button);
+    expect(screen.queryByText("Swarm controls")).toBeNull();
   });
 
   it("invites creating one when there are none, without a search", () => {

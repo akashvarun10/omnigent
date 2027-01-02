@@ -302,6 +302,10 @@ def _resolve_module_path(harness: str) -> str:
     )
 
 
+class _HarnessBindTimeout(RuntimeError):
+    """A subprocess was reaped before it could accept any input."""
+
+
 async def _wait_for_bind(
     process: asyncio.subprocess.Process,
     endpoint: _HarnessEndpoint,
@@ -350,7 +354,7 @@ async def _wait_for_bind(
             # than wait forever.
             process.kill()
             await process.wait()
-            raise RuntimeError(
+            raise _HarnessBindTimeout(
                 f"harness {harness!r} for conversation "
                 f"{conversation_id!r} did not bind its endpoint "
                 f"within {_SPAWN_READY_TIMEOUT_S:.0f}s"
@@ -1034,7 +1038,18 @@ class HarnessProcessManager:
                     raise NoLiveHarnessError(
                         f"no live harness subprocess for conversation {conversation_id!r}"
                     )
-                entry = await self._spawn_entry(conversation_id, harness, env)
+                try:
+                    entry = await self._spawn_entry(conversation_id, harness, env)
+                except _HarnessBindTimeout:
+                    # Pi may cold-start during host wake. The failed child has
+                    # been reaped, and no input has reached it. Keep the spawn
+                    # lock so concurrent turns cannot start a second bridge.
+                    if harness != "pi-native" or self._shutting_down:
+                        raise
+                    _logger.warning(
+                        "Retrying Pi startup after bind timeout for %s", conversation_id
+                    )
+                    entry = await self._spawn_entry(conversation_id, harness, env)
                 # Shutdown may have begun while we awaited readiness; discard
                 # rather than registering a process that ``shutdown``'s entry
                 # walk would miss. Release bumps generation only while holding
