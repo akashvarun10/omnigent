@@ -11108,7 +11108,7 @@ def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
     )
 
 
-async def _dispatch_session_event_to_runner_impl(
+async def _dispatch_session_event_to_runner_inner(
     session_id: str,
     conv: Conversation,
     body: SessionEventInput,
@@ -11693,6 +11693,90 @@ async def _dispatch_session_event_to_runner_impl(
         actor_factory_live=actor_factory_live,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
+
+
+async def _dispatch_session_event_to_runner_impl(*args: Any, **kwargs: Any) -> Any:
+    """Guard bot budget before dispatching a turn; release the hold if refused."""
+    from omnigent.server.bot_budgets import (
+        guard_session_dispatch_budget,
+        release_dispatch_reservation,
+        resolve_session_budget_scope,
+    )
+
+    session_id = kwargs.get("session_id", args[0] if len(args) > 0 else None)
+    conv = kwargs.get("conv", args[1] if len(args) > 1 else None)
+    body = kwargs.get("body", args[2] if len(args) > 2 else None)
+    conversation_store = kwargs.get("conversation_store", args[3] if len(args) > 3 else None)
+    reservation_id: str | None = None
+    owner_user_id: str | None = None
+    body_type = getattr(body, "type", None)
+    if (
+        isinstance(session_id, str)
+        and conv is not None
+        and conversation_store is not None
+        and body_type in ("message", "session_message", "slash_command")
+    ):
+        data = getattr(body, "data", None) or {}
+
+        def _nonneg_float(value: object) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                return None
+            numeric = float(value)
+            return numeric if math.isfinite(numeric) and numeric >= 0 else None
+
+        def _nonneg_int(value: object) -> int | None:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return None
+            return value
+
+        candidate_models = data.get("candidate_models")
+        if not isinstance(candidate_models, list) or not all(
+            isinstance(model, str) for model in candidate_models
+        ):
+            candidate_models = None
+        provider_request_id = data.get("provider_request_id") or data.get("stable_id")
+        if not isinstance(provider_request_id, str) or not provider_request_id:
+            provider_request_id = None
+        scope = await asyncio.to_thread(resolve_session_budget_scope, conversation_store, conv)
+        if scope is not None:
+            owner_user_id = scope[0]
+        reservation_id = await asyncio.to_thread(
+            guard_session_dispatch_budget,
+            conversation_store,
+            conv,
+            estimated_cost_usd=_nonneg_float(data.get("estimated_cost_usd")),
+            estimated_tokens=_nonneg_int(data.get("estimated_tokens")),
+            provider_request_id=provider_request_id,
+            current_model=(
+                getattr(body, "model_override", None)
+                or data.get("current_model")
+                or getattr(conv, "model_override", None)
+                or getattr(conv, "reported_model", None)
+            ),
+            harness=getattr(conv, "harness_override", None),
+            candidate_models=candidate_models,
+        )
+    try:
+        result = await _dispatch_session_event_to_runner_inner(*args, **kwargs)
+    except BaseException:
+        if reservation_id:
+            await asyncio.to_thread(
+                release_dispatch_reservation,
+                conversation_store,
+                owner_user_id,
+                reservation_id,
+            )
+        raise
+    if reservation_id and (
+        getattr(result, "accepted", True) is False or getattr(result, "rejected", None) is not None
+    ):
+        await asyncio.to_thread(
+            release_dispatch_reservation,
+            conversation_store,
+            owner_user_id,
+            reservation_id,
+        )
+    return result
 
 
 # Sized to the runner liveness lease so the relay give-up, the disconnect
@@ -13285,6 +13369,17 @@ async def _relay_runner_stream_once(
                             session_id,
                             conversation_store,
                             conversation=terminal_snapshot,
+                        )
+                        from omnigent.server.bot_budgets import (
+                            complete_budget_reservations_for_session,
+                        )
+
+                        await asyncio.to_thread(
+                            complete_budget_reservations_for_session,
+                            conversation_store,
+                            session_id,
+                            conv=terminal_snapshot,
+                            failed=evt_type != "response.completed",
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.

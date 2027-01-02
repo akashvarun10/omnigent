@@ -20,6 +20,7 @@ from omnigent.entities.bot_budget import (
     BotBudgetFallbackPolicy,
     BotBudgetOverrideRecord,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.bot_budgets import BotBudgetService, record_conversation_usage
 from omnigent.stores.bot_budget_store import BotBudgetStore
 from omnigent.stores.bot_store import BotStore
@@ -723,3 +724,465 @@ async def test_budget_api_routes_config_reserve_check_and_dashboard(
     deleted = await client.delete(f"/v1/bots/bot_jarvis/budget/overrides/{override_id}")
     assert deleted.status_code == 200
     assert deleted.json()["deleted"] is True
+
+
+def test_multiple_receipts_accumulate_then_complete_once(db_uri: str) -> None:
+    store = BotBudgetStore(db_uri)
+    config = _budget(daily_cost_limit_usd=1.0, daily_token_limit=10_000)
+    reservation = store.reserve_budget(
+        "alice@example.com",
+        bot_id=_BOT,
+        config=config,
+        session_id="multi-session",
+        estimated_cost_usd=0.20,
+        estimated_tokens=2_000,
+        now=_NOW,
+    )
+    assert reservation.allowed and reservation.reservation_id
+
+    for index, (cost, tokens) in enumerate([(0.03, 300), (0.04, 400)], start=1):
+        recorded = store.record_usage(
+            "alice@example.com",
+            bot_id=_BOT,
+            cost_usd=cost,
+            tokens=tokens,
+            value_kind="estimated",
+            session_id="multi-session",
+            provider_request_id=f"multi-receipt-{index}",
+            budget=config,
+            now=_NOW + index,
+        )
+        assert recorded.entry is not None
+        assert recorded.entry.reservation_id == reservation.reservation_id
+        assert recorded.reservation is not None
+        # Both receipts stay attached to the held job; the hold is not settled
+        # by the first receipt.
+        assert recorded.reservation.status == "reserved"
+
+    mid = store.get_bot_status(
+        "alice@example.com",
+        bot_id=_BOT,
+        name="Alpha",
+        slug="alpha",
+        config=config,
+        now=_NOW + 3,
+    )
+    assert mid.daily_cost_usd == pytest.approx(0.07)
+    assert mid.daily_tokens == 700
+    assert mid.reserved_cost_usd == pytest.approx(0.13)
+    assert mid.reserved_tokens == 1_300
+    assert mid.value_totals.entry_count == 2
+
+    completed = store.reconcile_reservation(
+        "alice@example.com",
+        reservation.reservation_id,
+        actual_cost_usd=0.07,
+        actual_tokens=700,
+        budget=config,
+        now=_NOW + 4,
+    )
+    assert completed.reservation is not None
+    assert completed.reservation.status == "committed"
+    final = store.get_bot_status(
+        "alice@example.com",
+        bot_id=_BOT,
+        name="Alpha",
+        slug="alpha",
+        config=config,
+        now=_NOW + 5,
+    )
+    assert final.daily_cost_usd == pytest.approx(0.07)
+    assert final.daily_tokens == 700
+    assert final.reserved_cost_usd == 0.0
+    assert final.reserved_tokens == 0
+    assert final.value_totals.entry_count == 2
+
+
+def test_complete_session_reservations_releases_remaining_hold(db_uri: str) -> None:
+    store = BotBudgetStore(db_uri)
+    config = _budget(daily_cost_limit_usd=1.0, daily_token_limit=10_000)
+    reservation = store.reserve_budget(
+        "alice@example.com",
+        bot_id=_BOT,
+        config=config,
+        session_id="complete-session",
+        estimated_cost_usd=0.25,
+        estimated_tokens=2_500,
+        now=_NOW,
+    )
+    assert reservation.allowed
+    store.record_usage(
+        "alice@example.com",
+        bot_id=_BOT,
+        cost_usd=0.05,
+        tokens=500,
+        value_kind="estimated",
+        session_id="complete-session",
+        provider_request_id="complete-receipt",
+        budget=config,
+        now=_NOW + 1,
+    )
+    assert (
+        store.complete_session_reservations("alice@example.com", "complete-session", now=_NOW + 2)
+        == 1
+    )
+    saved = store.get_reservation("alice@example.com", reservation.reservation_id)
+    assert saved is not None and saved.status == "committed"
+    status = store.get_bot_status(
+        "alice@example.com",
+        bot_id=_BOT,
+        name="Alpha",
+        slug="alpha",
+        config=config,
+        now=_NOW + 3,
+    )
+    assert status.daily_cost_usd == pytest.approx(0.05)
+    assert status.reserved_cost_usd == 0.0
+
+
+def test_resolve_dispatch_estimates_bounds_missing_enforced_estimates() -> None:
+    from omnigent.server.bot_budgets import (
+        DEFAULT_DISPATCH_ESTIMATE_COST_USD,
+        DEFAULT_DISPATCH_ESTIMATE_TOKENS,
+        resolve_dispatch_estimates,
+    )
+
+    enforce = _budget(daily_cost_limit_usd=1.0, daily_token_limit=10_000)
+    assert resolve_dispatch_estimates(enforce, None, None) == (
+        DEFAULT_DISPATCH_ESTIMATE_COST_USD,
+        DEFAULT_DISPATCH_ESTIMATE_TOKENS,
+    )
+    assert resolve_dispatch_estimates(enforce, 0.0, 0) == (
+        DEFAULT_DISPATCH_ESTIMATE_COST_USD,
+        DEFAULT_DISPATCH_ESTIMATE_TOKENS,
+    )
+    assert resolve_dispatch_estimates(enforce, 0.12, 345) == (0.12, 345)
+
+    report_only = _budget(
+        daily_cost_limit_usd=1.0,
+        daily_token_limit=10_000,
+        mode="report_only",
+    )
+    assert resolve_dispatch_estimates(report_only, None, None) == (0.0, 0)
+
+
+def test_dispatch_budget_check_fails_closed_for_enforced_storage_failure(
+    db_uri: str,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import bot_budgets
+    from omnigent.server.bot_budgets import (
+        dispatch_budget_check,
+        guard_session_dispatch_budget,
+    )
+
+    bot_store = BotStore(db_uri)
+    bot_store.ensure_jarvis(None)
+    bot_store.update_bot(
+        None,
+        "bot_jarvis",
+        budget=_budget(daily_cost_limit_usd=1.0, daily_token_limit=10_000),
+    )
+    monkeypatch.setattr(bot_budgets, "open_bot_budget_store", lambda _store: None)
+    blocked = dispatch_budget_check(
+        conversation_store,
+        user_id=None,
+        bot_id="bot_jarvis",
+        session_id="sess-fail",
+    )
+    assert blocked is not None
+    assert blocked.allowed is False
+    assert "budget_unavailable" in blocked.limit_reasons
+
+    # Report-only keeps its non-blocking behavior on a storage failure.
+    bot_store.update_bot(
+        None,
+        "bot_jarvis",
+        budget=_budget(
+            daily_cost_limit_usd=1.0,
+            daily_token_limit=10_000,
+            mode="report_only",
+        ),
+    )
+    assert (
+        dispatch_budget_check(
+            conversation_store,
+            user_id=None,
+            bot_id="bot_jarvis",
+            session_id="sess-report",
+        )
+        is None
+    )
+    # The dispatch guard itself blocks the enforced bot on the same failure.
+    bot_store.update_bot(
+        None,
+        "bot_jarvis",
+        budget=_budget(daily_cost_limit_usd=1.0, daily_token_limit=10_000),
+    )
+    conv = conversation_store.create_conversation(
+        title="Home Chat", labels={BOT_ID_LABEL_KEY: "bot_jarvis"}
+    )
+    with pytest.raises(OmnigentError) as exc_info:
+        guard_session_dispatch_budget(conversation_store, conv)
+    assert exc_info.value.code == ErrorCode.BUDGET_EXCEEDED
+
+
+def test_dispatch_budget_check_blocks_unestimated_jobs_near_cap(db_uri: str) -> None:
+    from omnigent.server.bot_budgets import (
+        DEFAULT_DISPATCH_ESTIMATE_COST_USD,
+        dispatch_budget_check,
+    )
+
+    bot_store = BotStore(db_uri)
+    bot_store.ensure_jarvis(None)
+    bot_store.update_bot(
+        None,
+        "bot_jarvis",
+        budget=_budget(daily_cost_limit_usd=0.10, daily_token_limit=100_000),
+    )
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    first = dispatch_budget_check(
+        conv_store,
+        user_id=None,
+        bot_id="bot_jarvis",
+        session_id="sess-1",
+    )
+    assert first is not None and first.allowed is True
+    assert first.reserved_cost_usd == 0.0
+    assert first.reservation_id
+    # The server-side bound was reserved even though no estimate was supplied.
+    assert pytest.approx(0.05) == DEFAULT_DISPATCH_ESTIMATE_COST_USD
+    second = dispatch_budget_check(
+        conv_store,
+        user_id=None,
+        bot_id="bot_jarvis",
+        session_id="sess-2",
+    )
+    assert second is not None and second.allowed is False
+    assert second.status == "paused"
+
+
+def test_dispatch_level_concurrent_requests_do_not_overcommit(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio as _asyncio
+
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.helpers import _SessionEventDispatchResult
+    from omnigent.server.schemas import SessionEventInput
+
+    bot_store = BotStore(db_uri)
+    bot_store.ensure_jarvis(None)
+    bot_store.update_bot(
+        None,
+        "bot_jarvis",
+        budget=_budget(daily_cost_limit_usd=0.10, daily_token_limit=100_000),
+    )
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv = conv_store.create_conversation(
+        title="Home Chat",
+        labels={BOT_ID_LABEL_KEY: "bot_jarvis"},
+    )
+
+    async def fake_inner(*args: object, **kwargs: object) -> _SessionEventDispatchResult:
+        return _SessionEventDispatchResult(item_id="item", pending_id=None)
+
+    monkeypatch.setattr(orchestration, "_dispatch_session_event_to_runner_inner", fake_inner)
+
+    async def run_all() -> list[object]:
+        async def one(index: int) -> object:
+            body = SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                    "provider_request_id": f"dispatch-{index}",
+                },
+            )
+            try:
+                return await orchestration._dispatch_session_event_to_runner_impl(
+                    conv.id,
+                    conv,
+                    body,
+                    conv_store,
+                    None,
+                    agent_name=None,
+                    file_store=None,
+                    artifact_store=None,
+                    factory=None,
+                )
+            except OmnigentError as exc:
+                return exc.code
+
+        return await _asyncio.gather(*(one(index) for index in range(4)))
+
+    results = _asyncio.run(run_all())
+    blocked = [item for item in results if item == ErrorCode.BUDGET_EXCEEDED]
+    accepted = [
+        item for item in results if isinstance(item, _SessionEventDispatchResult) and item.accepted
+    ]
+    # Two $0.05 unknown-estimate holds reach the $0.10 cap; only one may pass.
+    assert len(accepted) == 1
+    assert len(blocked) == 3
+    status = BotBudgetStore(db_uri).get_bot_status(
+        None,
+        bot_id="bot_jarvis",
+        name="Jarvis",
+        slug="jarvis",
+        config=bot_store.get_bot_readonly(None, "bot_jarvis").budget,
+    )
+    assert status.reserved_cost_usd == pytest.approx(0.05)
+
+
+def test_dispatch_failure_releases_hold_and_ordinary_chat_is_unguarded(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio as _asyncio
+
+    from omnigent.server.bot_budgets import guard_session_dispatch_budget
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.helpers import _SessionEventDispatchResult
+    from omnigent.server.schemas import SessionEventInput
+
+    bot_store = BotStore(db_uri)
+    bot_store.ensure_jarvis(None)
+    config = _budget(daily_cost_limit_usd=1.0, daily_token_limit=100_000)
+    bot_store.update_bot(None, "bot_jarvis", budget=config)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    bot_conv = conv_store.create_conversation(
+        title="Home Chat", labels={BOT_ID_LABEL_KEY: "bot_jarvis"}
+    )
+
+    async def failing_inner(*args: object, **kwargs: object) -> _SessionEventDispatchResult:
+        raise RuntimeError("runner refused")
+
+    monkeypatch.setattr(orchestration, "_dispatch_session_event_to_runner_inner", failing_inner)
+    body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hi"}],
+            "provider_request_id": "fail-dispatch",
+        },
+    )
+    with pytest.raises(RuntimeError):
+        _asyncio.run(
+            orchestration._dispatch_session_event_to_runner_impl(
+                bot_conv.id,
+                bot_conv,
+                body,
+                conv_store,
+                None,
+                agent_name=None,
+                file_store=None,
+                artifact_store=None,
+                factory=None,
+            )
+        )
+    status = BotBudgetStore(db_uri).get_bot_status(
+        None,
+        bot_id="bot_jarvis",
+        name="Jarvis",
+        slug="jarvis",
+        config=config,
+        now=_NOW,
+    )
+    assert status.reserved_cost_usd == 0.0
+    assert status.reserved_tokens == 0
+
+    # An ordinary unlabelled chat has no bot budget guard and no hold/ledger.
+    ordinary = conv_store.create_conversation(title="ordinary chat")
+    assert (
+        guard_session_dispatch_budget(
+            conv_store, ordinary, estimated_cost_usd=1.0, estimated_tokens=1000
+        )
+        is None
+    )
+    assert (
+        record_conversation_usage(
+            conv_store,
+            ordinary,
+            cost_usd=0.5,
+            tokens=500,
+            value_kind="estimated",
+            provider_request_id="ordinary-receipt",
+        )
+        is None
+    )
+
+    async def ok_inner(*args: object, **kwargs: object) -> _SessionEventDispatchResult:
+        return _SessionEventDispatchResult(item_id="ordinary", pending_id=None)
+
+    monkeypatch.setattr(orchestration, "_dispatch_session_event_to_runner_inner", ok_inner)
+    ordinary_body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}],
+            "provider_request_id": "ordinary-dispatch",
+        },
+    )
+    ordinary_result = _asyncio.run(
+        orchestration._dispatch_session_event_to_runner_impl(
+            ordinary.id,
+            ordinary,
+            ordinary_body,
+            conv_store,
+            None,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            factory=None,
+        )
+    )
+    assert ordinary_result.accepted is True
+    ordinary_status = BotBudgetStore(db_uri).get_bot_status(
+        None,
+        bot_id="bot_jarvis",
+        name="Jarvis",
+        slug="jarvis",
+        config=config,
+    )
+    assert ordinary_status.reserved_cost_usd == 0.0
+    assert ordinary_status.daily_cost_usd == 0.0
+
+
+def test_unlabelled_schedule_is_not_assigned_to_jarvis(
+    db_uri: str,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.server.bot_budgets import guard_session_dispatch_budget
+
+    conv = conversation_store.create_conversation(
+        title="nightly task",
+        labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_unlabelled"},
+    )
+    assert (
+        guard_session_dispatch_budget(
+            conversation_store, conv, estimated_cost_usd=1.0, estimated_tokens=1000
+        )
+        is None
+    )
+    recorded = record_conversation_usage(
+        conversation_store,
+        conv,
+        cost_usd=0.25,
+        tokens=250,
+        value_kind="billed",
+        provider_request_id="unlabelled-schedule-receipt",
+        occurred_at=_NOW,
+    )
+    assert recorded is not None and recorded.entry is not None
+    assert recorded.entry.bot_id is None
+    assert recorded.entry.task_id == "task_unlabelled"
+
+    service = BotBudgetService(BotStore(db_uri), BotBudgetStore(db_uri))
+    jarvis = next(
+        bot for bot in service.dashboard(None, now=_NOW + 1) if bot.bot_id == "bot_jarvis"
+    )
+    assert jarvis.daily_cost_usd == 0.0
+    assert jarvis.daily_tokens == 0
+    assert jarvis.reserved_cost_usd == 0.0

@@ -39,8 +39,8 @@ class BudgetCheckRequest(BaseModel):
     session_id: str | None = None
     parent_run_id: str | None = None
     provider_request_id: str | None = None
-    estimated_cost_usd: float = Field(default=0.0, ge=0)
-    estimated_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: float | None = Field(default=None, ge=0)
+    estimated_tokens: int | None = Field(default=None, ge=0)
     current_model: str | None = None
     harness: str | None = None
     candidate_models: list[str] | None = None

@@ -274,6 +274,18 @@ def _active_reservations(
     )
 
 
+def _remaining_reserved_totals(
+    rows: list[SqlBotBudgetReservation],
+) -> tuple[float, int]:
+    """Outstanding hold per reservation after receipts already charged."""
+    cost = 0.0
+    tokens = 0
+    for row in rows:
+        cost += max(0.0, row.estimated_cost_usd - (row.actual_cost_usd or 0.0))
+        tokens += max(0, row.estimated_tokens - (row.actual_tokens or 0))
+    return cost, tokens
+
+
 def _overrides(session: Session, pref_uid: str, bot_id: str) -> list[BotBudgetOverrideRecord]:
     rows = session.scalars(
         select(SqlBotBudgetOverride).where(
@@ -497,8 +509,7 @@ class BotBudgetStore:
             rows = _period_ledger_rows(session, pref_uid, bot_id, period.starts_at, period.ends_at)
             totals = _totals_from_rows(rows)
             active = _active_reservations(session, pref_uid, bot_id, now, expire_old=False)
-            reserved_cost = sum(row.estimated_cost_usd for row in active)
-            reserved_tokens = sum(row.estimated_tokens for row in active)
+            reserved_cost, reserved_tokens = _remaining_reserved_totals(active)
             warnings = _day_warnings(session, pref_uid, bot_id, period.day_key)
         return _decision(
             config=effective.config,
@@ -673,8 +684,7 @@ class BotBudgetStore:
         rows = _period_ledger_rows(session, pref_uid, bot_id, period.starts_at, period.ends_at)
         totals = _totals_from_rows(rows)
         active = _active_reservations(session, pref_uid, bot_id, now, expire_old=True)
-        reserved_cost = sum(row.estimated_cost_usd for row in active)
-        reserved_tokens = sum(row.estimated_tokens for row in active)
+        reserved_cost, reserved_tokens = _remaining_reserved_totals(active)
         warnings = _day_warnings(session, pref_uid, bot_id, period.day_key)
         return _decision(
             config=config,
@@ -711,7 +721,11 @@ class BotBudgetStore:
         timezone: str | None = None,
         now: int | None = None,
     ) -> UsageRecordResult:
-        """Record one receipt idempotently, deduping by provider request id."""
+        """Record one receipt idempotently, attaching it to an active job hold.
+
+        Multiple receipts for one dispatch accumulate on the same reservation;
+        the hold stays reserved until completion releases its unused remainder.
+        """
         pref_uid = _pref_uid(user_id)
         now = now_epoch() if now is None else now
         occurred_at = now if occurred_at is None else occurred_at
@@ -733,44 +747,29 @@ class BotBudgetStore:
                     )
                 )
                 if existing is not None:
-                    settled: SqlBotBudgetReservation | None = None
-                    if reservation_id:
-                        settled = self._find_reservation(session, pref_uid, reservation_id)
-                        if settled is not None and settled.status == "reserved":
-                            settled.status = "released"
-                            settled.updated_at = now
+                    linked: SqlBotBudgetReservation | None = None
+                    if existing.reservation_id:
+                        linked = self._find_reservation(session, pref_uid, existing.reservation_id)
+                    elif reservation_id:
+                        linked = self._find_reservation(session, pref_uid, reservation_id)
                     return UsageRecordResult(
                         entry=_ledger_entity(existing),
                         deduplicated=True,
                         warnings=[],
-                        reservation=(
-                            _reservation_entity(settled) if settled is not None else None
-                        ),
-                        released=settled is not None,
+                        reservation=(_reservation_entity(linked) if linked is not None else None),
                     )
-            settled_auto: SqlBotBudgetReservation | None = None
+
+            matched: SqlBotBudgetReservation | None = None
             if reservation_id:
-                reservation = self._find_reservation(session, pref_uid, reservation_id)
-                if reservation is None:
+                matched = self._find_reservation(session, pref_uid, reservation_id)
+                if matched is None:
                     raise OmnigentError(
                         f"Budget reservation {reservation_id!r} not found",
                         code=ErrorCode.NOT_FOUND,
                     )
-                if reservation.status == "reserved":
-                    reservation.status = "committed"
-                    reservation.actual_cost_usd = cost
-                    reservation.actual_tokens = token_count
-                    reservation.value_kind = kind
-                    reservation.provider_request_id = (
-                        provider_request_id or reservation.provider_request_id
-                    )
-                    reservation.updated_at = now
-                elif reservation.status in ("released", "expired"):
-                    reservation.status = "committed"
-                    reservation.updated_at = now
-                settled_auto = reservation
+                linked_reservation_id = matched.id
             elif session_id and bot_id:
-                active_for_session = session.scalar(
+                matched = session.scalar(
                     select(SqlBotBudgetReservation)
                     .where(
                         SqlBotBudgetReservation.workspace_id == current_workspace_id(),
@@ -782,17 +781,18 @@ class BotBudgetStore:
                     )
                     .order_by(SqlBotBudgetReservation.created_at)
                 )
-                if active_for_session is not None:
-                    active_for_session.status = "committed"
-                    active_for_session.actual_cost_usd = cost
-                    active_for_session.actual_tokens = token_count
-                    active_for_session.value_kind = kind
-                    active_for_session.provider_request_id = (
-                        provider_request_id or active_for_session.provider_request_id
-                    )
-                    active_for_session.updated_at = now
-                    linked_reservation_id = active_for_session.id
-                    settled_auto = active_for_session
+                if matched is not None:
+                    linked_reservation_id = matched.id
+
+            if matched is not None and matched.status == "reserved":
+                if cost is not None:
+                    matched.actual_cost_usd = (matched.actual_cost_usd or 0.0) + cost
+                if token_count is not None:
+                    matched.actual_tokens = (matched.actual_tokens or 0) + token_count
+                matched.value_kind = kind
+                matched.provider_request_id = provider_request_id or matched.provider_request_id
+                matched.updated_at = now
+
             effective_config = budget or BotBudgetConfig(reset_timezone=timezone or "UTC")
             if bot_id is not None:
                 overrides = _overrides(session, pref_uid, bot_id)
@@ -841,9 +841,7 @@ class BotBudgetStore:
                 entry=_ledger_entity(entry),
                 deduplicated=False,
                 warnings=warnings,
-                reservation=(
-                    _reservation_entity(settled_auto) if settled_auto is not None else None
-                ),
+                reservation=(_reservation_entity(matched) if matched is not None else None),
             )
 
         return run_write_transaction(self._session_immediate, "record_usage", write)
@@ -862,7 +860,12 @@ class BotBudgetStore:
         budget: BotBudgetConfig | None = None,
         now: int | None = None,
     ) -> UsageRecordResult:
-        """Settle a reservation, or release it unused on failure/cancellation."""
+        """Reconcile a completed job, releasing its unused hold.
+
+        Receipts already attached during the job are the source of truth. When
+        final actual totals are supplied, only a positive delta above those
+        receipts is charged, so completion never double-counts multiple receipts.
+        """
         pref_uid = _pref_uid(user_id)
         now = now_epoch() if now is None else now
         occurred_at = now if occurred_at is None else occurred_at
@@ -880,35 +883,71 @@ class BotBudgetStore:
                     f"Budget reservation {reservation_id!r} not found",
                     code=ErrorCode.NOT_FOUND,
                 )
-            if reservation.status in ("committed", "released") and not failed:
-                # Reconcile retry: return existing linked receipt, never add again.
-                existing = session.scalar(
-                    select(SqlBotUsageLedger).where(
+            entry_provider_request_id = provider_request_id
+            linked_rows = list(
+                session.scalars(
+                    select(SqlBotUsageLedger)
+                    .where(
                         SqlBotUsageLedger.workspace_id == current_workspace_id(),
                         SqlBotUsageLedger.user_id == pref_uid,
                         SqlBotUsageLedger.reservation_id == reservation_id,
                     )
-                )
-                if existing is not None:
-                    return UsageRecordResult(
-                        entry=_ledger_entity(existing),
-                        deduplicated=True,
-                        warnings=[],
-                        reservation=_reservation_entity(reservation),
+                    .order_by(SqlBotUsageLedger.created_at, SqlBotUsageLedger.id)
+                ).all()
+            )
+            if reservation.status in ("committed", "released", "expired"):
+                existing_provider = None
+                if provider_request_id:
+                    existing_provider = session.scalar(
+                        select(SqlBotUsageLedger).where(
+                            SqlBotUsageLedger.workspace_id == current_workspace_id(),
+                            SqlBotUsageLedger.user_id == pref_uid,
+                            SqlBotUsageLedger.provider_request_id == provider_request_id,
+                        )
                     )
-                if reservation.status == "committed":
+                if existing_provider is not None:
                     return UsageRecordResult(
-                        entry=None,
+                        entry=_ledger_entity(existing_provider),
                         deduplicated=True,
                         warnings=[],
                         reservation=_reservation_entity(reservation),
+                        released=reservation.status == "released",
+                    )
+                if not failed:
+                    return UsageRecordResult(
+                        entry=_ledger_entity(linked_rows[0]) if linked_rows else None,
+                        deduplicated=True,
+                        warnings=[],
+                        reservation=_reservation_entity(reservation),
+                        released=reservation.status == "released",
                     )
 
-            has_actual = bool(cost) or bool(token_count) or kind == "unknown"
-            if not has_actual:
-                reservation.status = "released"
-                reservation.actual_cost_usd = cost
-                reservation.actual_tokens = token_count
+            linked_cost = sum(row.cost_usd for row in linked_rows if row.cost_usd is not None)
+            linked_tokens = sum(row.tokens for row in linked_rows if row.tokens is not None)
+
+            add_cost = 0.0
+            add_tokens = 0
+            record_adjustment = False
+            if actual_cost_usd is not None or actual_tokens is not None:
+                record_adjustment = True
+                if actual_cost_usd is not None and cost is not None:
+                    target_cost = cost
+                    add_cost = max(0.0, target_cost - linked_cost) if linked_rows else target_cost
+                if actual_tokens is not None and token_count is not None:
+                    add_tokens = (
+                        max(0, token_count - linked_tokens) if linked_rows else token_count
+                    )
+            has_adjustment = add_cost > 0 or add_tokens > 0
+
+            if (failed and not linked_rows and not has_adjustment and kind != "unknown") or (
+                not linked_rows
+                and not has_adjustment
+                and kind != "unknown"
+                and not record_adjustment
+                and not failed
+                and reservation.actual_cost_usd is None
+            ):
+                reservation.status = "released" if failed else "committed"
                 reservation.value_kind = kind
                 reservation.updated_at = now
                 return UsageRecordResult(
@@ -919,65 +958,81 @@ class BotBudgetStore:
                     released=True,
                 )
 
-            if provider_request_id:
-                existing = session.scalar(
+            if provider_request_id and has_adjustment:
+                existing_provider = session.scalar(
                     select(SqlBotUsageLedger).where(
                         SqlBotUsageLedger.workspace_id == current_workspace_id(),
                         SqlBotUsageLedger.user_id == pref_uid,
                         SqlBotUsageLedger.provider_request_id == provider_request_id,
                     )
                 )
-                if existing is not None:
-                    reservation.status = "released"
-                    reservation.actual_cost_usd = cost
-                    reservation.actual_tokens = token_count
-                    reservation.value_kind = kind
-                    reservation.updated_at = now
-                    return UsageRecordResult(
-                        entry=_ledger_entity(existing),
-                        deduplicated=True,
-                        warnings=[],
-                        reservation=_reservation_entity(reservation),
-                        released=True,
-                    )
+                if existing_provider is not None:
+                    if not linked_rows:
+                        reservation.status = "released"
+                        reservation.actual_cost_usd = existing_provider.cost_usd
+                        reservation.actual_tokens = existing_provider.tokens
+                        reservation.value_kind = existing_provider.value_kind  # type: ignore[assignment]
+                        reservation.updated_at = now
+                        return UsageRecordResult(
+                            entry=_ledger_entity(existing_provider),
+                            deduplicated=True,
+                            warnings=[],
+                            reservation=_reservation_entity(reservation),
+                            released=True,
+                        )
+                    entry_provider_request_id = None
 
-            config = budget or BotBudgetConfig()
-            if budget is None:
-                # Reconstruct timezone from the reservation's own day.
-                config = BotBudgetConfig(reset_timezone=reservation.timezone)
+            config = budget or BotBudgetConfig(reset_timezone=reservation.timezone)
             overrides = _overrides(session, pref_uid, reservation.bot_id)
             config = apply_active_override(
                 config, overrides, task_id=reservation.task_id, now=occurred_at
             ).config
             period = resolve_period(occurred_at, config.reset_timezone)
             day_key = local_day_key(occurred_at, config.reset_timezone)
+
+            entry: SqlBotUsageLedger | None = None
+            should_insert = has_adjustment or (
+                not linked_rows and kind == "unknown" and record_adjustment
+            )
+            if should_insert:
+                entry_provider_id = entry_provider_request_id
+                if entry_provider_id is None:
+                    entry_provider_id = (
+                        f"reserve:{reservation.id}:adjust:{len(linked_rows) + 1}"
+                        if linked_rows
+                        else reservation.provider_request_id
+                    )
+                entry = SqlBotUsageLedger(
+                    workspace_id=current_workspace_id(),
+                    id=uuid.uuid4().hex,
+                    user_id=pref_uid,
+                    bot_id=reservation.bot_id,
+                    session_id=reservation.session_id,
+                    task_id=reservation.task_id,
+                    parent_run_id=reservation.parent_run_id,
+                    provider_request_id=entry_provider_id,
+                    reservation_id=reservation.id,
+                    cost_usd=(cost if add_cost > 0 else None) if kind != "unknown" else None,
+                    tokens=add_tokens if add_tokens > 0 else None,
+                    value_kind=kind,
+                    day_key=day_key,
+                    timezone=config.reset_timezone,
+                    created_at=occurred_at,
+                )
+                session.add(entry)
+                session.flush()
+
             reservation.status = "released" if failed else "committed"
-            reservation.actual_cost_usd = cost
-            reservation.actual_tokens = token_count
-            reservation.value_kind = kind
-            reservation.provider_request_id = (
-                provider_request_id or reservation.provider_request_id
+            reservation.actual_cost_usd = linked_cost + add_cost
+            reservation.actual_tokens = linked_tokens + add_tokens
+            reservation.value_kind = (
+                kind if value_kind is not None else (reservation.value_kind or "estimated")
             )
+            if entry_provider_request_id is not None:
+                reservation.provider_request_id = entry_provider_request_id
             reservation.updated_at = now
-            entry = SqlBotUsageLedger(
-                workspace_id=current_workspace_id(),
-                id=uuid.uuid4().hex,
-                user_id=pref_uid,
-                bot_id=reservation.bot_id,
-                session_id=reservation.session_id,
-                task_id=reservation.task_id,
-                parent_run_id=reservation.parent_run_id,
-                provider_request_id=provider_request_id or reservation.provider_request_id,
-                reservation_id=reservation.id,
-                cost_usd=cost,
-                tokens=token_count,
-                value_kind=kind,
-                day_key=day_key,
-                timezone=config.reset_timezone,
-                created_at=occurred_at,
-            )
-            session.add(entry)
-            session.flush()
+
+            warnings: list[BotBudgetWarningRecord] = []
             rows = _period_ledger_rows(
                 session,
                 pref_uid,
@@ -997,11 +1052,15 @@ class BotBudgetStore:
                 resets_at=period.ends_at,
                 now=now,
             )
+            returned_entry = (
+                entry if entry is not None else (linked_rows[0] if linked_rows else None)
+            )
             return UsageRecordResult(
-                entry=_ledger_entity(entry),
+                entry=_ledger_entity(returned_entry) if returned_entry is not None else None,
                 deduplicated=False,
                 warnings=warnings,
                 reservation=_reservation_entity(reservation),
+                released=failed,
             )
 
         return run_write_transaction(self._session_immediate, "reconcile_reservation", write)
@@ -1035,8 +1094,49 @@ class BotBudgetStore:
             actual_tokens=actual_tokens,
             value_kind=value_kind,
             provider_request_id=provider_request_id,
-            failed=False,
+            failed=not actual_cost_usd and not actual_tokens,
             now=now,
+        )
+
+    def complete_session_reservations(
+        self,
+        user_id: str | None,
+        session_id: str,
+        *,
+        failed: bool = False,
+        now: int | None = None,
+    ) -> int:
+        """Finalize the oldest active dispatch hold for *session_id*.
+
+        Receipts already attached stay charged; the remaining estimate is
+        released so later jobs see the actual spend.
+        """
+        pref_uid = _pref_uid(user_id)
+        now = now_epoch() if now is None else now
+
+        def write(session: Session) -> int:
+            _lock_user(session, user_id, pref_uid)
+            reservation = session.scalar(
+                select(SqlBotBudgetReservation)
+                .where(
+                    SqlBotBudgetReservation.workspace_id == current_workspace_id(),
+                    SqlBotBudgetReservation.user_id == pref_uid,
+                    SqlBotBudgetReservation.session_id == session_id,
+                    SqlBotBudgetReservation.status == "reserved",
+                )
+                .order_by(
+                    SqlBotBudgetReservation.created_at,
+                    SqlBotBudgetReservation.id,
+                )
+            )
+            if reservation is None:
+                return 0
+            reservation.status = "released" if failed else "committed"
+            reservation.updated_at = now
+            return 1
+
+        return run_write_transaction(
+            self._session_immediate, "complete_session_reservations", write
         )
 
     def create_override(
@@ -1144,8 +1244,7 @@ class BotBudgetStore:
             rows = _period_ledger_rows(session, pref_uid, bot_id, period.starts_at, period.ends_at)
             totals = _totals_from_rows(rows)
             active = _active_reservations(session, pref_uid, bot_id, now, expire_old=False)
-            reserved_cost = sum(row.estimated_cost_usd for row in active)
-            reserved_tokens = sum(row.estimated_tokens for row in active)
+            reserved_cost, reserved_tokens = _remaining_reserved_totals(active)
             warnings = _day_warnings(session, pref_uid, bot_id, period.day_key)
         effective_config = effective.config
         cost_pct = (
