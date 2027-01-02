@@ -33,6 +33,8 @@
 //   3. rolls back to "pending" on network error.
 
 import type { ApprovalSendFailure } from "@/lib/approvalSendFailure";
+import type { ApprovalAction } from "@/lib/approvalsApi";
+import { ApprovalActionDetails } from "@/components/approvals/ApprovalActionDetails";
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
 import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
 import {
@@ -42,6 +44,7 @@ import {
   type ReactNode,
   useContext,
   useMemo,
+  useState,
 } from "react";
 import {
   CheckIcon,
@@ -504,6 +507,8 @@ interface ApprovalCardProps {
   readOnly?: boolean;
   /** Set when the prompt was mirrored up from a sub-agent session. */
   requester?: SubagentRequester | null;
+  /** Normalized Approval Center action, when the server exposes the queue. */
+  approvalAction?: ApprovalAction | null;
   /** Extra classes for the card container, e.g. to drop its border when embedded. */
   className?: string;
 }
@@ -538,11 +543,27 @@ export function ApprovalCard({
   onSubmit,
   readOnly: structurallyReadOnly = false,
   requester,
+  approvalAction = null,
   className,
 }: ApprovalCardProps) {
   // Only the prompt that ⌘↵ and Esc act on names them on its buttons.
   const hotkeyTarget = useApprovesOnHotkey(elicitationId, status === "pending");
   useApprovalPromptOnScreen(elicitationId, inChat && status === "pending");
+  const [requestChangesOpen, setRequestChangesOpen] = useState(false);
+  const [requestChangesText, setRequestChangesText] = useState("");
+  const approvalExpired =
+    approvalAction !== null &&
+    (approvalAction.status === "expired" || approvalAction.expires_at * 1000 <= Date.now());
+  const displayMessage = approvalAction?.message ?? message;
+  const submitRequestChanges = () => {
+    const feedback = requestChangesText.trim();
+    submit(
+      elicitationId,
+      "decline",
+      feedback ? { request_changes: true, feedback } : { request_changes: true },
+    );
+    setRequestChangesOpen(false);
+  };
   const approveKeys = hotkeyTarget ? APPROVE_KEYS : undefined;
   const declineKeys = hotkeyTarget && inChat ? DECLINE_KEYS : undefined;
   // In a side-chat pane this resolves to the child id, so the verdict targets
@@ -737,6 +758,50 @@ export function ApprovalCard({
       ? `Won't ask again for ${rememberScope.host} for the rest of this session`
       : `Won't ask again for any ${rememberScope.tool} call for the rest of this session`
     : undefined;
+  const requestChangesControls =
+    approvalAction !== null && !approvalExpired ? (
+      <>
+        <Button
+          size="sm"
+          variant="outline"
+          className={MOBILE_CHOICE_CLASS}
+          onClick={() => setRequestChangesOpen((open) => !open)}
+          title="Ask for a revised request before approving"
+          componentId="approval.request_changes"
+        >
+          Request changes
+        </Button>
+        {requestChangesOpen && (
+          <div className="flex w-full flex-col gap-2 pt-1" data-testid="approval-request-changes">
+            <textarea
+              aria-label="Requested changes"
+              className="min-h-16 w-full rounded-md border border-input bg-transparent px-2 py-1 text-sm"
+              placeholder="What should change?"
+              value={requestChangesText}
+              onChange={(event) => setRequestChangesText(event.target.value)}
+            />
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                onClick={submitRequestChanges}
+                componentId="approval.request_changes.submit"
+              >
+                Send request
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setRequestChangesOpen(false)}
+                componentId="approval.request_changes.cancel"
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
+        )}
+      </>
+    ) : null;
+
   const binaryButtons = (
     <div className={cn("flex flex-wrap gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}>
       <KeyboardShortcutTooltip label="Approve" keys={approveKeys}>
@@ -858,6 +923,7 @@ export function ApprovalCard({
           Reject
         </Button>
       </KeyboardShortcutTooltip>
+      {requestChangesControls}
     </div>
   );
   const codexCommandButtons = (
@@ -896,6 +962,7 @@ export function ApprovalCard({
           Reject
         </Button>
       </KeyboardShortcutTooltip>
+      {requestChangesControls}
     </div>
   );
 
@@ -947,7 +1014,9 @@ export function ApprovalCard({
               ? "Kiro hasn't confirmed your decision. The previous attempt may still be pending."
               : "This request stays pending until Kiro confirms your decision."}
           </span>
-          {readOnly && <ElicitationMessage message={message} className="whitespace-pre-line" />}
+          {readOnly && (
+            <ElicitationMessage message={displayMessage} className="whitespace-pre-line" />
+          )}
           {formattedPreview && (
             <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
               {formattedPreview}
@@ -985,6 +1054,11 @@ export function ApprovalCard({
     const autoResolved = response.action === "auto_resolved";
     const promptExpired = autoResolved && response.reason === "unanswered";
     const accepted = response.action === "accept";
+    const requestedChanges = response.content?.request_changes === true;
+    const requestedChangesFeedback =
+      requestedChanges && typeof response.content?.feedback === "string"
+        ? response.content.feedback
+        : null;
 
     // Distinguish three responded sub-states:
     //   1. AskUserQuestion submitted → "Submitted" + summary
@@ -1039,6 +1113,9 @@ export function ApprovalCard({
       // Dismissed without deciding — neither approved nor rejected.
       icon = <InfoIcon className="size-4 text-muted-foreground" />;
       label = "Cancelled";
+    } else if (requestedChanges) {
+      icon = <InfoIcon className="size-4 text-muted-foreground" />;
+      label = "Changes requested";
     } else if (submittedAnswers !== null) {
       icon = <CheckIcon className="size-4 text-success" />;
       label = "Submitted";
@@ -1095,6 +1172,7 @@ export function ApprovalCard({
       isCodexCommandApproval ||
       submittedAnswers !== null ||
       planRejectionFeedback !== null ||
+      requestedChangesFeedback !== null ||
       promptExpired;
 
     return (
@@ -1165,6 +1243,11 @@ export function ApprovalCard({
                 “{planRejectionFeedback}”
               </span>
             )}
+            {requestedChangesFeedback !== null && (
+              <span className="italic" data-testid="request-changes-feedback">
+                “{requestedChangesFeedback}”
+              </span>
+            )}
             {promptExpired && (
               <span className="text-muted-foreground" data-testid="prompt-expired-hint">
                 Nobody answered before the agent stopped waiting. Send a message to continue.
@@ -1180,7 +1263,7 @@ export function ApprovalCard({
   return (
     <Alert
       data-testid="approval-card"
-      data-state="pending"
+      data-state={approvalExpired ? "expired" : "pending"}
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
       <AlertTitle className="flex items-center gap-2 text-ui">
@@ -1191,15 +1274,17 @@ export function ApprovalCard({
         ) : (
           <MessageCircleQuestionMark className="size-4 text-yellow-600 dark:text-yellow-400" />
         )}
-        {isCodexCommandApproval
-          ? "Command approval"
-          : isExitPlanMode
-            ? "Plan review"
-            : isAskUserQuestion
-              ? askUserQuestionTitle
-              : isMultiChoice
-                ? "Choose an option"
-                : "Approval required"}
+        {approvalExpired
+          ? "Approval expired"
+          : isCodexCommandApproval
+            ? "Command approval"
+            : isExitPlanMode
+              ? "Plan review"
+              : isAskUserQuestion
+                ? askUserQuestionTitle
+                : isMultiChoice
+                  ? "Choose an option"
+                  : "Approval required"}
         {policyLabel && !isAskUserQuestion && !isExitPlanMode && (
           <span className="text-muted-foreground text-sm">· {policyLabel}</span>
         )}
@@ -1209,10 +1294,15 @@ export function ApprovalCard({
       </AlertTitle>
       <AlertDescription className="flex flex-col gap-2">
         {requesterLine}
+        {approvalAction && <ApprovalActionDetails action={approvalAction} />}
         {isExitPlanMode ? (
           <>
             <span>Claude finished planning and wants to proceed.</span>
-            {readOnly ? (
+            {approvalExpired ? (
+              <span className="text-sm text-destructive" data-testid="approval-expired-notice">
+                This approval request expired. Ask the agent to request approval again.
+              </span>
+            ) : readOnly ? (
               <>
                 <div className="text-ui text-foreground">
                   <FilePathAwareMessageResponse>{planMarkdown}</FilePathAwareMessageResponse>
@@ -1230,7 +1320,11 @@ export function ApprovalCard({
             )}
           </>
         ) : isAskUserQuestion ? (
-          readOnly ? (
+          approvalExpired ? (
+            <span className="text-sm text-destructive" data-testid="approval-expired-notice">
+              This approval request expired. Ask the agent to request approval again.
+            </span>
+          ) : readOnly ? (
             <>
               <ReadOnlyQuestions questions={askPayload.questions} />
               {readOnlyNotice}
@@ -1247,21 +1341,33 @@ export function ApprovalCard({
         ) : isCodexCommandApproval ? (
           <>
             <span>{`${nativePolicyDisplayName(policyName) ?? "Codex"} wants to run this command.`}</span>
-            {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
-            <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
-              {codexCommand.command}
-            </pre>
-            {codexCommand.cwd && (
+            {!approvalAction && codexCommand.reason && (
+              <span className="text-foreground">{codexCommand.reason}</span>
+            )}
+            {!approvalAction && (
+              <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
+                {codexCommand.command}
+              </pre>
+            )}
+            {!approvalAction && codexCommand.cwd && (
               <span className="text-sm">
                 cwd:{" "}
                 <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
               </span>
             )}
-            {readOnly ? readOnlyNotice : codexCommandButtons}
+            {approvalExpired ? (
+              <span className="text-sm text-destructive" data-testid="approval-expired-notice">
+                This approval request expired. Ask the agent to request approval again.
+              </span>
+            ) : readOnly ? (
+              readOnlyNotice
+            ) : (
+              codexCommandButtons
+            )}
           </>
         ) : (
           <>
-            <ElicitationMessage message={message} className="whitespace-pre-line" />
+            <ElicitationMessage message={displayMessage} className="whitespace-pre-line" />
             {agyPermission?.actionDescription && (
               <span className="text-sm text-muted-foreground" data-testid="agy-action-description">
                 {agyPermission.actionDescription}
@@ -1273,21 +1379,26 @@ export function ApprovalCard({
                 rules.
               </span>
             )}
-            {shellCommand !== null ? (
-              <ShellCommandView subject={shellCommand} preview={formattedPreview} />
-            ) : (
-              formattedPreview && (
-                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-                  {formattedPreview}
-                </pre>
-              )
-            )}
-            {cwd && <WorkingDirectory cwd={cwd} />}
-            {fileEditDiff && fileEdit && (
+            {!approvalAction &&
+              (shellCommand !== null ? (
+                <ShellCommandView subject={shellCommand} preview={formattedPreview} />
+              ) : (
+                formattedPreview && (
+                  <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
+                    {formattedPreview}
+                  </pre>
+                )
+              ))}
+            {!approvalAction && cwd && <WorkingDirectory cwd={cwd} />}
+            {!approvalAction && fileEditDiff && fileEdit && (
               <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
             )}
             {directoryScope}
-            {readOnly ? (
+            {approvalExpired ? (
+              <span className="text-sm text-destructive" data-testid="approval-expired-notice">
+                This approval request expired. Ask the agent to request approval again.
+              </span>
+            ) : readOnly ? (
               <>
                 {isMultiChoice && (
                   <ul className="flex flex-col gap-0.5 text-sm" data-testid="approval-card-options">

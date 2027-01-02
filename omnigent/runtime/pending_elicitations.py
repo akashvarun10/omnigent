@@ -73,6 +73,10 @@ _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered",
 # resolve, including a resolve followed by a re-park inside one stream tick,
 # where the count alone reads the same. Clients key their snapshot on it.
 _revisions: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+# When each pending request first appeared, for queue expiry defaults.
+_parked_at: WorkspaceScopedCache[tuple[str, str], float] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
 # The last revision handed out, so revisions are strictly increasing in this
 # process. Microseconds keep them below 2**53, so a JavaScript client stores
 # them exactly, and the wall-clock base keeps them unique across restarts.
@@ -202,6 +206,8 @@ def record_publish(
             current = _pending.get(conversation_id, {}).get(elicitation_id)
             if condition is not None and not condition(current):
                 return False
+            if current is None:
+                _parked_at[(conversation_id, elicitation_id)] = time.time()
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
@@ -260,6 +266,8 @@ def _resolve_locked(conversation_id: str, elicitation_id: str) -> tuple[int, int
     """Remove one request while the registry lock is held."""
     ids = _pending.get(conversation_id)
     removed = ids is not None and ids.pop(elicitation_id, None) is not None
+    if removed:
+        _parked_at.pop((conversation_id, elicitation_id), None)
     count = len(ids) if ids is not None else 0
     if ids is not None and not ids:
         _pending.pop(conversation_id, None)
@@ -574,6 +582,26 @@ def native_resolution_for(
         return _native_resolutions.get((conversation_id, elicitation_id))
 
 
+def parked_at_for(conversation_id: str, elicitation_id: str) -> float | None:
+    """Return when a pending elicitation was first recorded, or ``None``."""
+    with _lock:
+        return _parked_at.get((conversation_id, elicitation_id))
+
+
+def all_pending() -> list[tuple[str, dict[str, Any]]]:
+    """Return every pending ``(conversation_id, event)`` pair as deep copies.
+
+    Used by the approval-center queue, which lists normalized pending actions
+    across sessions before applying the caller's access filter.
+    """
+    with _lock:
+        return [
+            (conversation_id, copy.deepcopy(event))
+            for conversation_id, ids in _pending.items()
+            for event in ids.values()
+        ]
+
+
 def reset_for_tests() -> None:
     """
     Clear the entire index. For test isolation only.
@@ -590,4 +618,5 @@ def reset_for_tests() -> None:
         _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
+        _parked_at.clear()
     _observer = None

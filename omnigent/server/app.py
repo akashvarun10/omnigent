@@ -261,6 +261,10 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.approval_decision_store import (
+    ApprovalDecisionStore,
+    SqlAlchemyApprovalDecisionStore,
+)
 from omnigent.stores.bot_store import open_bot_store
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
@@ -429,6 +433,8 @@ class ServerInfoResponse(BaseModel):
     inbox_items_available: bool = False
     # Whether proactive monitors (``/v1/monitors``) are configured.
     monitors_available: bool = False
+    # Whether the Approval Center queue and atomic decision routes are mounted.
+    approval_center_available: bool = False
     # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
     # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
@@ -2749,6 +2755,7 @@ def create_app(
     scheduled_task_scheduler_config: ScheduledTaskSchedulerConfig | None = None,
     inbox_item_store: InboxItemStore | None = None,
     monitor_store: MonitorStore | None = None,
+    approval_decision_store: ApprovalDecisionStore | None = None,
     sidebar_owner_filter_all_default: DeploymentGate | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
@@ -2806,6 +2813,8 @@ def create_app(
     :param comment_store: Store for per-conversation review comments.
     :param inbox_item_store: Store for agent-posted Inbox items; ``None`` leaves
         the Inbox item routes unmounted.
+    :param approval_decision_store: Durable decision ledger for the Approval
+        Center. ``None`` opens one on the conversation store's database.
     :param policy_store: Store for server-persisted policies
         (session-scoped and server-wide defaults). ``None``
         disables both the session policy and default policy
@@ -4274,8 +4283,13 @@ def create_app(
             lambda: app.state.feature_flags.enabled_for(Feature.FACTORY, owner_id), "factory"
         )
 
+    if approval_decision_store is None:
+        approval_storage_location = getattr(conversation_store, "storage_location", None)
+        if isinstance(approval_storage_location, str) and approval_storage_location:
+            approval_decision_store = SqlAlchemyApprovalDecisionStore(approval_storage_location)
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
+    app.state.approval_decision_store = approval_decision_store
     app.state.factory_enabled_for = factory_enabled_for
     # The forwarded cap switch is read with no user, neither a named owner nor the current
     # request's, so saving, enforcing and clearing a cap all get the same switch answer.
@@ -5890,6 +5904,7 @@ def create_app(
                 "monitors_available": monitor_store is not None,
                 "inbox_mark_all_read": app.state.inbox_items_available(),
                 "inbox_dismiss_all": app.state.inbox_items_available(),
+                "approval_center_available": app.state.approval_decision_store is not None,
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),

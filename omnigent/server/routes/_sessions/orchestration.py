@@ -3475,6 +3475,7 @@ async def _resolve_elicitation(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
+    outcome: dict[str, Any] | None = None,
 ) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3545,6 +3546,8 @@ async def _resolve_elicitation(
         session_id, elicitation_id, question_claim, data, commit=False
     )
     if resolution_claim is False:
+        if outcome is not None:
+            outcome["stale"] = True
         if question_claim is not None:
             await release_question_claim(session_id, elicitation_id, question_claim)
             raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
@@ -3603,6 +3606,8 @@ async def _resolve_elicitation(
         if isinstance(elicitation_id, str) and await _resolve_native_delivery(
             session_id, elicitation_id, data, conversation_store, pending_event=question_event
         ):
+            if outcome is not None:
+                outcome["native_delivery"] = True
             question_resolution_complete = True
             return None
         # Claude's hook IDs are unique per prompt. A late duplicate must not
@@ -3617,6 +3622,8 @@ async def _resolve_elicitation(
                     raise OmnigentError(
                         "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
                     )
+                if outcome is not None:
+                    outcome["pre_resolved"] = True
                 question_resolution_complete = True
                 return None
         harness_future = _harness_elicitation_registry.get(elicitation_id)
@@ -3638,6 +3645,8 @@ async def _resolve_elicitation(
                 else:
                     harness_future.set_result(verdict_result)
                     verdict_delivered_to_hook = True
+                    if outcome is not None:
+                        outcome["harness_delivered"] = True
                     # The waiter may be a zombie: a proxy can sever the
                     # long-poll client-side while holding the backend
                     # connection open, so the verdict set above is written to
@@ -3710,6 +3719,8 @@ async def _resolve_elicitation(
                     conversation=conversation,
                     agents_by_id=agents_by_id,
                 )
+                if outcome is not None:
+                    outcome["runner_forwarded"] = bool(runner_forwarded)
                 if not runner_forwarded:
                     raise OmnigentError(
                         "The runner did not receive the parent answer.",
@@ -3725,6 +3736,8 @@ async def _resolve_elicitation(
                     elicitation_id,
                 )
                 if pending_child_question(session_id, elicitation_id) is not None:
+                    if outcome is not None:
+                        outcome["stale"] = True
                     return "stale"
                 return None
             question_resolution_complete = True
@@ -3793,7 +3806,7 @@ async def _resolve_elicitation(
         # resolve when the canonical approval event reaches the runner.
         if not runner_forwarded:
             try:
-                await _forward_approval_to_runner(
+                forwarded = await _forward_approval_to_runner(
                     session_id,
                     data,
                     runner_router,
@@ -3801,6 +3814,8 @@ async def _resolve_elicitation(
                     conversation=conversation,
                     agents_by_id=agents_by_id,
                 )
+                if outcome is not None:
+                    outcome["runner_forwarded"] = bool(forwarded)
             except Exception:
                 if question_claim is None or not verdict_delivered_to_hook:
                     raise
