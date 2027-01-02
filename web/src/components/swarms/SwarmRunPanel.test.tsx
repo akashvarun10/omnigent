@@ -12,6 +12,29 @@ const approveNodeMutate = vi.fn();
 const resolveNodeMutate = vi.fn();
 const resolveConflictMutate = vi.fn();
 
+vi.mock("@/hooks/useBots", () => ({
+  useBots: () => ({
+    data: [
+      { id: "j", name: "Jarvis", is_primary: true },
+      { id: "s", name: "Scout" },
+    ],
+  }),
+}));
+vi.mock("@/hooks/useHosts", () => ({
+  useHosts: () => ({ data: [{ host_id: "h", name: "Local", status: "online" }] }),
+}));
+vi.mock("@/hooks/useConversations", () => ({
+  useProjects: () => ({
+    data: [
+      { id: "p", name: "Demo" },
+      { id: "empty", name: "Empty" },
+    ],
+  }),
+  useProjectConfig: (id: string | null) => ({
+    data: id === "p" ? { host_id: "h", workspace: "/repo" } : undefined,
+  }),
+}));
+
 vi.mock("@/hooks/useSwarms", () => ({
   useSwarmRuns: () => ({ data: [], isPending: false }),
   useSwarmRun: () => ({ data: undefined }),
@@ -237,7 +260,7 @@ describe("SwarmRunPanel", () => {
     createRunMutate.mockResolvedValue(sampleRun());
   });
 
-  it("shows the fixed team form and starts a planner/workers/reviewer run", async () => {
+  it("shows the default team form and starts a planner/workers/reviewer run", async () => {
     render(<SwarmRunPanel />);
     fireEvent.change(screen.getByTestId("swarm-goal-input"), {
       target: { value: "Ship the feature" },
@@ -256,6 +279,46 @@ describe("SwarmRunPanel", () => {
       "reviewer",
     ]);
     expect(payload.nodes.filter((item) => item.writes_workspace)).toHaveLength(2);
+  });
+
+  it("pins the project and assigns each task with its own limits", async () => {
+    render(<SwarmRunPanel />);
+    const change = (label: string, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    change("Goal", "Ship the feature");
+    change("Project", "empty");
+    expect(screen.getByTestId("swarm-start-run")).toBeDisabled();
+    change("Git workspace", "/tmp/repo");
+    expect(screen.getByTestId("swarm-start-run")).toBeEnabled();
+    change("Project", "p");
+    expect(screen.getByLabelText("Git workspace")).toHaveValue("/repo");
+    fireEvent.click(screen.getByRole("button", { name: "3 workers" }));
+    change("Worker C", "s");
+    change("Parallel workers", "1");
+    change("Minutes per task", "15");
+    change("Retries per task", "0");
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByTestId("swarm-start-run"));
+    await waitFor(() => expect(createRunMutate).toHaveBeenCalledOnce());
+    const payload = createRunMutate.mock.calls[0]![0];
+    expect(payload).toMatchObject({ project_id: "p", max_parallelism: 1 });
+    expect(payload.nodes).toHaveLength(5);
+    for (const spec of payload.nodes)
+      expect(spec).toMatchObject({
+        host_id: "h",
+        workspace: "/repo",
+        timeout_seconds: 900,
+        max_retries: 0,
+      });
+    expect(payload.nodes[3]).toMatchObject({
+      bot_id: "s",
+      requires_approval: true,
+      writes_workspace: true,
+    });
+    expect(payload.nodes[4]).toMatchObject({
+      bot_id: "j",
+      depends_on: ["worker-a", "worker-b", "worker-c"],
+    });
   });
 
   it("renders the graph, per-agent output, conflicts, incomplete work and spend", () => {

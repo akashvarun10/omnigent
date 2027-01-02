@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Background,
   type Edge,
@@ -15,16 +15,15 @@ import {
   CheckCircle2Icon,
   ClockIcon,
   Loader2Icon,
-  PlayIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   ShieldAlertIcon,
   SquareIcon,
-  WorkflowIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
+import { useProjects } from "@/hooks/useConversations";
+import { SwarmComposer } from "./SwarmComposer";
+
 import {
   useApproveSwarmNode,
   useCancelSwarmRun,
@@ -190,62 +189,6 @@ function layoutSwarmGraph(run: SwarmRun): {
   return { nodes, edges };
 }
 
-function buildDefaultTeam(goal: string, maxParallelism: number, maxSpendUsd: number) {
-  const trimmedGoal = goal.trim();
-  return {
-    name: trimmedGoal.slice(0, 80),
-    goal: trimmedGoal,
-    max_parallelism: maxParallelism,
-    max_spend_usd: maxSpendUsd,
-    allowed_permissions: ["read", "artifacts", "write_isolated"],
-    nodes: [
-      {
-        id: "planner",
-        role: "planner" as const,
-        name: "Planner",
-        task: `Plan how to accomplish the goal: ${trimmedGoal}`,
-        expected_artifacts: ["plan.md"],
-        acceptance_checks: ["The plan names concrete steps and artifacts for both workers."],
-        permissions: ["read", "artifacts"],
-      },
-      {
-        id: "worker-a",
-        role: "worker" as const,
-        name: "Worker A",
-        task: `Implement the first part of the plan for: ${trimmedGoal}`,
-        depends_on: ["planner"],
-        inputs: ["plan.md"],
-        writes_workspace: true,
-        expected_artifacts: ["implementation.patch"],
-        acceptance_checks: ["Implementation covers the planner's scope."],
-        permissions: ["read", "artifacts", "write_isolated"],
-      },
-      {
-        id: "worker-b",
-        role: "worker" as const,
-        name: "Worker B",
-        task: `Implement the second part and tests for: ${trimmedGoal}`,
-        depends_on: ["planner"],
-        inputs: ["plan.md"],
-        writes_workspace: true,
-        expected_artifacts: ["tests.patch"],
-        acceptance_checks: ["Tests cover the implementation and edge cases."],
-        permissions: ["read", "artifacts", "write_isolated"],
-      },
-      {
-        id: "reviewer",
-        role: "reviewer" as const,
-        name: "Reviewer",
-        task: "Review every artifact against the acceptance checks and report findings.",
-        depends_on: ["worker-a", "worker-b"],
-        expected_artifacts: ["review.md"],
-        acceptance_checks: ["The review cites each artifact and acceptance check."],
-        permissions: ["read", "artifacts"],
-      },
-    ],
-  };
-}
-
 export interface SwarmRunPanelProps {
   workflowId?: string | null;
   enabled?: boolean;
@@ -269,9 +212,6 @@ export function SwarmRunPanel({
   const resolveNode = useResolveSwarmNode();
   const resolveConflict = useResolveSwarmConflict();
 
-  const [goal, setGoal] = useState("");
-  const [maxParallelism, setMaxParallelism] = useState(2);
-  const [maxSpendUsd, setMaxSpendUsd] = useState(5);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     initialRunId ?? preview?.id ?? null,
   );
@@ -293,6 +233,8 @@ export function SwarmRunPanel({
   );
   const run =
     preview ?? runQuery.data ?? runs.find((candidate) => candidate.id === selectedRunId) ?? null;
+  const projects = useProjects({ enabled: enabled && !!run?.project_id });
+  const runProject = projects.data?.find((project) => project.id === run?.project_id);
   const graph = useMemo(() => (run ? layoutSwarmGraph(run) : null), [run]);
   const busy =
     createRun.isPending ||
@@ -306,24 +248,6 @@ export function SwarmRunPanel({
   function reportError(err: unknown) {
     const message = err instanceof Error ? err.message : "Something went wrong.";
     setError(message);
-  }
-
-  async function handleCreate(event: FormEvent) {
-    event.preventDefault();
-    setError(null);
-    if (!goal.trim()) {
-      setError("Describe the goal for the swarm.");
-      return;
-    }
-    try {
-      const created = await createRun.mutateAsync(
-        buildDefaultTeam(goal, maxParallelism, maxSpendUsd),
-      );
-      setSelectedRunId(created.id);
-      setGoal("");
-    } catch (err) {
-      reportError(err);
-    }
   }
 
   async function handleTick() {
@@ -349,82 +273,15 @@ export function SwarmRunPanel({
   return (
     <div className="flex flex-col gap-3" data-testid="swarm-run-panel">
       {!preview && (
-        <div className="rounded-lg border border-border bg-card/50 p-3">
-          <div className="mb-2 flex items-center gap-2">
-            <WorkflowIcon aria-hidden="true" className="size-4 text-muted-foreground" />
-            <h3 className="text-sm font-semibold">Agent swarm</h3>
-            <span className="ml-auto text-[11px] text-muted-foreground">
-              Fixed small team · capped parallelism and spend
-            </span>
-          </div>
-          <form onSubmit={(event) => void handleCreate(event)} className="flex flex-col gap-2">
-            <label className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-muted-foreground">Goal</span>
-              <Textarea
-                value={goal}
-                onChange={(event) => setGoal(event.target.value)}
-                rows={2}
-                placeholder="What should Jarvis divide among the planner, two workers and reviewer?"
-                data-testid="swarm-goal-input"
-              />
-            </label>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">
-                  Max parallel workers
-                </span>
-                <Input
-                  type="number"
-                  min={1}
-                  max={8}
-                  value={maxParallelism}
-                  onChange={(event) =>
-                    setMaxParallelism(Math.max(1, Math.min(8, Number(event.target.value) || 1)))
-                  }
-                  data-testid="swarm-max-parallel-input"
-                />
-              </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">Spend cap (USD)</span>
-                <Input
-                  type="number"
-                  min={0.01}
-                  max={100}
-                  step={0.01}
-                  value={maxSpendUsd}
-                  onChange={(event) =>
-                    setMaxSpendUsd(
-                      Math.max(0.01, Math.min(100, Number(event.target.value) || 0.01)),
-                    )
-                  }
-                  data-testid="swarm-max-spend-input"
-                />
-              </label>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-              <span className="rounded-md border bg-card px-1.5 py-0.5">Planner</span>
-              <span>→</span>
-              <span className="rounded-md border bg-card px-1.5 py-0.5">Worker A</span>
-              <span>+</span>
-              <span className="rounded-md border bg-card px-1.5 py-0.5">Worker B</span>
-              <span>→</span>
-              <span className="rounded-md border bg-card px-1.5 py-0.5">Reviewer</span>
-            </div>
-            <Button
-              type="submit"
-              size="sm"
-              disabled={busy || !goal.trim()}
-              data-testid="swarm-start-run"
-            >
-              {createRun.isPending ? (
-                <Loader2Icon aria-hidden="true" className="size-3.5 animate-spin" />
-              ) : (
-                <PlayIcon aria-hidden="true" className="size-3.5" />
-              )}
-              Run planner + two workers + reviewer
-            </Button>
-          </form>
-        </div>
+        <SwarmComposer
+          enabled={enabled}
+          busy={busy}
+          onStart={async (payload) => {
+            setError(null);
+            const created = await createRun.mutateAsync(payload);
+            setSelectedRunId(created.id);
+          }}
+        />
       )}
 
       {error && (
@@ -468,7 +325,9 @@ export function SwarmRunPanel({
                 >
                   {RUN_STATUS_LABEL[run.status]}
                 </span>
-                <span className="truncate text-xs text-muted-foreground">{run.id}</span>
+                <span className="truncate text-xs text-muted-foreground">
+                  {run.project_id && (runProject?.name ?? "Project unavailable")} {run.id}
+                </span>
               </div>
               <p className="mt-1 text-sm font-medium">{run.goal}</p>
               <p className="mt-0.5 text-xs text-muted-foreground">

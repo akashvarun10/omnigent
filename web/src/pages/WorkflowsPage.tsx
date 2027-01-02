@@ -139,7 +139,8 @@ export function WorkflowsPage() {
         sharedFiltered.length === 0 &&
         !shared.isLoading &&
         !shared.isError &&
-        !shared.pagination.hasMore && <EmptyState hasAny={hasAnyWorkflows} />
+        !shared.pagination.hasMore &&
+        (!showSwarm || hasAnyWorkflows) && <EmptyState hasAny={hasAnyWorkflows} />
       ) : (
         <div className="flex flex-col gap-2" data-testid="workflows-list">
           {filtered.map((workflow) => (

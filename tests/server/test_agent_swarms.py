@@ -962,6 +962,19 @@ async def test_default_executor_isolates_write_workspaces_and_fails_closed() -> 
     assert body.git is not None
     assert labels["omnigent.swarm.node_id"] == "worker"
 
+    run.project_id = "a" * 32
+    dispatch.node.spec.host_id = "b" * 32
+    dispatch.node.spec.workspace = "/selected"
+    assert (await executor.delegate(dispatch)).ok
+    selected = captured_bodies[-1][0]
+    assert selected.project_id == run.project_id
+    assert selected.workspace == "/selected"
+    assert selected.host_id == "b" * 32
+    assert selected.git is not None
+    run.project_id = None
+    dispatch.node.spec.host_id = None
+    dispatch.node.spec.workspace = None
+
     # Without a host/workspace a write task fails closed instead of sharing a checkout.
     bot.default_host_id = None
     bot.default_workspace = None
@@ -983,3 +996,25 @@ async def test_default_executor_isolates_write_workspaces_and_fails_closed() -> 
     substring = SimpleNamespace(slug="worker-specialist", name="Worker Specialist")
     bot_store.list_bots = lambda uid: [substring]
     assert executor._resolve_bot(run.nodes["worker"]) is None
+
+
+async def test_swarm_project_scope_and_target(
+    swarm_client: httpx.AsyncClient, swarm_app: tuple[FastAPI, FakeExecutor, dict[str, Any]]
+) -> None:
+    project = SqlAlchemyProjectStore(swarm_app[2]["db_uri"]).create(
+        "c" * 32, "Demo", ALICE, config={"host_id": "d" * 32, "workspace": "/repo"}
+    )
+    body = {**_graph(), "project_id": project.id}
+    other = await swarm_client.post("/v1/swarm-runs", json=body, headers=_BOB)
+    assert other.status_code == 404
+    created = await swarm_client.post("/v1/swarm-runs", json=body, headers=_ALICE)
+    assert created.status_code == 201, created.text
+    saved = await swarm_client.get("/v1/swarm-runs/" + created.json()["id"], headers=_ALICE)
+    assert saved.json()["project_id"] == project.id
+    for node in saved.json()["nodes"].values():
+        assert node["spec"]["workspace"] == "/repo"
+        assert node["spec"]["host_id"] == "d" * 32
+    body["nodes"][1]["workspace"] = "/other"
+    assert (
+        await swarm_client.post("/v1/swarm-runs", json=body, headers=_ALICE)
+    ).status_code == 400

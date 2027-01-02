@@ -21211,6 +21211,18 @@
             "title": "Processed Callbacks",
             "type": "array"
           },
+          "project_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
           "report": {
             "anyOf": [
               {
@@ -21358,6 +21370,18 @@
               }
             ],
             "title": "Parent Session Id"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
           },
           "workflow_id": {
             "anyOf": [
