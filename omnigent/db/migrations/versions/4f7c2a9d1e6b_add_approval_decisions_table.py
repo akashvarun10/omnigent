@@ -1,7 +1,7 @@
 """add approval_decisions table
 
 Revision ID: 4f7c2a9d1e6b
-Revises: 3fd1939f09ed
+Revises: 42a1b2c3d4e5
 Create Date: 2026-11-10 00:00:00.000000
 
 Adds the ``approval_decisions`` table for the Approval Center. Each row binds
@@ -22,7 +22,7 @@ from sqlalchemy.dialects.mysql import VARBINARY
 from omnigent.db.db_models import Uuid16
 
 revision: str = "4f7c2a9d1e6b"
-down_revision: str | None = "3fd1939f09ed"
+down_revision: str | None = "42a1b2c3d4e5"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
