@@ -81,8 +81,8 @@ class _TaskTrace:
     observed_at: int = 0
 
     @property
-    def run_key(self) -> tuple[str, int]:
-        return (self.session_id, self.turn_index)
+    def run_key(self) -> str:
+        return self.session_id
 
 
 def _clean_label(value: Any, *, limit: int = 80) -> str:
@@ -400,7 +400,7 @@ class BotPlaybookSynthesizer:
         by_path = {entry.path: entry for entry in entries}
         eligible_groups: list[tuple[str, tuple[str, ...], list[_TaskTrace]]] = []
         for (goal_signature, tool_sequence), group in groups.items():
-            unique_runs: dict[tuple[str, int], _TaskTrace] = {}
+            unique_runs: dict[str, _TaskTrace] = {}
             for trace in group:
                 unique_runs.setdefault(trace.run_key, trace)
             group_traces = list(unique_runs.values())
@@ -593,17 +593,15 @@ class BotPlaybookSynthesizer:
             existing_draft=existing_draft,
         )
         source_refs: list[BotPlaybookSourceRef] = []
-        seen_refs: set[tuple[str, int, tuple[str, ...]]] = set()
+        seen_refs: set[str] = set()
         for prior in existing_draft.source_refs if existing_draft is not None else []:
-            key = (prior.session_id, prior.turn_index, tuple(prior.item_ids[:1]))
-            if key not in seen_refs:
-                seen_refs.add(key)
+            if prior.session_id not in seen_refs:
+                seen_refs.add(prior.session_id)
                 source_refs.append(prior)
         for trace in sorted(group_traces, key=lambda item: (item.observed_at, item.session_id)):
             ref = _source_ref_from_trace(trace)
-            key = (ref.session_id, ref.turn_index, tuple(ref.item_ids[:1]))
-            if key not in seen_refs:
-                seen_refs.add(key)
+            if ref.session_id not in seen_refs:
+                seen_refs.add(ref.session_id)
                 source_refs.append(ref)
         source_refs = source_refs[:MAX_EVIDENCE_REFS]
 

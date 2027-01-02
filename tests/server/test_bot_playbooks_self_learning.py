@@ -19,6 +19,11 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
 )
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -34,9 +39,12 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.conftest import ControllableMockClient, _app_client
+from tests.server.helpers import create_test_agent
 
 _OWNER = "alice@example.com"
 _OWNER_HEADERS = {"X-Forwarded-Email": _OWNER}
+_STRANGER = "bob@example.com"
+_STRANGER_HEADERS = {"X-Forwarded-Email": _STRANGER}
 _PRICE_GOAL = (
     "Check the price of the Acme widget for alice@example.com at /Users/alice/price-scout"
 )
@@ -595,3 +603,215 @@ async def test_draft_edit_dismiss_and_manual_dream_suggestions(
     assert dismissed.status_code == 200, dismissed.text
     assert dismissed.json()["status"] == "archived"
     assert dismissed.json()["reviewed_by"] == _OWNER
+
+
+@pytest.mark.asyncio
+async def test_single_session_multiple_turns_do_not_create_draft_until_distinct_sessions(
+    playbook_env: tuple[httpx.AsyncClient, dict[str, Any]],
+) -> None:
+    client, stores = playbook_env
+    conv_store: SqlAlchemyConversationStore = stores["conv_store"]
+    perm_store: SqlAlchemyPermissionStore = stores["perm_store"]
+    await client.get("/v1/bots", headers=_OWNER_HEADERS)
+
+    session_one = _create_bot_session(conv_store, perm_store, title="Repeated turns")
+    _append_turn(conv_store, session_one.id, goal=_PRICE_GOAL, tools=_PRICE_TOOLS)
+    _append_turn(conv_store, session_one.id, goal=_PRICE_GOAL, tools=_PRICE_TOOLS)
+
+    first = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/playbooks/generate",
+        headers=_OWNER_HEADERS,
+        json={},
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["drafts"] == []
+
+    session_two = _create_bot_session(conv_store, perm_store, title="Second session")
+    _append_turn(conv_store, session_two.id, goal=_PRICE_GOAL, tools=_PRICE_TOOLS)
+
+    second = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/playbooks/generate",
+        headers=_OWNER_HEADERS,
+        json={},
+    )
+    assert second.status_code == 200, second.text
+    drafts = second.json()["drafts"]
+    assert len(drafts) == 1
+    assert {ref["session_id"] for ref in drafts[0]["source_refs"]} == {
+        session_one.id,
+        session_two.id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_other_user_cannot_generate_list_review_share_or_record_outcomes(
+    playbook_env: tuple[httpx.AsyncClient, dict[str, Any]],
+) -> None:
+    client, stores = playbook_env
+    conv_store: SqlAlchemyConversationStore = stores["conv_store"]
+    perm_store: SqlAlchemyPermissionStore = stores["perm_store"]
+    await client.get("/v1/bots", headers=_OWNER_HEADERS)
+    specialist = await client.post(
+        "/v1/bots",
+        headers=_OWNER_HEADERS,
+        json={"name": "Price Specialist", "slug": "price-specialist"},
+    )
+    assert specialist.status_code == 201, specialist.text
+    bot_id = specialist.json()["id"]
+    for index in range(2):
+        session = _create_bot_session(
+            conv_store,
+            perm_store,
+            bot_id=bot_id,
+            title=f"Specialist price {index}",
+        )
+        _append_turn(conv_store, session.id, goal=_PRICE_GOAL, tools=_PRICE_TOOLS)
+    generated = await client.post(
+        f"/v1/bots/{bot_id}/playbooks/generate",
+        headers=_OWNER_HEADERS,
+        json={},
+    )
+    assert generated.status_code == 200, generated.text
+    draft = generated.json()["drafts"][0]
+
+    assert (
+        await client.post(
+            f"/v1/bots/{bot_id}/playbooks/generate",
+            headers=_STRANGER_HEADERS,
+            json={},
+        )
+    ).status_code == 404
+    assert (
+        await client.get(f"/v1/bots/{bot_id}/playbooks", headers=_STRANGER_HEADERS)
+    ).status_code == 404
+    assert (
+        await client.get(f"/v1/bots/{bot_id}/memory", headers=_STRANGER_HEADERS)
+    ).status_code == 404
+    assert (
+        await client.post(
+            f"/v1/bots/{bot_id}/playbooks/review",
+            headers=_STRANGER_HEADERS,
+            json={"path": draft["path"], "decision": "approve"},
+        )
+    ).status_code == 404
+    assert (
+        await client.post(
+            f"/v1/bots/{bot_id}/playbooks/share",
+            headers=_STRANGER_HEADERS,
+            json={"path": draft["path"], "shared_with_bot_ids": []},
+        )
+    ).status_code == 404
+    assert (
+        await client.post(
+            f"/v1/bots/{bot_id}/playbooks/outcomes",
+            headers=_STRANGER_HEADERS,
+            json={"path": draft["path"], "success": True, "tools_used": []},
+        )
+    ).status_code == 404
+
+    owner_memory = await client.get(f"/v1/bots/{bot_id}/memory", headers=_OWNER_HEADERS)
+    assert owner_memory.status_code == 200, owner_memory.text
+    stored = _memory_by_path(owner_memory.json()["entries"])
+    assert stored[draft["path"]]["status"] == "staged"
+
+
+@pytest.mark.asyncio
+async def test_bot_caller_cannot_review_share_rollback_or_read_staged_drafts(
+    playbook_env: tuple[httpx.AsyncClient, dict[str, Any]],
+) -> None:
+    client, stores = playbook_env
+    conv_store: SqlAlchemyConversationStore = stores["conv_store"]
+    perm_store: SqlAlchemyPermissionStore = stores["perm_store"]
+    agent = await create_test_agent(
+        client,
+        name="claude-sdk",
+        user=_OWNER,
+        executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
+    )
+    await client.get("/v1/bots", headers=_OWNER_HEADERS)
+    ensure = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/ensure-session",
+        headers=_OWNER_HEADERS,
+        json={"agent_id": agent["id"]},
+    )
+    assert ensure.status_code == 201, ensure.text
+    home_sid = ensure.json()["session_id"]
+    runner_token = "tok_bot_caller_secret"
+    conv_store.replace_runner_id(home_sid, token_bound_runner_id(runner_token))
+    bot_headers = {
+        **_OWNER_HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: home_sid,
+        RUNNER_TUNNEL_TOKEN_HEADER: runner_token,
+    }
+
+    for index in range(2):
+        session = _create_bot_session(conv_store, perm_store, title=f"Price {index}")
+        _append_turn(conv_store, session.id, goal=_PRICE_GOAL, tools=_PRICE_TOOLS)
+    generated = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/playbooks/generate",
+        headers=_OWNER_HEADERS,
+        json={},
+    )
+    assert generated.status_code == 200, generated.text
+    draft = generated.json()["drafts"][0]
+    draft_path = draft["path"]
+
+    active_path = "playbooks/active-caller-check.md"
+    put_active = await client.put(
+        f"/v1/bots/{PRIMARY_BOT_ID}/memory",
+        headers=_OWNER_HEADERS,
+        json={
+            "path": active_path,
+            "description": "Active workflow",
+            "content": draft["content"],
+            "kind": "playbook",
+            "status": "active",
+        },
+    )
+    assert put_active.status_code == 200, put_active.text
+
+    approve = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/playbooks/review",
+        headers=bot_headers,
+        json={"path": draft_path, "decision": "approve"},
+    )
+    assert approve.status_code == 403
+    share = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/playbooks/review",
+        headers=bot_headers,
+        json={
+            "path": active_path,
+            "decision": "share",
+            "shared_with_bot_ids": [],
+        },
+    )
+    assert share.status_code == 403
+    rollback = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/playbooks/review",
+        headers=bot_headers,
+        json={"path": active_path, "decision": "rollback"},
+    )
+    assert rollback.status_code == 403
+
+    bot_memory = await client.get(f"/v1/bots/{PRIMARY_BOT_ID}/memory", headers=bot_headers)
+    assert bot_memory.status_code == 200, bot_memory.text
+    memory_paths = {entry["path"] for entry in bot_memory.json()["entries"]}
+    assert draft_path not in memory_paths
+    assert active_path in memory_paths
+
+    bot_memory_path = await client.get(
+        f"/v1/bots/{PRIMARY_BOT_ID}/memory",
+        headers=bot_headers,
+        params={"path": draft_path},
+    )
+    assert bot_memory_path.status_code == 404
+
+    bot_playbooks = await client.get(f"/v1/bots/{PRIMARY_BOT_ID}/playbooks", headers=bot_headers)
+    assert bot_playbooks.status_code == 200, bot_playbooks.text
+    assert bot_playbooks.json()["drafts"] == []
+    assert draft_path not in {entry["path"] for entry in bot_playbooks.json()["playbooks"]}
+    assert active_path in {entry["path"] for entry in bot_playbooks.json()["playbooks"]}
+
+    owner_memory = await client.get(f"/v1/bots/{PRIMARY_BOT_ID}/memory", headers=_OWNER_HEADERS)
+    stored = _memory_by_path(owner_memory.json()["entries"])
+    assert stored[draft_path]["status"] == "staged"
