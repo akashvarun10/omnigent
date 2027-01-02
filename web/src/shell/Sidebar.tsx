@@ -141,6 +141,7 @@ import {
   PinOffIcon,
   PlusIcon,
   SearchIcon,
+  ServerIcon,
   Settings2Icon,
   ShareIcon,
   SmilePlusIcon,
@@ -803,6 +804,7 @@ function useActiveNavItem(): {
   isWorkflowsPage: boolean;
   isSpacePage: boolean;
   isUsagePage: boolean;
+  isMachinesPage: boolean;
   isBotsPage: boolean;
   activeBotRouteId: string | null;
   activeExtensionPageId: string | null;
@@ -832,6 +834,7 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  const isMachinesPage = !isExtensionRoute && leaf === "machines";
   const isBotsPage = !isExtensionRoute && (leaf === "bots" || segments.at(-2) === "bots");
   const activeBotRouteId = !isExtensionRoute && segments.at(-2) === "bots" && leaf ? leaf : null;
   // The Main page isn't New session, though it has no conversation id either.
@@ -854,6 +857,7 @@ function useActiveNavItem(): {
     !isWorkflowsPage &&
     !isSpacePage &&
     !isUsagePage &&
+    !isMachinesPage &&
     !isBotsPage &&
     !isMainSessionPage &&
     !isExtensionRoute;
@@ -874,6 +878,7 @@ function useActiveNavItem(): {
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isMachinesPage,
     isBotsPage,
     activeBotRouteId,
     activeExtensionPageId,
@@ -1343,6 +1348,7 @@ function SidebarImpl({
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isMachinesPage,
     isBotsPage,
     activeBotRouteId,
     activeExtensionPageId,
@@ -1481,6 +1487,7 @@ function SidebarImpl({
         ]
       : []),
     ...extensionNavEntries.map(({ id, label, icon, to }) => ({ id, label, icon, to })),
+    { id: "machines", label: "Machines", icon: ServerIcon, to: "/machines" },
     ...(usagePageEnabled
       ? [{ id: "usage", label: "Usage", icon: WalletIcon, to: navDestinations.usage.to }]
       : []),
@@ -2235,6 +2242,33 @@ function SidebarImpl({
                   onNavigate={onNavClick}
                   hidden={hiddenNavItems}
                 />
+                {isNavItemShown("machines") && (
+                  <PromotedNavItemMenu id="machines" to="/machines">
+                    <Button
+                      asChild
+                      variant="ghost"
+                      className={cn(
+                        SIDEBAR_ROW,
+                        "w-full justify-start border-0 font-normal mobile-touch-target",
+                        SIDEBAR_HOVER_HIGHLIGHT,
+                        isMachinesPage && SIDEBAR_ACTIVE_HIGHLIGHT,
+                      )}
+                      data-testid="machines-nav"
+                    >
+                      <Link to="/machines" onClick={onNavClick} componentId="sidebar.machines">
+                        <ServerIcon
+                          className={cn(
+                            "ui-icon",
+                            isMachinesPage
+                              ? "text-[var(--sidebar-active-foreground)]"
+                              : "text-muted-foreground",
+                          )}
+                        />
+                        Machines
+                      </Link>
+                    </Button>
+                  </PromotedNavItemMenu>
+                )}
                 {usagePageEnabled && isNavItemShown("usage") && (
                   <PromotedNavItemMenu id="usage" to={navDestinations.usage.to}>
                     <Button
