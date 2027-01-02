@@ -3131,3 +3131,150 @@ class SqlScheduledTaskShare(OmnigentBase):
             "scheduled_task_id",
         ),
     )
+
+
+# Largest stored (compressed) envelope for monitor definition/history payloads.
+MONITOR_MAX_STORED_BYTES = 16_383
+
+
+class SqlMonitor(OmnigentBase):
+    """A proactive monitor definition and its latest evaluation state."""
+
+    __tablename__ = "monitors"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_config: Mapped[dict[str, Any]] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=MONITOR_MAX_STORED_BYTES), nullable=False
+    )
+    extraction: Mapped[dict[str, Any]] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=MONITOR_MAX_STORED_BYTES), nullable=False
+    )
+    comparison: Mapped[str] = mapped_column(String(32), nullable=False)
+    threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    quiet_hours: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=MONITOR_MAX_STORED_BYTES), nullable=True
+    )
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    cooldown_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    delivery: Mapped[dict[str, Any]] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=MONITOR_MAX_STORED_BYTES), nullable=False
+    )
+    schedule_rrule: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    next_check_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    webhook_secret: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_check_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    last_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_value_text: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    last_successful_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    condition_active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    armed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    last_alerted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        Index("ix_monitors_user_created", "workspace_id", "user_id", "created_at", "id"),
+        Index("ix_monitors_state_schedule", "workspace_id", "state", "next_check_at", "id"),
+    )
+
+
+class SqlMonitorObservation(OmnigentBase):
+    """One normalized observation with source evidence and timestamp."""
+
+    __tablename__ = "monitor_observations"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    monitor_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    observed_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    value_text: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    evidence: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=MONITOR_MAX_STORED_BYTES), nullable=True
+    )
+    error: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    dedupe_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_monitor_observations_monitor_observed",
+            "workspace_id",
+            "monitor_id",
+            "observed_at",
+            "id",
+        ),
+        Index(
+            "uq_monitor_observations_monitor_dedupe",
+            "workspace_id",
+            "monitor_id",
+            "dedupe_key",
+            unique=True,
+        ),
+    )
+
+
+class SqlMonitorEvent(OmnigentBase):
+    """One transition or alert event for a monitor."""
+
+    __tablename__ = "monitor_events"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    monitor_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    event_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    observed_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    previous_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    new_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    summary: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    observation_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    delivery_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    delivered_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    deliver_after: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    inbox_item_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    delivery_error: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+
+    __table_args__ = (
+        Index(
+            "uq_monitor_events_monitor_event_key",
+            "workspace_id",
+            "monitor_id",
+            "event_key",
+            unique=True,
+        ),
+        Index(
+            "ix_monitor_events_monitor_observed",
+            "workspace_id",
+            "monitor_id",
+            "observed_at",
+            "id",
+        ),
+    )

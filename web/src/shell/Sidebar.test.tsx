@@ -2351,7 +2351,13 @@ describe("Sidebar Edit sidebar", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar(true, "/", undefined, WORKFLOWS_INFO);
     // With nothing hidden, every row shows and there's no More row.
-    for (const id of ["new-chat-button", "scheduled-tasks-nav", "workflows-nav", "inbox-button"])
+    for (const id of [
+      "new-chat-button",
+      "scheduled-tasks-nav",
+      "workflows-nav",
+      "inbox-button",
+      "machines-nav",
+    ])
       expect(within(primaryNav()).getByTestId(id)).toBeInTheDocument();
     expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
 
@@ -2366,6 +2372,7 @@ describe("Sidebar Edit sidebar", () => {
       ["Automations", "true"],
       ["Workflows", "true"],
       ["Inbox", "true"],
+      ["Machines", "true"],
     ]);
     fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
     expect(within(dialog).getByRole("switch", { name: "Inbox" })).toHaveAttribute(
