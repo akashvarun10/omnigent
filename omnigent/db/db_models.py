@@ -2760,6 +2760,7 @@ class SqlWorkflowShare(OmnigentBase):
 
 # Largest stored (compressed) value for a new column, per the database guide.
 INBOX_MAX_STORED_BYTES = 16_383
+APPROVAL_ACTION_MAX_STORED_BYTES = 16_383
 
 
 class SqlInboxItem(OmnigentBase):
@@ -2871,6 +2872,90 @@ class SqlInboxItem(OmnigentBase):
             "user_id",
             "dedupe_key",
             unique=True,
+        ),
+    )
+
+
+class SqlApprovalDecision(OmnigentBase):
+    """Durable decisions and execution outcomes for the Approval Center.
+
+    One row per ``(session_id, elicitation_id, payload_digest)``. The payload
+    digest binds the decision to the exact pending payload, so a changed
+    amount, recipient, command, or deletion list needs a fresh decision. The
+    unique constraint makes concurrent/replayed decisions collide atomically.
+    """
+
+    __tablename__ = "approval_decisions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    elicitation_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    comment: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    required_approver: Mapped[str] = mapped_column(String(32), nullable=False)
+    risk: Mapped[str] = mapped_column(String(32), nullable=False)
+    target: Mapped[dict[str, Any]] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=APPROVAL_ACTION_MAX_STORED_BYTES), nullable=False
+    )
+    execution_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    execution_result: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=APPROVAL_ACTION_MAX_STORED_BYTES), nullable=True
+    )
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('approve', 'deny', 'request_changes', 'cancel')",
+            name="ck_approval_decisions_decision",
+        ),
+        CheckConstraint(
+            "execution_status IN ('pending', 'succeeded', 'failed', 'disconnected')",
+            name="ck_approval_decisions_execution_status",
+        ),
+        CheckConstraint(
+            "workspace_id IS NULL OR typeof(workspace_id) = 'integer'",
+            name="ck_approval_decisions_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "created_at IS NULL OR typeof(created_at) = 'integer'",
+            name="ck_approval_decisions_created_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "updated_at IS NULL OR typeof(updated_at) = 'integer'",
+            name="ck_approval_decisions_updated_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(id AS BLOB)) = 16",
+            name="ck_approval_decisions_id_uuid",
+        ).ddl_if(callable_=_on_sqlite_family),
+        UniqueConstraint(
+            "workspace_id",
+            "session_id",
+            "elicitation_id",
+            "payload_digest",
+            name="uq_approval_decisions_action_digest",
+        ),
+        Index(
+            "ix_approval_decisions_session_elicitation",
+            "workspace_id",
+            "session_id",
+            "elicitation_id",
+            "created_at",
+        ),
+        Index(
+            "ix_approval_decisions_actor_created",
+            "workspace_id",
+            "actor",
+            "created_at",
         ),
     )
 

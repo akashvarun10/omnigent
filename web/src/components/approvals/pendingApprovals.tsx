@@ -1,12 +1,19 @@
 // Prompts waiting on the viewer across their sessions, and answering them: the Inbox's cards and
 // a space's pending-input popover share these, so an answer from either updates both at once.
 
-import { useEffect, useRef, useState } from "react";
-import { type QueryClient, useQueries, useQueryClient, type Query } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type QueryClient,
+  useQueries,
+  useQuery,
+  useQueryClient,
+  type Query,
+} from "@tanstack/react-query";
 
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
 import type { Conversation } from "@/hooks/useConversations";
 import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
+import { type ApprovalAction, decideApproval, listApprovals } from "@/lib/approvalsApi";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import { collectInboxItems, type InboxItem, type InboxSource } from "@/lib/inbox";
 import {
@@ -43,6 +50,35 @@ export function pendingSnapshotRefetchDelayMs(completedReads: number): number {
     PENDING_SNAPSHOT_FIRST_REFETCH_MS * 2 ** doublings,
     PENDING_SNAPSHOT_MAX_REFETCH_MS,
   );
+}
+
+export const APPROVAL_CENTER_QUERY_KEY = ["approval-center"] as const;
+
+/**
+ * Authorized Approval Center queue, keyed for matching against session snapshots.
+ * Polls only while a surface that can answer approvals is mounted.
+ */
+export function useApprovalCenterQueue(enabled: boolean) {
+  const query = useQuery({
+    queryKey: APPROVAL_CENTER_QUERY_KEY,
+    queryFn: ({ signal }) => listApprovals(signal),
+    enabled,
+    refetchInterval: enabled ? 5_000 : false,
+    staleTime: 1_000,
+  });
+  const byKey = useMemo(
+    () =>
+      new Map(
+        (query.data?.data ?? []).map((action) => [
+          `${action.session_id}:${action.elicitation_id}`,
+          action,
+        ]),
+      ),
+    [query.data],
+  );
+  const actionFor = (sessionId: string, elicitationId: string): ApprovalAction | undefined =>
+    byKey.get(`${sessionId}:${elicitationId}`);
+  return { query, queue: query.data, actionFor };
 }
 
 /** An optimistic verdict, mirroring the chat store's flip until the server drops the prompt. */
@@ -103,7 +139,14 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
  * Optimistically resolves prompts, rolling back failures and dropping verdicts a newer native
  * delivery attempt superseded when `snapshotVersionKey` changes.
  */
-export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: string) {
+export function useApprovalVerdicts(
+  items: InboxItem[],
+  snapshotVersionKey: string,
+  options: {
+    useDecisionApi?: boolean;
+    actionFor?: (item: InboxItem) => ApprovalAction | undefined;
+  } = {},
+) {
   const queryClient = useQueryClient();
   const [responded, setResponded] = useState<RespondedMap>({});
   // Verdicts the server didn't take, kept so their card can say so and offer Retry. Each records
@@ -170,6 +213,38 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       : null;
   };
 
+  const decisionFor = (
+    item: InboxItem,
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ): { decision: "approve" | "deny" | "request_changes"; comment?: string } | null => {
+    const approval = options.useDecisionApi ? options.actionFor?.(item) : undefined;
+    if (!approval || approval.status === "expired" || approval.expires_at * 1000 <= Date.now()) {
+      return null;
+    }
+    if (action === "accept" && content === undefined) {
+      return { decision: "approve" };
+    }
+    if (action === "decline" && content === undefined) {
+      return { decision: "deny" };
+    }
+    if (action === "decline" && content) {
+      const keys = Object.keys(content);
+      if (content.request_changes === true) {
+        return {
+          decision: "request_changes",
+          ...(typeof content.feedback === "string" && content.feedback.trim()
+            ? { comment: content.feedback.trim() }
+            : {}),
+        };
+      }
+      if (keys.length === 1 && keys[0] === "feedback" && typeof content.feedback === "string") {
+        return { decision: "deny", comment: content.feedback };
+      }
+    }
+    return null;
+  };
+
   const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
     return (elicitationId, action, content, meta) => {
       const attempt = item.elicitation.nativeDelivery?.attempt;
@@ -194,17 +269,27 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
         ),
         { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
       );
-      void approve(item.resolveSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      }).then(
+      const approval = options.useDecisionApi ? options.actionFor?.(item) : undefined;
+      const decision = decisionFor(item, action, content);
+      const submitPromise =
+        approval && decision
+          ? decideApproval(approval.session_id, approval.elicitation_id, {
+              ...decision,
+              expected_digest: approval.payload_digest,
+            })
+          : approve(item.resolveSessionId, elicitationId, {
+              action,
+              ...(content === undefined ? {} : { content }),
+              ...(meta === undefined ? {} : { _meta: meta }),
+            });
+      void submitPromise.then(
         () => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
           pendingSubmissions.current.delete(elicitationId);
           acknowledgeLocalElicitationResolution(elicitationId, holdToken);
           clearAskUserQuestionDraft(elicitationId);
           void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+          void queryClient.invalidateQueries({ queryKey: APPROVAL_CENTER_QUERY_KEY });
           // Read the session's prompts again: the answer may have been followed by a
           // re-ask that the list row has not caught up with yet.
           refetchPendingSnapshot(queryClient, item.row.id);
@@ -213,6 +298,7 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
           pendingSubmissions.current.delete(elicitationId);
           cancelLocalElicitationResolution(elicitationId, holdToken);
+          void queryClient.invalidateQueries({ queryKey: APPROVAL_CENTER_QUERY_KEY });
           // Back to pending with the verdict kept, so the card says it wasn't sent and offers Retry.
           setResponded((prev) => {
             if (prev[elicitationId] !== verdict) return prev;
@@ -279,9 +365,11 @@ export function PendingApprovalCard({
   className,
   readOnly = false,
   answerable,
+  approvalAction = null,
 }: {
   item: InboxItem;
   verdict: ApprovalVerdict | undefined;
+  approvalAction?: ApprovalAction | null;
   /** The verdict the server didn't take, if the last send failed. */
   sendFailure?: ApprovalSendFailure | null;
   onSubmit: SubmitApprovalFn;
@@ -325,6 +413,7 @@ export function PendingApprovalCard({
       rememberScope={item.elicitation.rememberScope}
       codexPersistModes={item.elicitation.codexPersistModes}
       agyPermission={item.elicitation.agyPermission}
+      approvalAction={approvalAction}
       onSubmit={onSubmit}
       requester={
         item.resolveSessionId !== item.row.id

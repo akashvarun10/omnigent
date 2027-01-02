@@ -918,6 +918,7 @@ def create_sessions_router(
     """
     router = APIRouter()
 
+    from omnigent.server.routes.approvals import register_approval_center_routes
     from omnigent.server.routes.sessions.routes_agent import register_agent_routes
     from omnigent.server.routes.sessions.routes_browser import register_browser_routes
     from omnigent.server.routes.sessions.routes_context import register_context_routes
@@ -1005,6 +1006,15 @@ def create_sessions_router(
     )
 
     register_elicitations_routes(
+        router,
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        runner_router=runner_router,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
+
+    register_approval_center_routes(
         router,
         conversation_store=conversation_store,
         agent_store=agent_store,

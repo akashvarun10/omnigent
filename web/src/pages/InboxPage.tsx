@@ -45,7 +45,7 @@ import { useDocumentTitle } from "@/lib/documentTitle";
 import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { approvalCenterAvailable, isFeatureEnabled } from "@/lib/capabilities";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
@@ -64,6 +64,7 @@ import {
 } from "lucide-react";
 import {
   PendingApprovalCard,
+  useApprovalCenterQueue,
   useApprovalVerdicts,
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
@@ -221,6 +222,8 @@ export function InboxPage() {
   const navigate = useNavigate();
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
+  const approvalCenterEnabled = approvalCenterAvailable(serverInfo);
+  const { actionFor: approvalActionFor } = useApprovalCenterQueue(approvalCenterEnabled);
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
   const {
     available: advisorAvailable,
@@ -507,7 +510,10 @@ export function InboxPage() {
     : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey, {
+    useDecisionApi: approvalCenterEnabled,
+    actionFor: (item) => approvalActionFor(item.resolveSessionId, item.elicitation.elicitationId),
+  });
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -831,6 +837,9 @@ export function InboxPage() {
     if (entry.kind === "approval") {
       const { item } = entry;
       const verdict = verdictFor(item);
+      const approvalAction = approvalCenterEnabled
+        ? approvalActionFor(item.resolveSessionId, item.elicitation.elicitationId)
+        : undefined;
       const access = approvalAccessById.get(item.elicitation.elicitationId);
       const structurallyReadOnly = access?.structurallyReadOnly ?? true;
       const answerable = access?.answerable ?? false;
@@ -846,10 +855,14 @@ export function InboxPage() {
           kindLabel={item.elicitation.askUserQuestion ? "Question" : "Approval needed"}
           title={title}
           preview={
-            approvalActionSummary(item.elicitation) ??
-            (item.elicitation.message ? (
-              <ElicitationMessage message={item.elicitation.message} />
-            ) : undefined)
+            approvalAction
+              ? (approvalAction.target.summary ??
+                approvalAction.message ??
+                approvalAction.target.kind)
+              : (approvalActionSummary(item.elicitation) ??
+                (item.elicitation.message ? (
+                  <ElicitationMessage message={item.elicitation.message} />
+                ) : undefined))
           }
           at={entry.at}
           unread={false}
@@ -861,6 +874,7 @@ export function InboxPage() {
             item={item}
             verdict={verdict}
             sendFailure={failureFor(item)}
+            approvalAction={approvalAction}
             onSubmit={structurallyReadOnly || !answerable ? () => {} : makeSubmit(item)}
             readOnly={structurallyReadOnly}
             answerable={answerable}
