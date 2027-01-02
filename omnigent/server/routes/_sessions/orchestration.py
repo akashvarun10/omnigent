@@ -2492,6 +2492,7 @@ def _accumulate_session_usage(
     # gains a (misleading $0.00) cost key.
     cost_delta = 0.0
     priced = False
+    used_provider_cost = False
     # Prefer an authoritative harness-reported cost over the catalog estimate.
     provider_cost = usage_obj.get("cost_usd")
     usage_model = usage_obj.get("model")
@@ -2515,6 +2516,7 @@ def _accumulate_session_usage(
         ):
             cost_delta = float(provider_cost)
             priced = True
+            used_provider_cost = True
         else:
             from omnigent.llms.context_window import (
                 compute_llm_cost,
@@ -2590,6 +2592,30 @@ def _accumulate_session_usage(
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
+    # Per-bot budget ledger: dedupe by provider response id when available.
+    from omnigent.server.bot_budgets import record_conversation_usage
+
+    provider_request_id = None
+    for key in ("provider_request_id",):
+        raw_request_id = resp_obj.get(key)
+        if isinstance(raw_request_id, str) and raw_request_id:
+            provider_request_id = raw_request_id
+            break
+    if provider_request_id is None:
+        raw_response_id = resp_obj.get("id")
+        if isinstance(raw_response_id, str) and raw_response_id:
+            provider_request_id = raw_response_id
+    usage_tokens = total_tokens or (
+        input_tokens + output_tokens + cache_read_input_tokens + cache_creation_input_tokens
+    )
+    record_conversation_usage(
+        conversation_store,
+        conv,
+        cost_usd=cost_delta if priced else None,
+        tokens=usage_tokens,
+        value_kind=("billed" if used_provider_cost else ("estimated" if priced else "unknown")),
+        provider_request_id=provider_request_id,
+    )
     return _priced_cost_for_display(new_current)
 
 
@@ -2837,6 +2863,7 @@ def _persist_native_cumulative_usage(
         if needs_model
         else None
     )
+    pricing_applied = False
     if cost is not None:
         # Monotonic: a reported total below the persisted one is ignored.
         current["total_cost_usd"] = max(old_cost, float(cost))
@@ -2867,6 +2894,7 @@ def _persist_native_cumulative_usage(
                 # also client-SET, so a lowered token report can't drop the
                 # priced cost below the persisted figure.
                 current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                pricing_applied = True
 
     # ADD this report's growth (new - old) to the active model, not the whole
     # cumulative total, so per-model buckets sum to the flat total across model
@@ -2924,6 +2952,46 @@ def _persist_native_cumulative_usage(
     _set_usage_and_record_daily_cost(
         session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
     )
+    # Per-bot budget ledger for native cumulative reports: charge only this
+    # report's growth, with a deterministic receipt key so replays dedupe.
+    from omnigent.server.bot_budgets import record_conversation_usage
+
+    def _token_total(bucket: Mapping[str, Any]) -> int:
+        total = int(bucket.get("total_tokens", 0) or 0)
+        if total > 0:
+            return total
+        return sum(
+            int(bucket.get(key, 0) or 0)
+            for key in (
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            )
+        )
+
+    old_total_tokens = _token_total(old_tokens)
+    new_total_tokens = _token_total(current)
+    token_delta = max(0, new_total_tokens - old_total_tokens)
+    cost_delta = max(0.0, new_cost - old_cost)
+    if cost_delta > 0 or token_delta > 0:
+        raw_provider_request_id = data.get("provider_request_id")
+        provider_request_id = (
+            str(raw_provider_request_id)
+            if isinstance(raw_provider_request_id, str) and raw_provider_request_id
+            else f"native:{session_id}:{new_total_tokens}:{new_cost:.8f}"
+        )
+        value_kind = (
+            "billed" if cost is not None else ("estimated" if pricing_applied else "unknown")
+        )
+        record_conversation_usage(
+            conversation_store,
+            conv,
+            cost_usd=cost_delta if (cost is not None or pricing_applied) else None,
+            tokens=token_delta,
+            value_kind=value_kind,
+            provider_request_id=provider_request_id,
+        )
     return _priced_cost_for_display(current)
 
 

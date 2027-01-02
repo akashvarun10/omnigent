@@ -22,6 +22,7 @@ from starlette.datastructures import Headers
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ConversationItem, MessageData
+from omnigent.entities.bot_budget import BotBudgetConfig
 from omnigent.entities.scheduled_task import MAX_SCHEDULED_TASK_POLICIES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness
@@ -140,6 +141,7 @@ class BotCreateRequest(BaseModel):
     linked_project_ids: list[str] = Field(default_factory=list, max_length=MAX_LINKED_PROJECT_IDS)
     allowed_peer_bot_ids: list[str] | None = None
     max_hop_depth: int = Field(default=MAX_BOT_HOP_DEPTH, ge=0, le=10)
+    budget: BotBudgetConfig | None = None
     use_shared_profile: bool | None = None
     playbook_write_approval: bool | None = None
 
@@ -181,6 +183,7 @@ class BotUpdateRequest(BaseModel):
     playbook_write_approval: bool | None = None
     dream_enabled: bool | None = None
     hindsight_recall_mode: HindsightRecallMode | None = None
+    budget: BotBudgetConfig | None = None
     sync_active_session: bool = True
 
 
@@ -250,6 +253,10 @@ class BotMessageRequest(BaseModel):
     context_mode: Literal["none", "status", "transcript"] | None = "none"
     isolated_worktree: bool = False
     create_topic_thread: bool = False
+    estimated_cost_usd: float = Field(default=0.0, ge=0)
+    estimated_tokens: int = Field(default=0, ge=0)
+    current_model: str | None = Field(default=None, max_length=128)
+    candidate_models: list[str] | None = None
 
 
 class BotHandoffSessionRequest(BaseModel):
@@ -272,6 +279,10 @@ class BotHandoffSessionRequest(BaseModel):
     host_id: str | None = None
     workspace: str | None = None
     send_immediately: bool = False
+    estimated_cost_usd: float = Field(default=0.0, ge=0)
+    estimated_tokens: int = Field(default=0, ge=0)
+    current_model: str | None = Field(default=None, max_length=128)
+    candidate_models: list[str] | None = None
 
 
 class BotMemoryWriteRequest(BaseModel):
@@ -1114,6 +1125,50 @@ def create_bots_router(
         updated_bot = await asyncio.to_thread(bot_store.update_bot, user_id, bot.id, **updates)
         return updated_bot, session_resp.id, True
 
+    async def _enforce_budget_before_dispatch(
+        user_id: str | None,
+        bot: BotRecord,
+        session_id: str | None,
+        *,
+        estimated_cost_usd: float = 0.0,
+        estimated_tokens: int = 0,
+        current_model: str | None = None,
+        candidate_models: list[str] | None = None,
+    ) -> str | None:
+        from omnigent.server.bot_budgets import (
+            dispatch_budget_check,
+            format_budget_block_message,
+        )
+
+        decision = await asyncio.to_thread(
+            dispatch_budget_check,
+            conversation_store,
+            user_id=user_id,
+            bot_id=bot.id,
+            session_id=session_id,
+            estimated_cost_usd=estimated_cost_usd,
+            estimated_tokens=estimated_tokens,
+            current_model=current_model or bot.default_model,
+            harness=bot.default_harness,
+            candidate_models=candidate_models,
+        )
+        if decision is None:
+            return None
+        if not decision.allowed:
+            raise OmnigentError(
+                format_budget_block_message(decision), code=ErrorCode.BUDGET_EXCEEDED
+            )
+        return decision.reservation_id
+
+    async def _release_budget_reservation(user_id: str | None, reservation_id: str | None) -> None:
+        if not reservation_id:
+            return
+        from omnigent.server.bot_budgets import open_bot_budget_store
+
+        store = open_bot_budget_store(conversation_store)
+        if store is not None:
+            await asyncio.to_thread(store.release_reservation, user_id, reservation_id)
+
     async def _dispatch_bot_envelope(
         request: Request,
         user_id: str | None,
@@ -1257,6 +1312,7 @@ def create_bots_router(
             playbook_write_approval=(
                 True if body.playbook_write_approval is None else body.playbook_write_approval
             ),
+            budget=body.budget,
             created_by_bot_id=created_by_bot_id,
         )
         return _serialize_bot_summary(bot, None, [])
@@ -1513,6 +1569,12 @@ def create_bots_router(
             updates["linked_project_ids"] = await asyncio.to_thread(
                 _validate_linked_projects, user_id, body.linked_project_ids
             )
+        if "budget" in fields_set and body.budget is not None:
+            if request_from_agent(request):
+                raise OmnigentError(
+                    "Only a person can change bot budgets", code=ErrorCode.FORBIDDEN
+                )
+            updates["budget"] = body.budget
 
         updated = await asyncio.to_thread(bot_store.update_bot, user_id, existing.id, **updates)
 
@@ -2054,6 +2116,15 @@ def create_bots_router(
             handoff_context=handoff_context,
         )
 
+        reservation_id = await _enforce_budget_before_dispatch(
+            user_id,
+            updated_target,
+            target_session_id,
+            estimated_cost_usd=body.estimated_cost_usd,
+            estimated_tokens=body.estimated_tokens,
+            current_model=body.current_model,
+            candidate_models=body.candidate_models,
+        )
         delivered, failure_reason = await _dispatch_bot_envelope(
             request,
             user_id,
@@ -2061,6 +2132,8 @@ def create_bots_router(
             envelope,
             exchange_id=exchange_id,
         )
+        if not delivered:
+            await _release_budget_reservation(user_id, reservation_id)
         status: Literal["delivered", "runner_unavailable"] = (
             "delivered" if delivered else "runner_unavailable"
         )
@@ -2169,10 +2242,22 @@ def create_bots_router(
             # Existing API clients omit the flag and expect immediate dispatch.
             send = "send_immediately" not in body.model_fields_set or body.send_immediately
             delivered, failure_reason = False, None
+            reservation_id: str | None = None
             if send:
+                reservation_id = await _enforce_budget_before_dispatch(
+                    user_id,
+                    updated_bot,
+                    target_session_id,
+                    estimated_cost_usd=body.estimated_cost_usd,
+                    estimated_tokens=body.estimated_tokens,
+                    current_model=body.current_model,
+                    candidate_models=body.candidate_models,
+                )
                 delivered, failure_reason = await _dispatch_bot_envelope(
                     request, user_id, target_session_id, envelope, exchange_id=exchange_id
                 )
+                if not delivered:
+                    await _release_budget_reservation(user_id, reservation_id)
             status: Literal["queued", "delivered", "runner_unavailable"] = (
                 "queued" if not send else "delivered" if delivered else "runner_unavailable"
             )

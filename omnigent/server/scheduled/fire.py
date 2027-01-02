@@ -230,7 +230,9 @@ from omnigent.server.session_mcp_selection import (
     session_mcp_label_keys,
 )
 from omnigent.server.workflows import workflows_enabled
+from omnigent.stores.bot_store import PRIMARY_BOT_ID
 from omnigent.stores.conversation_store import (
+    BOT_ID_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -1358,10 +1360,20 @@ async def _run_fire_for_task(
     )
 
     await recorder.check()
+    budget_decision, budget_block = await _check_scheduled_bot_budget(deps, task, conv, conv.id)
+    if budget_block is not None:
+        await recorder.finish(
+            "failed",
+            conversation_id=conv.id,
+            error=budget_block,
+            error_code="budget_exceeded",
+        )
+        return
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
         await dispatch(conv, effective)
     except Exception as exc:
+        await _release_scheduled_bot_budget(deps, task, budget_decision)
         # The session + grant are already persisted and owner-visible, so a
         # launch/dispatch failure still records a run — just a failed one.
         _logger.exception(
@@ -1757,6 +1769,15 @@ async def _continue_session(
         app_state=deps.app_state,
         host_registry=deps.host_registry,
     )
+    budget_decision, budget_block = await _check_scheduled_bot_budget(deps, task, conv, session_id)
+    if budget_block is not None:
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error=budget_block,
+            error_code="budget_exceeded",
+        )
+        return
     progress = _PromptSendProgress(recorder.dispatching)
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records
@@ -1778,7 +1799,9 @@ async def _continue_session(
     except BaseException as exc:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
+            await _release_scheduled_bot_budget(deps, task, budget_decision)
             raise
+        await _release_scheduled_bot_budget(deps, task, budget_decision)
         if _is_unreachable_session(exc):
             _logger.warning(
                 "scheduled fire: continued session %s is unreachable for task %s: %s",
@@ -3293,6 +3316,50 @@ async def _copy_source_session_for_run(
             await _discard_session(deps, conv)
             raise
     return conv
+
+
+async def _check_scheduled_bot_budget(
+    deps: FireDeps,
+    task: ScheduledTask,
+    conv: Conversation,
+    session_id: str,
+):
+    """Check/reserve the bot budget before a scheduled run dispatches."""
+    from omnigent.server.bot_budgets import (
+        dispatch_budget_check,
+        format_budget_block_message,
+    )
+
+    labels = conv.labels or {}
+    bot_id = labels.get(BOT_ID_LABEL_KEY) or PRIMARY_BOT_ID
+    decision = await asyncio.to_thread(
+        dispatch_budget_check,
+        deps.conversation_store,
+        user_id=task.user_id,
+        bot_id=bot_id,
+        session_id=session_id,
+        task_id=task.id,
+        parent_run_id=getattr(conv, "parent_conversation_id", None)
+        or getattr(conv, "root_conversation_id", None),
+        current_model=task.model_override or getattr(conv, "model_override", None),
+        harness=getattr(conv, "harness_override", None),
+    )
+    if decision is not None and not decision.allowed:
+        return decision, format_budget_block_message(decision)
+    return decision, None
+
+
+async def _release_scheduled_bot_budget(
+    deps: FireDeps, task: ScheduledTask, decision: object
+) -> None:
+    reservation_id = getattr(decision, "reservation_id", None)
+    if not reservation_id:
+        return
+    from omnigent.server.bot_budgets import open_bot_budget_store
+
+    store = open_bot_budget_store(deps.conversation_store)
+    if store is not None:
+        await asyncio.to_thread(store.release_reservation, task.user_id, str(reservation_id))
 
 
 _COST_BUDGET_HANDLER = "omnigent.policies.builtins.cost.cost_budget"
