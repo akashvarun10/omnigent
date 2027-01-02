@@ -21,6 +21,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.messaging.identity import is_memory_isolated_session
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
@@ -229,9 +230,14 @@ def create_memory_router(
                     "Memory tool calls need session permissions on this server",
                     code=ErrorCode.FORBIDDEN,
                 )
-            require_private_bound_source(
+            source = require_private_bound_source(
                 request, user_id, conversation_store, permission_store, owner_private=True
             )
+            if is_memory_isolated_session(source.labels):
+                raise OmnigentError(
+                    "Long-term memory is unavailable in isolated sessions",
+                    code=ErrorCode.FORBIDDEN,
+                )
         if check_preference and user_settings_store is not None:
             if not user_settings_store.get_managed_memory_enabled(user_id=user_id):
                 raise OmnigentError(
