@@ -25,6 +25,7 @@ import {
   refreshBotSnapshot,
   reviewBotPlaybook,
   setBotSessionNoMemory,
+  suggestBotPlaybooks,
   switchBotRuntime,
   triggerBotDream,
   undoBotDreamRun,
@@ -44,6 +45,7 @@ import {
   type MessageBotPayload,
   type PatchBotMemoryPayload,
   type PutBotMemoryPayload,
+  type ReviewBotPlaybookPayload,
   type PutCuratedMemoryPayload,
   type SwitchBotRuntimePayload,
   type UpdateBotPayload,
@@ -342,12 +344,39 @@ export function useReviewBotPlaybook() {
       botId,
       path,
       decision,
+      content,
+      description,
+      version,
+      shared_with_bot_ids,
+    }: { botId: string } & ReviewBotPlaybookPayload) =>
+      reviewBotPlaybook(botId, {
+        path,
+        decision,
+        content,
+        description,
+        version,
+        shared_with_bot_ids,
+      }),
+    onSuccess: (_entry, { botId }) => {
+      void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+    },
+  });
+}
+
+export function useSuggestBotPlaybooks() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      botId,
+      session_ids,
+      min_runs,
     }: {
       botId: string;
-      path: string;
-      decision: "approve" | "reject" | "restore";
-    }) => reviewBotPlaybook(botId, { path, decision }),
-    onSuccess: (_entry, { botId }) => {
+      session_ids?: string[];
+      min_runs?: number;
+    }) => suggestBotPlaybooks(botId, { session_ids, min_runs }),
+    onSuccess: (_result, { botId }) => {
       void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
     },
