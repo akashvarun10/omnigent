@@ -259,7 +259,7 @@ def _public_connection(
         else:
             status = "not_installed"
             remedy = "Review permissions and install the plugin."
-        if status == "ready" and not enabled_for_bot:
+        if status == "ready" and not enabled_for_bot and binding is not None:
             status = "disabled" if installed_on_host else status
             remedy = remedy or "Enable this plugin for this bot."
     public = public_catalog_item(item, harness=harness)
@@ -692,6 +692,21 @@ def create_plugin_hub_router(
             raise HTTPException(
                 status_code=404, detail="Install the plugin for this bot before toggling it."
             )
+        host_result = await _send_action(
+            conn=conn,
+            action="enable" if enabled else "disable",
+            harness=runtime,
+            plugin_id=item.id,
+            bot_id=bot.id,
+            connection_id=binding.connection_id,
+            auth_ref=binding.auth_ref,
+        )
+        if host_result.get("status") != "ok":
+            code = 403 if host_result.get("status") == "forbidden" else 502
+            raise HTTPException(
+                status_code=code,
+                detail=str(host_result.get("error") or "host plugin activation failed"),
+            )
         updated = await asyncio.to_thread(
             plugin_hub_store.set_enabled,
             user_id,
@@ -703,14 +718,27 @@ def create_plugin_hub_router(
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Install the plugin for this bot first.")
-        health = await _health_for(
-            conn=conn,
-            bot=bot,
-            harness=runtime,
-            item=item,
-            binding=updated,
-            refresh=False,
-        )
+        host_health = host_result.get("health")
+        if isinstance(host_health, dict):
+            health = {str(key): value for key, value in host_health.items()}
+            cache.set(
+                conn=conn,
+                bot_id=bot.id,
+                harness=runtime,
+                plugin_id=item.id,
+                connection_id=binding.connection_id,
+                auth_ref=binding.auth_ref,
+                health=health,
+            )
+        else:
+            health = await _health_for(
+                conn=conn,
+                bot=bot,
+                harness=runtime,
+                item=item,
+                binding=updated,
+                refresh=True,
+            )
         row = _public_connection(
             item,
             harness=runtime,

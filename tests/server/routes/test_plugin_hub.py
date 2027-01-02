@@ -590,3 +590,71 @@ def test_plugin_hub_frames_round_trip_and_drop_secrets() -> None:
     assert "secret" not in json.dumps(result.result)
     assert "synthetic-secret" not in json.dumps(result.result)
     assert result.result["health"]["auth"]["ref"] == "env:X"
+
+
+async def test_enable_disable_updates_host_bot_activation(plugin_hub_app) -> None:
+    app, registry, _bots, store, _cache, bot_ids = plugin_hub_app
+    host = FakeHost(_register(registry, CAP_PLUGIN_HUB), {})
+    async with _client(app) as client:
+        task = asyncio.create_task(
+            client.post(
+                f"/v1/bots/{bot_ids['alpha']}/plugins/review-toolkit/install",
+                json={
+                    "host_id": _HOST_ID,
+                    "harness": "claude",
+                    "auth_ref": "env:PLUGIN_HUB_TEST_TOKEN",
+                    "confirm_permissions": True,
+                },
+                headers={"x-test-user": "owner"},
+            )
+        )
+        installed = await _drive(task, host)
+        assert installed.status_code == 200
+        original = FakeHost.respond
+
+        def respond_with_activation(frame: HostPluginHubFrame) -> HostPluginHubResultFrame:
+            if frame.action in ("enable", "disable"):
+                host.frames.append(frame)  # type: ignore[union-attr]
+                enabled = frame.action == "enable"
+                return HostPluginHubResultFrame(
+                    frame.request_id,
+                    "ok",
+                    result={
+                        "status": "ok",
+                        "health": {
+                            **host._health(),
+                            "enabled": enabled,
+                            "status": "ready" if enabled else "disabled",
+                        },
+                    },
+                )
+            return original(host, frame)
+
+        host.respond = respond_with_activation  # type: ignore[method-assign]
+        task = asyncio.create_task(
+            client.post(
+                f"/v1/bots/{bot_ids['alpha']}/plugins/review-toolkit/disable",
+                json={"host_id": _HOST_ID, "harness": "claude"},
+                headers={"x-test-user": "owner"},
+            )
+        )
+        disabled = await _drive(task, host)
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["plugin"]["enabled_for_bot"] is False
+        assert disabled.json()["plugin"]["status"] == "disabled"
+        frame = host.frames[-1]
+        assert (frame.action, frame.bot_id) == ("disable", bot_ids["alpha"])
+        assert frame.connection_id == installed.json()["plugin"]["connection_id"]
+        assert store.list_connections("owner", bot_ids["alpha"])[0].enabled_for_bot is False
+
+        task = asyncio.create_task(
+            client.post(
+                f"/v1/bots/{bot_ids['alpha']}/plugins/review-toolkit/enable",
+                json={"host_id": _HOST_ID, "harness": "claude"},
+                headers={"x-test-user": "owner"},
+            )
+        )
+        enabled = await _drive(task, host)
+        assert enabled.status_code == 200, enabled.text
+        assert enabled.json()["plugin"]["enabled_for_bot"] is True
+        assert host.frames[-1].action == "enable"
