@@ -8,6 +8,7 @@ import {
   RefreshCwIcon,
   SearchIcon,
   SendIcon,
+  SparklesIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
@@ -49,6 +50,7 @@ import {
   useRecallBotMemory,
   useRefreshBotSnapshot,
   useReviewBotPlaybook,
+  useSuggestBotPlaybooks,
   useTriggerBotDream,
   useUndoBotDreamRun,
   useUndoBotMemory,
@@ -145,10 +147,7 @@ export function BotInspectorPanel({
   const dreamEnabled = bot.dream_enabled ?? true;
   const hindsightRecallMode: BotHindsightRecallMode = bot.hindsight_recall_mode ?? "off";
 
-  const topicEntries = useMemo(
-    () => memory.filter((entry) => entry.kind !== "playbook"),
-    [memory],
-  );
+  const topicEntries = useMemo(() => memory.filter((entry) => entry.kind !== "playbook"), [memory]);
   const playbookEntries = useMemo(
     () =>
       memory
@@ -193,6 +192,7 @@ export function BotInspectorPanel({
   const [undoingDreamRunId, setUndoingDreamRunId] = useState<string | null>(null);
   const recallMutation = useRecallBotMemory();
   const reviewPlaybookMutation = useReviewBotPlaybook();
+  const suggestPlaybookMutation = useSuggestBotPlaybooks();
   const pinMemoryMutation = usePinBotMemory();
   const undoMemoryMutation = useUndoBotMemory();
 
@@ -461,7 +461,9 @@ export function BotInspectorPanel({
         checked ? "Shared profile enabled for this bot" : "Shared profile disabled for this bot",
       );
     } catch (err) {
-      setProfileError(err instanceof Error ? err.message : "Could not update shared profile setting.");
+      setProfileError(
+        err instanceof Error ? err.message : "Could not update shared profile setting.",
+      );
     }
   }
 
@@ -1215,6 +1217,48 @@ export function BotInspectorPanel({
 
           {memorySubTab === "playbooks" && (
             <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2 rounded-lg border border-border bg-card/40 px-3 py-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <SparklesIcon aria-hidden="true" className="size-3.5 text-brand-accent" />
+                      <span>Draft skills from repeated runs</span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
+                      Groups successful runs by goal and tool sequence, redacts secrets, and stages
+                      a draft for your review.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    loading={suggestPlaybookMutation.isPending}
+                    onClick={() => {
+                      void suggestPlaybookMutation
+                        .mutateAsync({ botId: bot.id })
+                        .then((result) =>
+                          toast.success(
+                            result.drafts.length > 0
+                              ? `Staged ${result.drafts.length} draft skill${
+                                  result.drafts.length === 1 ? "" : "s"
+                                }.`
+                              : "No repeated successful runs found yet.",
+                          ),
+                        )
+                        .catch((err: unknown) =>
+                          toast.error(
+                            err instanceof Error ? err.message : "Could not suggest playbooks.",
+                          ),
+                        );
+                    }}
+                    data-testid="bot-playbook-suggest"
+                    className="shrink-0"
+                  >
+                    Suggest from runs
+                  </Button>
+                </div>
+              </div>
               <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border bg-card/40 px-3 py-2 text-xs">
                 <Checkbox
                   checked={playbookWriteApproval}
@@ -1230,14 +1274,18 @@ export function BotInspectorPanel({
                         ),
                       )
                       .catch((err: unknown) =>
-                        toast.error(err instanceof Error ? err.message : "Failed to update setting."),
+                        toast.error(
+                          err instanceof Error ? err.message : "Failed to update setting.",
+                        ),
                       );
                   }}
                   data-testid="bot-playbook-approval-toggle"
                   className="mt-0.5"
                 />
                 <span className="flex flex-col gap-0.5">
-                  <span className="font-medium text-foreground">Require approval for bot playbooks</span>
+                  <span className="font-medium text-foreground">
+                    Require approval for bot playbooks
+                  </span>
                   <span className="text-[11px] text-muted-foreground">
                     Staged playbooks stay out of {bot.name}&apos;s prompt until approved.
                   </span>
@@ -1254,6 +1302,7 @@ export function BotInspectorPanel({
                     <BotPlaybookReviewCard
                       key={entry.path}
                       entry={entry}
+                      allBots={rosterBots}
                       busy={
                         reviewPlaybookMutation.isPending ||
                         pinMemoryMutation.isPending ||
@@ -1270,10 +1319,45 @@ export function BotInspectorPanel({
                       }}
                       onReject={(item) => {
                         void reviewPlaybookMutation
-                          .mutateAsync({ botId: bot.id, path: item.path, decision: "reject" })
-                          .then(() => toast.success(`Archived ${item.path}`))
+                          .mutateAsync({ botId: bot.id, path: item.path, decision: "dismiss" })
+                          .then(() => toast.success(`Dismissed ${item.path}`))
                           .catch((err: unknown) =>
-                            toast.error(err instanceof Error ? err.message : "Reject failed."),
+                            toast.error(err instanceof Error ? err.message : "Dismiss failed."),
+                          );
+                      }}
+                      onEdit={(item, content, description) => {
+                        void reviewPlaybookMutation
+                          .mutateAsync({
+                            botId: bot.id,
+                            path: item.path,
+                            decision: "edit",
+                            content,
+                            description,
+                          })
+                          .then(() => toast.success(`Updated ${item.path}`))
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Edit failed."),
+                          );
+                      }}
+                      onRollback={(item) => {
+                        void reviewPlaybookMutation
+                          .mutateAsync({ botId: bot.id, path: item.path, decision: "rollback" })
+                          .then(() => toast.success(`Rolled back ${item.path}`))
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Rollback failed."),
+                          );
+                      }}
+                      onShare={(item, targetBotIds) => {
+                        void reviewPlaybookMutation
+                          .mutateAsync({
+                            botId: bot.id,
+                            path: item.path,
+                            decision: "share",
+                            shared_with_bot_ids: targetBotIds,
+                          })
+                          .then(() => toast.success(`Updated sharing for ${item.path}`))
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : "Sharing failed."),
                           );
                       }}
                       onRestore={(item) => {
@@ -1335,7 +1419,9 @@ export function BotInspectorPanel({
                       toast.success("Playbook saved.");
                     })
                     .catch((err: unknown) =>
-                      setPlaybookError(err instanceof Error ? err.message : "Failed to save playbook."),
+                      setPlaybookError(
+                        err instanceof Error ? err.message : "Failed to save playbook.",
+                      ),
                     );
                 }}
                 className="flex flex-col gap-2 rounded-lg border border-border bg-card/60 p-3"
@@ -1493,9 +1579,7 @@ export function BotInspectorPanel({
                   {recallResult.searched_session_count === 1 ? "" : "s"}
                 </p>
                 {recallResult.matches.length === 0 ? (
-                  <p className="text-[11px] text-muted-foreground">
-                    No matching snippets found.
-                  </p>
+                  <p className="text-[11px] text-muted-foreground">No matching snippets found.</p>
                 ) : (
                   <ul className="flex flex-col gap-1.5">
                     {recallResult.matches.map((hit) => (
@@ -1559,8 +1643,7 @@ export function BotInspectorPanel({
                   total_runs: dreamRunsQuery.data?.length ?? 0,
                   total_mutations:
                     dreamRunsQuery.data?.reduce((acc, r) => acc + r.mutations.length, 0) ?? 0,
-                  total_undos:
-                    dreamRunsQuery.data?.filter((r) => r.undone_at !== null).length ?? 0,
+                  total_undos: dreamRunsQuery.data?.filter((r) => r.undone_at !== null).length ?? 0,
                   last_run_at: dreamRunsQuery.data?.[0]?.finished_at ?? null,
                 },
                 provider: {
@@ -1580,9 +1663,7 @@ export function BotInspectorPanel({
                 .mutateAsync({ botId: bot.id, payload: { hindsight_recall_mode: mode } })
                 .then(() => toast.success(`Hindsight recall mode set to ${mode}.`))
                 .catch((err: unknown) =>
-                  toast.error(
-                    err instanceof Error ? err.message : "Could not update recall mode.",
-                  ),
+                  toast.error(err instanceof Error ? err.message : "Could not update recall mode."),
                 );
             }}
             onExport={(format) => {
@@ -1627,8 +1708,7 @@ export function BotInspectorPanel({
               void importMemoryMutation
                 .mutateAsync({ botId: bot.id, bundle })
                 .then((res) => {
-                  const total =
-                    res.imported_core + res.imported_profile + res.imported_entries;
+                  const total = res.imported_core + res.imported_profile + res.imported_entries;
                   const skippedSuffix =
                     res.skipped.length > 0 ? ` (${res.skipped.length} skipped by guard)` : "";
                   toast.success(`Imported ${total} item(s)${skippedSuffix}.`);
