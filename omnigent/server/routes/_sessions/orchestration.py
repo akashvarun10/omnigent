@@ -13927,6 +13927,13 @@ async def _evaluate_tool_call_policy(
             "function_call event with evaluate_policy requires a non-empty 'name' field in data",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.stores.conversation_store import HANDOFF_TOOL_FREE_LABEL_KEY
+
+    if (conv.labels or {}).get(HANDOFF_TOOL_FREE_LABEL_KEY) == "1":
+        return {
+            "verdict": "deny",
+            "reason": "Verified handoff verification turns are tool-free.",
+        }
     arguments_str = body.data.get("arguments", "{}")
 
     # Resolve agent spec + build engine off the event loop (blocking
@@ -17861,6 +17868,14 @@ async def _handle_mcp_tools_call(
     if conv is None or conv.agent_id is None:
         return _mcp_error_response(
             rpc_id, -32000, f"Session not found or has no agent: {session_id!r}"
+        )
+    from omnigent.stores.conversation_store import HANDOFF_TOOL_FREE_LABEL_KEY
+
+    if (conv.labels or {}).get(HANDOFF_TOOL_FREE_LABEL_KEY) == "1":
+        return _mcp_error_response(
+            rpc_id,
+            -32000,
+            "Denied: Verified handoff verification turns are tool-free.",
         )
 
     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)

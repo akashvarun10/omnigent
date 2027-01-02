@@ -78,8 +78,9 @@ from omnigent.server.session_handoff import (
     compare_receiver_summary,
     compute_source_revision,
     extract_item_text,
-    extract_receiver_summary,
     extract_structured_transfer,
+    find_attempt_receiver_summary,
+    harness_enforces_tool_free_verification,
     render_verified_transfer_prompt,
 )
 from omnigent.server.session_orchestration import require_private_bound_source
@@ -108,6 +109,7 @@ from omnigent.stores.conversation_store import (
     HANDOFF_SOURCE_HARNESS_LABEL_KEY,
     HANDOFF_SOURCE_LABEL_KEY,
     HANDOFF_STATUS_LABEL_KEY,
+    HANDOFF_TOOL_FREE_LABEL_KEY,
     HANDOFF_TRANSFER_LABEL_KEY,
     STUCK_LABEL_KEY,
 )
@@ -1247,6 +1249,8 @@ def create_bots_router(
         response_summary: str | None = None,
         refusal_reason: str | None = None,
     ) -> BotExchangeRecord:
+        if transfer.kind == "session_handoff":
+            raise ValueError("Session handoff transfers do not record bot exchanges")
         structured = transfer.structured_transfer or {}
         return _exchange_record(
             exchange_id=transfer.exchange_id or f"bex_{uuid.uuid4().hex}",
@@ -1267,7 +1271,7 @@ def create_bots_router(
 
     async def _dispatch_transfer_prompt(
         request: Request,
-        user_id: str | None,
+        _user_id: str | None,
         target_session_id: str,
         prompt: str,
         *,
@@ -1289,6 +1293,26 @@ def create_bots_router(
                 "error": None,
             }
         baseline_count = len(await asyncio.to_thread(_target_items_sync, target_session_id))
+        if tool_free:
+            target_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, target_session_id
+            )
+            if target_conv is None:
+                return {
+                    "delivery_status": "failed",
+                    "receipt_id": None,
+                    "item_id": None,
+                    "baseline_count": baseline_count,
+                    "error": "The pending transfer target session is missing.",
+                }
+            if target_conv.labels.get(HANDOFF_TOOL_FREE_LABEL_KEY) != "1":
+                return {
+                    "delivery_status": "failed",
+                    "receipt_id": None,
+                    "item_id": None,
+                    "baseline_count": baseline_count,
+                    "error": "Tool-free verification policy is not armed on the target session.",
+                }
         dispatch = getattr(request.app.state, "session_event_dispatch", None)
         if dispatch is None:
             return {
@@ -1298,25 +1322,23 @@ def create_bots_router(
                 "baseline_count": baseline_count,
                 "error": "No session event dispatcher is available on this server.",
             }
-        ctx = StartupInputContext(
-            app=request.app,
-            headers=Headers({}),
-            user_id=user_id,
-            input_id=stable_id,
-            user_authored=False,
-        )
         event_data = {
             "role": "user",
             "content": [{"type": "input_text", "text": prompt}],
             "stable_id": stable_id,
         }
-        if tool_free:
-            event_body = SessionEventInput(type="message", data=event_data, tools=[])
-        else:
-            event_body = SessionEventInput(type="message", data=event_data)
+        event_body = SessionEventInput(type="message", data=event_data)
         try:
-            result = await dispatch(ctx, target_session_id, event_body)
-            if isinstance(result, dict) and (result.get("rejected") or result.get("denied")):
+            result = await dispatch(request, target_session_id, event_body)
+            if isinstance(result, dict) and (
+                result.get("rejected")
+                or result.get("denied")
+                or (
+                    result.get("queued") is False
+                    and not result.get("item_id")
+                    and not result.get("pending_id")
+                )
+            ):
                 return {
                     "delivery_status": "failed",
                     "receipt_id": None,
@@ -1326,12 +1348,13 @@ def create_bots_router(
                     "baseline_count": baseline_count,
                     "error": str(result.get("reason") or "The runner declined the transfer."),
                 }
-            item_id = result.get("item_id") if isinstance(result, dict) else None
+            raw_item_id = result.get("item_id") if isinstance(result, dict) else None
             pending_id = result.get("pending_id") if isinstance(result, dict) else None
+            item_id = raw_item_id if isinstance(raw_item_id, str) and raw_item_id else stable_id
             return {
                 "delivery_status": "accepted",
-                "receipt_id": str(pending_id or item_id or stable_id),
-                "item_id": str(item_id) if isinstance(item_id, str) else None,
+                "receipt_id": str(pending_id or item_id),
+                "item_id": item_id,
                 "baseline_count": baseline_count,
                 "error": None,
             }
@@ -1476,6 +1499,7 @@ def create_bots_router(
                 label_updates={
                     HANDOFF_TRANSFER_LABEL_KEY: transfer.id,
                     HANDOFF_STATUS_LABEL_KEY: "promoted",
+                    HANDOFF_TOOL_FREE_LABEL_KEY: "0",
                 },
             )
         promoted = transfer.model_copy(
@@ -1530,12 +1554,37 @@ def create_bots_router(
             return bot, transfer, None
 
         target_items = await asyncio.to_thread(_target_items_sync, transfer.target_session_id)
-        summary = extract_receiver_summary(
-            target_items,
-            after_item_id=transfer.dispatched_item_id,
-            baseline_count=transfer.baseline_item_count,
-        )
         updated_ts = now_ts
+        if not transfer.dispatched_item_id or not transfer.delivery_receipt_id:
+            failed = transfer.model_copy(
+                update={
+                    "status": "failed",
+                    "delivery_status": "failed",
+                    "verification_status": "pending",
+                    "error": "Missing delivery receipt for this transfer attempt.",
+                    "updated_at": updated_ts,
+                }
+            )
+            await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, failed)
+            return bot, failed, None
+        lookup = find_attempt_receiver_summary(
+            target_items, attempt_item_id=transfer.dispatched_item_id
+        )
+        if lookup.error is not None:
+            failed = transfer.model_copy(
+                update={
+                    "status": "failed",
+                    "delivery_status": "failed",
+                    "verification_status": "pending",
+                    "receiver_summary": None,
+                    "missing_facts": list(transfer.required_facts),
+                    "error": lookup.error,
+                    "updated_at": updated_ts,
+                }
+            )
+            await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, failed)
+            return bot, failed, None
+        summary = lookup.summary
         if summary is not None:
             missing = compare_receiver_summary(summary, transfer.required_facts)
             if missing and not force_incomplete:
@@ -1719,6 +1768,11 @@ def create_bots_router(
                         "updated_at": now_ts,
                     }
                 )
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            target_session_id,
+            {HANDOFF_TOOL_FREE_LABEL_KEY: "1"},
+        )
         attempt = transfer.attempt + 1
         delivery = await _dispatch_transfer_prompt(
             request,
@@ -2484,6 +2538,12 @@ def create_bots_router(
                 "exchange": exchange.model_dump(),
             }
 
+        if not harness_enforces_tool_free_verification(target_harness):
+            raise OmnigentError(
+                f"Tool-free handoff verification is not supported for harness "
+                f"{target_harness or target_agent_id!r}; choose a supported harness.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         source_revision, structured, handoff_prompt, captured_harness = await asyncio.to_thread(
             _capture_transfer_context, open_home, mode=body.context_mode
         )
@@ -2550,6 +2610,7 @@ def create_bots_router(
             handoff_source_harness=current_harness,
             handoff_transfer_id=transfer_id,
             handoff_status="pending",
+            additional_labels={HANDOFF_TOOL_FREE_LABEL_KEY: "1"},
         )
         desired_updates = dict(bot_updates)
         desired_updates["default_host_type"] = effective_host_type
@@ -2880,6 +2941,22 @@ def create_bots_router(
                 if body.task and body.task.strip()
                 else f"Continue work handed off from session {source_conv.title or source_conv.id}"
             )
+            target_agent_for_check = bot.default_agent_id
+            if not target_agent_for_check:
+                try:
+                    target_agent_for_check = await asyncio.to_thread(_resolve_fallback_agent_id)
+                except OmnigentError:
+                    target_agent_for_check = source_conv.agent_id
+            target_harness_for_check = await asyncio.to_thread(
+                _resolve_agent_harness, target_agent_for_check
+            )
+            if not harness_enforces_tool_free_verification(target_harness_for_check):
+                raise OmnigentError(
+                    f"Tool-free handoff verification is not supported for harness "
+                    f"{target_harness_for_check or target_agent_for_check!r}; "
+                    "choose a supported harness.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             source_revision, structured, transfer_prompt, source_harness = await asyncio.to_thread(
                 _capture_transfer_context,
                 source_conv,
@@ -2890,51 +2967,37 @@ def create_bots_router(
             transfer_id = f"htr_{uuid.uuid4().hex}"
             exchange_id = f"bex_{uuid.uuid4().hex}"
 
-            existing_home: Conversation | None = None
-            if not body.create_topic_thread and bot.home_session_id:
-                maybe_home = await asyncio.to_thread(
-                    conversation_store.get_conversation, bot.home_session_id
-                )
-                if maybe_home is not None and not maybe_home.archived:
-                    existing_home = maybe_home
-            session_payload: dict[str, Any] | None = None
-            if existing_home is not None:
-                target_session_id = existing_home.id
-                target_action: Literal["home", "topic", "existing", "none"] = "existing"
-                desired_updates: dict[str, Any] = {}
-                updated_bot = bot
-                session_payload = _serialize_session_summary(existing_home, bot)
-            else:
-                thread_kind: Literal["home", "topic"] = (
-                    "topic" if body.create_topic_thread else "home"
-                )
-                session_resp, resolved_agent_id = await _create_bot_session(
-                    request,
-                    user_id,
-                    bot,
-                    thread_kind=thread_kind,
-                    model_override=bot.default_model,
-                    reasoning_effort=bot.default_reasoning_effort,
-                    title=body.title
-                    or (
-                        f"Handoff: {source_conv.title or source_conv.id}"
-                        if body.create_topic_thread
-                        else bot.name
-                    ),
-                    handoff_source_id=source_conv.id,
-                    handoff_mode=body.context_mode,
-                    handoff_source_harness=source_harness,
-                    handoff_transfer_id=transfer_id,
-                    handoff_status="pending",
-                    fallback_agent_id=source_conv.agent_id,
-                )
-                target_session_id = session_resp.id
-                target_action = "topic" if body.create_topic_thread else "home"
-                desired_updates = {}
-                if not body.create_topic_thread and not bot.default_agent_id:
-                    desired_updates["default_agent_id"] = resolved_agent_id
-                updated_bot = bot
-                session_payload = session_resp.model_dump()
+            thread_kind: Literal["home", "topic"] = "topic" if body.create_topic_thread else "home"
+            session_resp, resolved_agent_id = await _create_bot_session(
+                request,
+                user_id,
+                bot,
+                thread_kind=thread_kind,
+                model_override=bot.default_model,
+                reasoning_effort=bot.default_reasoning_effort,
+                title=body.title
+                or (
+                    f"Handoff: {source_conv.title or source_conv.id}"
+                    if body.create_topic_thread
+                    else bot.name
+                ),
+                handoff_source_id=source_conv.id,
+                handoff_mode=body.context_mode,
+                handoff_source_harness=source_harness,
+                handoff_transfer_id=transfer_id,
+                handoff_status="pending",
+                additional_labels={HANDOFF_TOOL_FREE_LABEL_KEY: "1"},
+                fallback_agent_id=source_conv.agent_id,
+            )
+            target_session_id = session_resp.id
+            target_action: Literal["home", "topic", "existing", "none"] = (
+                "topic" if body.create_topic_thread else "home"
+            )
+            desired_updates: dict[str, Any] = {}
+            if not body.create_topic_thread and not bot.default_agent_id:
+                desired_updates["default_agent_id"] = resolved_agent_id
+            updated_bot = bot
+            session_payload = session_resp.model_dump()
 
             transfer = BotHandoffTransferRecord(
                 id=transfer_id,
@@ -3223,6 +3286,7 @@ def create_bots_router(
                 label_updates={
                     HANDOFF_TRANSFER_LABEL_KEY: transfer.id,
                     HANDOFF_STATUS_LABEL_KEY: "returned",
+                    HANDOFF_TOOL_FREE_LABEL_KEY: "0",
                 },
             )
         returned = transfer.model_copy(

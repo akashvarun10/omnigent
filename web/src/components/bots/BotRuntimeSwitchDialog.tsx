@@ -34,7 +34,6 @@ import {
   recommendBotRuntime,
   retryBotHandoffTransfer,
   type BotExecutionMode,
-  type BotHandoffTransferResult,
   type BotSummary,
   type SwitchBotRuntimeResult,
 } from "@/lib/botsApi";
@@ -45,7 +44,10 @@ import {
 } from "@/lib/onDemandExecution";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { deliverBotInput, launchBotRunner } from "@/lib/botDelivery";
-import { BotHandoffTransferPanel } from "@/components/bots/BotHandoffTransferPanel";
+import {
+  BotHandoffTransferPanel,
+  type BotHandoffTransferPanelResult,
+} from "@/components/bots/BotHandoffTransferPanel";
 
 const DEFAULT_EFFORT_SENTINEL = "__default__";
 
@@ -613,7 +615,8 @@ export function BotRuntimeSwitchDialog({
                   await launchBotRunner(transferResult.session_id, transferResult.session);
                 }
               }}
-              onResult={(updated: BotHandoffTransferResult) => {
+              onResult={(updated: BotHandoffTransferPanelResult) => {
+                if (!("bot" in updated)) return;
                 setTransferResult((previous) => {
                   if (!previous) return previous;
                   const merged: SwitchBotRuntimeResult = {

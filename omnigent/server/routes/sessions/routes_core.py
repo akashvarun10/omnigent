@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
 import httpx
 from fastapi import (
@@ -98,7 +98,10 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
-from omnigent.planes.session_harness import resolve_continuation_harness
+from omnigent.planes.session_harness import (
+    resolve_continuation_harness,
+    resolve_session_harness,
+)
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -342,6 +345,7 @@ from omnigent.server.schemas import (
     SessionForkRequest,
     SessionHandoffRequest,
     SessionHandoffResponse,
+    SessionHandoffTransferActionRequest,
     SessionLabelsResponse,
     SessionList,
     SessionListItem,
@@ -359,6 +363,12 @@ from omnigent.server.session_handoff import (
     HANDOFF_PAGE_SIZE,
     MAX_HANDOFF_SCANNED_ITEMS,
     build_handoff_prompt,
+    compare_receiver_summary,
+    compute_source_revision,
+    extract_structured_transfer,
+    find_attempt_receiver_summary,
+    harness_enforces_tool_free_verification,
+    render_verified_transfer_prompt,
 )
 from omnigent.server.session_instructions import SessionInstructionsRead, read_session_init_payload
 from omnigent.server.session_journal import titled_for_workflow_run
@@ -378,10 +388,14 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
     BOT_ID_LABEL_KEY,
+    BOT_NO_MEMORY_LABEL_KEY,
     FORK_CONTINUATION_MAX_ITEMS,
     HANDOFF_MODE_LABEL_KEY,
     HANDOFF_SOURCE_HARNESS_LABEL_KEY,
     HANDOFF_SOURCE_LABEL_KEY,
+    HANDOFF_STATUS_LABEL_KEY,
+    HANDOFF_TOOL_FREE_LABEL_KEY,
+    HANDOFF_TRANSFER_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -8059,6 +8073,428 @@ def register_core_routes(
                 break
         return list(reversed(collected_desc)), scanned_truncated
 
+    def _session_transfer_store(request: Request):
+        from omnigent.stores.bot_store import open_bot_store
+
+        store = getattr(request.app.state, "bot_store", None)
+        if store is None:
+            store = open_bot_store(conversation_store)
+        if store is None:
+            raise OmnigentError(
+                "Handoff transfer storage is unavailable on this server.",
+                code=ErrorCode.INTERNAL_ERROR,
+            )
+        return store
+
+    def _session_transfer_stable_id(transfer_id: str, attempt: int, suffix: str = "") -> str:
+        return uuid.uuid5(
+            uuid.NAMESPACE_URL, f"omnigent-handoff:{transfer_id}:{attempt}:{suffix}"
+        ).hex
+
+    def _capture_session_transfer_context(
+        source: Conversation,
+        *,
+        mode: Literal["status", "transcript"],
+    ) -> tuple[str, dict[str, Any], list[str], str]:
+        source_harness = resolve_continuation_harness(
+            source, agent_store=agent_store, agent_cache=agent_cache
+        )
+        source_items, scanned_truncated = _scan_handoff_source_items(source.id)
+        result = build_handoff_prompt(
+            source,
+            source_items,
+            mode=mode,
+            source_harness=source_harness,
+            scanned_truncated=scanned_truncated,
+        )
+        no_memory = (source.labels or {}).get(BOT_NO_MEMORY_LABEL_KEY) == "1"
+        structured = extract_structured_transfer(source, source_items, no_memory=no_memory)
+        prompt = render_verified_transfer_prompt(result.prompt, structured, mode=mode)
+        revision = compute_source_revision(source, source_items)
+        return revision, structured.as_dict(), list(structured.required_facts), prompt
+
+    async def _dispatch_session_transfer_prompt(
+        request: Request,
+        _user_id: str | None,
+        target_session_id: str,
+        prompt: str,
+        *,
+        transfer_id: str,
+        attempt: int,
+        suffix: str = "",
+    ) -> dict[str, Any]:
+        stable_id = _session_transfer_stable_id(transfer_id, attempt, suffix)
+        existing = await asyncio.to_thread(
+            conversation_store.get_item, target_session_id, stable_id
+        )
+        if existing is not None:
+            return {
+                "delivery_status": "duplicate",
+                "receipt_id": stable_id,
+                "item_id": existing.id,
+                "baseline_count": 0,
+                "error": None,
+            }
+        target_conv = await asyncio.to_thread(
+            conversation_store.get_conversation, target_session_id
+        )
+        target_items = await asyncio.to_thread(
+            conversation_store.list_items, target_session_id, limit=2000, order="asc"
+        )
+        baseline_count = len(target_items.data)
+        if target_conv is None:
+            return {
+                "delivery_status": "failed",
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": "The pending transfer target session is missing.",
+            }
+        if target_conv.labels.get(HANDOFF_TOOL_FREE_LABEL_KEY) != "1":
+            return {
+                "delivery_status": "failed",
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": "Tool-free verification policy is not armed on the target session.",
+            }
+        dispatch = getattr(request.app.state, "session_event_dispatch", None)
+        if dispatch is None:
+            return {
+                "delivery_status": "unavailable",
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": "No session event dispatcher is available on this server.",
+            }
+        event_body = SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt}],
+                "stable_id": stable_id,
+            },
+        )
+        try:
+            result = await dispatch(request, target_session_id, event_body)
+            if isinstance(result, dict) and (
+                result.get("rejected")
+                or result.get("denied")
+                or (
+                    result.get("queued") is False
+                    and not result.get("item_id")
+                    and not result.get("pending_id")
+                )
+            ):
+                return {
+                    "delivery_status": "failed",
+                    "receipt_id": None,
+                    "item_id": result.get("item_id")
+                    if isinstance(result.get("item_id"), str)
+                    else None,
+                    "baseline_count": baseline_count,
+                    "error": str(result.get("reason") or "The runner declined the transfer."),
+                }
+            raw_item_id = result.get("item_id") if isinstance(result, dict) else None
+            pending_id = result.get("pending_id") if isinstance(result, dict) else None
+            item_id = raw_item_id if isinstance(raw_item_id, str) and raw_item_id else stable_id
+            return {
+                "delivery_status": "accepted",
+                "receipt_id": str(pending_id or item_id),
+                "item_id": item_id,
+                "baseline_count": baseline_count,
+                "error": None,
+            }
+        except OmnigentError as exc:
+            delivery_status = (
+                "unavailable" if exc.code == ErrorCode.RUNNER_UNAVAILABLE else "failed"
+            )
+            return {
+                "delivery_status": delivery_status,
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": str(exc),
+            }
+        except Exception as exc:
+            _logger.warning("Session handoff dispatch failed for %s", transfer_id, exc_info=True)
+            return {
+                "delivery_status": "failed",
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": str(exc),
+            }
+
+    def _apply_session_transfer_delivery(
+        transfer: Any, delivery: dict[str, Any], *, now_ts: int
+    ) -> Any:
+        delivery_status = delivery["delivery_status"]
+        status = "delivered" if delivery_status in ("accepted", "duplicate") else "failed"
+        return transfer.model_copy(
+            update={
+                "status": status,
+                "delivery_status": delivery_status,
+                "delivery_receipt_id": delivery.get("receipt_id"),
+                "dispatched_item_id": delivery.get("item_id"),
+                "baseline_item_count": delivery.get("baseline_count", 0),
+                "dispatched_at": now_ts,
+                "verification_status": "pending",
+                "receiver_summary": None,
+                "missing_facts": [],
+                "error": delivery.get("error"),
+                "updated_at": now_ts,
+            }
+        )
+
+    def _session_transfer_for_source(
+        request: Request, user_id: str | None, source_id: str, transfer_id: str
+    ) -> Any:
+        store = _session_transfer_store(request)
+        transfer = store.get_handoff_transfer_readonly(user_id, transfer_id)
+        if (
+            transfer is None
+            or transfer.kind != "session_handoff"
+            or transfer.source_session_id != source_id
+        ):
+            raise OmnigentError(
+                f"Handoff transfer {transfer_id!r} not found", code=ErrorCode.NOT_FOUND
+            )
+        return transfer, store
+
+    def _session_transfer_payload(transfer: Any, *, source_id: str) -> dict[str, Any]:
+        return {
+            "transfer": transfer.model_dump(),
+            "transfer_id": transfer.id,
+            "transfer_status": transfer.status,
+            "session_id": transfer.target_session_id,
+            "source_session_id": source_id,
+            "handoff_prompt": transfer.transfer_prompt,
+            "missing_facts": list(transfer.missing_facts),
+            "verified": transfer.status == "promoted",
+        }
+
+    async def _verify_session_transfer(
+        request: Request,
+        user_id: str | None,
+        source_id: str,
+        transfer: Any,
+        *,
+        force_incomplete: bool = False,
+    ) -> Any:
+        store = _session_transfer_store(request)
+        now_ts = int(time.time())
+        if transfer.status in ("promoted", "returned"):
+            return transfer
+        if transfer.status == "failed" or not transfer.target_session_id:
+            return transfer
+        target_items = await asyncio.to_thread(
+            conversation_store.list_items, transfer.target_session_id, limit=2000, order="asc"
+        )
+        if not transfer.dispatched_item_id or not transfer.delivery_receipt_id:
+            failed = transfer.model_copy(
+                update={
+                    "status": "failed",
+                    "delivery_status": "failed",
+                    "verification_status": "pending",
+                    "error": "Missing delivery receipt for this transfer attempt.",
+                    "updated_at": now_ts,
+                }
+            )
+            await asyncio.to_thread(store.put_handoff_transfer, user_id, failed)
+            return failed
+        lookup = find_attempt_receiver_summary(
+            target_items.data, attempt_item_id=transfer.dispatched_item_id
+        )
+        if lookup.error is not None:
+            failed = transfer.model_copy(
+                update={
+                    "status": "failed",
+                    "delivery_status": "failed",
+                    "verification_status": "pending",
+                    "receiver_summary": None,
+                    "missing_facts": list(transfer.required_facts),
+                    "error": lookup.error,
+                    "updated_at": now_ts,
+                }
+            )
+            await asyncio.to_thread(store.put_handoff_transfer, user_id, failed)
+            return failed
+        summary = lookup.summary
+        if summary is not None:
+            missing = compare_receiver_summary(summary, transfer.required_facts)
+            if missing and not force_incomplete:
+                mismatch = transfer.model_copy(
+                    update={
+                        "status": "mismatch",
+                        "verification_status": "mismatch",
+                        "receiver_summary": summary,
+                        "missing_facts": missing,
+                        "error": "The receiver summary did not match the transferred facts.",
+                        "updated_at": now_ts,
+                    }
+                )
+                await asyncio.to_thread(store.put_handoff_transfer, user_id, mismatch)
+                return mismatch
+            base = transfer.model_copy(
+                update={
+                    "status": "verified",
+                    "verification_status": "mismatch" if missing else "matched",
+                    "receiver_summary": summary,
+                    "missing_facts": missing,
+                    "confirmed_incomplete": transfer.confirmed_incomplete or bool(missing),
+                    "verified_at": now_ts,
+                    "updated_at": now_ts,
+                }
+            )
+        else:
+            timeout_s = float(getattr(request.app.state, "handoff_verification_timeout_s", 120.0))
+            started = transfer.dispatched_at or transfer.created_at
+            if now_ts - started < timeout_s:
+                waiting = transfer.model_copy(
+                    update={
+                        "status": "delivered",
+                        "verification_status": "pending",
+                        "receiver_summary": None,
+                        "missing_facts": [],
+                        "updated_at": now_ts,
+                    }
+                )
+                await asyncio.to_thread(store.put_handoff_transfer, user_id, waiting)
+                return waiting
+            if not force_incomplete:
+                timed_out = transfer.model_copy(
+                    update={
+                        "status": "timeout",
+                        "verification_status": "timeout",
+                        "receiver_summary": None,
+                        "missing_facts": list(transfer.required_facts),
+                        "error": "The receiver did not return a summary before the timeout.",
+                        "updated_at": now_ts,
+                    }
+                )
+                await asyncio.to_thread(store.put_handoff_transfer, user_id, timed_out)
+                return timed_out
+            base = transfer.model_copy(
+                update={
+                    "status": "verified",
+                    "verification_status": "timeout",
+                    "receiver_summary": None,
+                    "missing_facts": list(transfer.required_facts),
+                    "confirmed_incomplete": True,
+                    "updated_at": now_ts,
+                }
+            )
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+        if source is None or source.archived:
+            stale = base.model_copy(
+                update={
+                    "status": "stale_source",
+                    "error": "The source session is no longer available.",
+                    "updated_at": now_ts,
+                }
+            )
+            await asyncio.to_thread(store.put_handoff_transfer, user_id, stale)
+            return stale
+        current_items, _ = await asyncio.to_thread(_scan_handoff_source_items, source_id)
+        if compute_source_revision(source, current_items) != base.source_revision:
+            stale = base.model_copy(
+                update={
+                    "status": "stale_source",
+                    "missing_facts": [],
+                    "error": "The source session changed after this transfer was captured.",
+                    "updated_at": now_ts,
+                }
+            )
+            await asyncio.to_thread(store.put_handoff_transfer, user_id, stale)
+            return stale
+        promoted = base.model_copy(
+            update={
+                "status": "promoted",
+                "promoted_at": now_ts,
+                "updated_at": now_ts,
+                "error": None,
+            }
+        )
+        await asyncio.to_thread(store.put_handoff_transfer, user_id, promoted)
+        await asyncio.to_thread(
+            conversation_store.update_conversation_with_changes,
+            transfer.target_session_id,
+            label_updates={
+                HANDOFF_TRANSFER_LABEL_KEY: transfer.id,
+                HANDOFF_STATUS_LABEL_KEY: "promoted",
+                HANDOFF_TOOL_FREE_LABEL_KEY: "0",
+            },
+        )
+        return promoted
+
+    async def _retry_session_transfer(
+        request: Request,
+        user_id: str | None,
+        source_id: str,
+        transfer: Any,
+        *,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        store = _session_transfer_store(request)
+        now_ts = int(time.time())
+        if idempotency_key and transfer.last_action_key == idempotency_key:
+            return transfer
+        if transfer.status in ("promoted", "returned") or not transfer.target_session_id:
+            return transfer
+        if transfer.status == "delivered":
+            transfer = await _verify_session_transfer(request, user_id, source_id, transfer)
+            if transfer.status in ("delivered", "promoted", "returned"):
+                return transfer
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+        if source is None:
+            return transfer.model_copy(
+                update={
+                    "status": "stale_source",
+                    "error": "Source session no longer exists.",
+                    "updated_at": now_ts,
+                }
+            )
+        current_items, _ = await asyncio.to_thread(_scan_handoff_source_items, source_id)
+        current_revision = compute_source_revision(source, current_items)
+        if transfer.status == "stale_source" or current_revision != transfer.source_revision:
+            revision, structured, required, prompt = await asyncio.to_thread(
+                _capture_session_transfer_context, source, mode=transfer.context_mode
+            )
+            transfer = transfer.model_copy(
+                update={
+                    "source_revision": revision,
+                    "structured_transfer": structured,
+                    "required_facts": required,
+                    "transfer_prompt": prompt,
+                    "updated_at": now_ts,
+                }
+            )
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            transfer.target_session_id,
+            {HANDOFF_TOOL_FREE_LABEL_KEY: "1"},
+        )
+        attempt = transfer.attempt + 1
+        delivery = await _dispatch_session_transfer_prompt(
+            request,
+            user_id,
+            transfer.target_session_id,
+            transfer.transfer_prompt,
+            transfer_id=transfer.id,
+            attempt=attempt,
+        )
+        updated = _apply_session_transfer_delivery(
+            transfer.model_copy(update={"attempt": attempt}), delivery, now_ts=now_ts
+        ).model_copy(
+            update={
+                "last_action_key": idempotency_key or transfer.last_action_key,
+                "attempt": attempt,
+            }
+        )
+        await asyncio.to_thread(store.put_handoff_transfer, user_id, updated)
+        return updated
+
     @router.post(
         "/sessions/{source_id}/handoff",
         status_code=201,
@@ -8077,6 +8513,8 @@ def register_core_routes(
             resolve_project_session_create,
             validate_session_agent,
         )
+        from omnigent.server.startup_inputs import initial_input_id
+        from omnigent.stores.bot_store import BotHandoffTransferRecord
 
         user_id = _require_user(request, auth_provider)
         access = await _require_access_and_level(
@@ -8103,6 +8541,26 @@ def register_core_routes(
             permission_store=permission_store,
             conversation_store=conversation_store,
         )
+        probe_conv = Conversation(
+            id="handoff-probe",
+            created_at=0,
+            updated_at=0,
+            root_conversation_id="handoff-probe",
+            agent_id=target_agent.id,
+        )
+        target_harness = await asyncio.to_thread(
+            resolve_session_harness,
+            probe_conv,
+            agent=target_agent,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+        if not harness_enforces_tool_free_verification(target_harness):
+            raise OmnigentError(
+                f"Tool-free handoff verification is not supported for harness "
+                f"{target_harness or target_agent.id!r}; choose a supported harness.",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
         handoff_project_id: str | None = None
         if source.project_id is not None:
@@ -8134,15 +8592,6 @@ def register_core_routes(
             agent_store=agent_store,
             agent_cache=agent_cache,
         )
-        server_labels: dict[str, str] = {
-            HANDOFF_SOURCE_LABEL_KEY: source.id,
-            HANDOFF_MODE_LABEL_KEY: body.mode,
-        }
-        if source_harness is not None:
-            server_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = source_harness
-
-        approval_required = role_requires_approval(source.labels)
-
         source_items, scanned_truncated = await asyncio.to_thread(
             _scan_handoff_source_items,
             source.id,
@@ -8154,6 +8603,24 @@ def register_core_routes(
             source_harness=source_harness,
             scanned_truncated=scanned_truncated,
         )
+        no_memory = (source.labels or {}).get(BOT_NO_MEMORY_LABEL_KEY) == "1"
+        structured = extract_structured_transfer(source, source_items, no_memory=no_memory)
+        transfer_prompt = render_verified_transfer_prompt(
+            prompt_result.prompt, structured, mode=body.mode
+        )
+        source_revision = compute_source_revision(source, source_items)
+        transfer_id = f"htr_{uuid.uuid4().hex}"
+        server_labels: dict[str, str] = {
+            HANDOFF_SOURCE_LABEL_KEY: source.id,
+            HANDOFF_MODE_LABEL_KEY: body.mode,
+            HANDOFF_TRANSFER_LABEL_KEY: transfer_id,
+            HANDOFF_STATUS_LABEL_KEY: "pending",
+            HANDOFF_TOOL_FREE_LABEL_KEY: "1",
+        }
+        if source_harness is not None:
+            server_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = source_harness
+
+        approval_required = role_requires_approval(source.labels)
 
         fields_set = body.model_fields_set
         handoff_workspace: str | None = None
@@ -8175,7 +8642,7 @@ def register_core_routes(
                 type="message",
                 data={
                     "role": "user",
-                    "content": [{"type": "input_text", "text": prompt_result.prompt}],
+                    "content": [{"type": "input_text", "text": transfer_prompt}],
                 },
             )
             if body.host_type == "managed" and body.send_immediately
@@ -8242,14 +8709,192 @@ def register_core_routes(
             ),
             name="handoff-session",
         )
+        now_ts = int(time.time())
+        if initial_input is not None:
+            receipt = initial_input_id(session.id)
+            delivery = {
+                "delivery_status": "accepted",
+                "receipt_id": receipt,
+                "item_id": receipt,
+                "baseline_count": 0,
+                "error": None,
+            }
+        elif body.send_immediately:
+            delivery = await _dispatch_session_transfer_prompt(
+                request,
+                user_id,
+                session.id,
+                transfer_prompt,
+                transfer_id=transfer_id,
+                attempt=1,
+            )
+        else:
+            delivery = {
+                "delivery_status": "pending",
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": 0,
+                "error": None,
+            }
+        transfer = BotHandoffTransferRecord(
+            id=transfer_id,
+            bot_id=source.id,
+            kind="session_handoff",
+            status="pending",
+            source_session_id=source.id,
+            target_session_id=session.id,
+            source_revision=source_revision,
+            context_mode=body.mode,
+            structured_transfer=structured.as_dict(),
+            required_facts=list(structured.required_facts),
+            transfer_prompt=transfer_prompt,
+            created_at=now_ts,
+            updated_at=now_ts,
+        )
+        if delivery["delivery_status"] != "pending":
+            transfer = _apply_session_transfer_delivery(transfer, delivery, now_ts=now_ts)
+        store = _session_transfer_store(request)
+        await asyncio.to_thread(store.put_handoff_transfer, user_id, transfer)
+        delivered = transfer.delivery_status in ("accepted", "duplicate")
         return SessionHandoffResponse(
             session=session,
-            handoff_prompt=prompt_result.prompt,
+            handoff_prompt=transfer_prompt,
             truncated=prompt_result.truncated,
             omitted_items=prompt_result.omitted_items,
             source_item_count=prompt_result.source_item_count,
             mode=body.mode,
+            transfer=transfer.model_dump(),
+            transfer_id=transfer.id,
+            transfer_status=transfer.status,
+            delivered=delivered,
+            message=None
+            if delivered or delivery["delivery_status"] == "pending"
+            else (transfer.error or "Connect a host to deliver the handoff context."),
         )
+
+    @router.get("/sessions/{source_id}/handoffs/{transfer_id}")
+    async def get_session_handoff_transfer(
+        request: Request, source_id: str, transfer_id: str
+    ) -> dict[str, Any]:
+        user_id = _require_user(request, auth_provider)
+        await _require_access_and_level(
+            user_id, source_id, LEVEL_READ, permission_store, conversation_store
+        )
+        transfer, _ = await asyncio.to_thread(
+            _session_transfer_for_source, request, user_id, source_id, transfer_id
+        )
+        return _session_transfer_payload(transfer, source_id=source_id)
+
+    @router.post("/sessions/{source_id}/handoffs/{transfer_id}/verify")
+    async def verify_session_handoff_transfer(
+        request: Request, source_id: str, transfer_id: str
+    ) -> dict[str, Any]:
+        user_id = _require_user(request, auth_provider)
+        await _require_access_and_level(
+            user_id, source_id, LEVEL_READ, permission_store, conversation_store
+        )
+        transfer, _ = await asyncio.to_thread(
+            _session_transfer_for_source, request, user_id, source_id, transfer_id
+        )
+        updated = await _verify_session_transfer(request, user_id, source_id, transfer)
+        return _session_transfer_payload(updated, source_id=source_id)
+
+    @router.post("/sessions/{source_id}/handoffs/{transfer_id}/retry")
+    async def retry_session_handoff_transfer(
+        request: Request,
+        source_id: str,
+        transfer_id: str,
+        body: SessionHandoffTransferActionRequest | None = None,
+    ) -> dict[str, Any]:
+        user_id = _require_user(request, auth_provider)
+        await _require_access_and_level(
+            user_id, source_id, LEVEL_READ, permission_store, conversation_store
+        )
+        transfer, _ = await asyncio.to_thread(
+            _session_transfer_for_source, request, user_id, source_id, transfer_id
+        )
+        action = body or SessionHandoffTransferActionRequest()
+        updated = await _retry_session_transfer(
+            request, user_id, source_id, transfer, idempotency_key=action.idempotency_key
+        )
+        return _session_transfer_payload(updated, source_id=source_id)
+
+    @router.post("/sessions/{source_id}/handoffs/{transfer_id}/return-to-source")
+    async def return_session_handoff_transfer_to_source(
+        request: Request,
+        source_id: str,
+        transfer_id: str,
+        body: SessionHandoffTransferActionRequest | None = None,
+    ) -> dict[str, Any]:
+        user_id = _require_user(request, auth_provider)
+        await _require_access_and_level(
+            user_id, source_id, LEVEL_READ, permission_store, conversation_store
+        )
+        transfer, store = await asyncio.to_thread(
+            _session_transfer_for_source, request, user_id, source_id, transfer_id
+        )
+        action = body or SessionHandoffTransferActionRequest()
+        now_ts = int(time.time())
+        if transfer.status == "returned":
+            return _session_transfer_payload(transfer, source_id=source_id)
+        if transfer.target_session_id:
+            await asyncio.to_thread(
+                conversation_store.update_conversation_with_changes,
+                transfer.target_session_id,
+                archived=True,
+                label_updates={
+                    HANDOFF_TRANSFER_LABEL_KEY: transfer.id,
+                    HANDOFF_STATUS_LABEL_KEY: "returned",
+                    HANDOFF_TOOL_FREE_LABEL_KEY: "0",
+                },
+            )
+        returned = transfer.model_copy(
+            update={
+                "status": "returned",
+                "last_action_key": action.idempotency_key or transfer.last_action_key,
+                "updated_at": now_ts,
+            }
+        )
+        await asyncio.to_thread(store.put_handoff_transfer, user_id, returned)
+        return _session_transfer_payload(returned, source_id=source_id)
+
+    @router.post("/sessions/{source_id}/handoffs/{transfer_id}/confirm")
+    async def confirm_session_handoff_transfer(
+        request: Request,
+        source_id: str,
+        transfer_id: str,
+        body: SessionHandoffTransferActionRequest,
+    ) -> dict[str, Any]:
+        user_id = _require_user(request, auth_provider)
+        await _require_access_and_level(
+            user_id, source_id, LEVEL_READ, permission_store, conversation_store
+        )
+        transfer, store = await asyncio.to_thread(
+            _session_transfer_for_source, request, user_id, source_id, transfer_id
+        )
+        if not body.confirm_incomplete:
+            raise OmnigentError(
+                "Explicit confirmation is required to continue with incomplete context.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if body.idempotency_key and transfer.last_action_key == body.idempotency_key:
+            return _session_transfer_payload(transfer, source_id=source_id)
+        if transfer.status not in ("mismatch", "timeout"):
+            raise OmnigentError(
+                "Only a mismatched or timed-out transfer can be confirmed as incomplete.",
+                code=ErrorCode.CONFLICT,
+            )
+        updated = await _verify_session_transfer(
+            request, user_id, source_id, transfer, force_incomplete=True
+        )
+        updated = updated.model_copy(
+            update={
+                "last_action_key": body.idempotency_key or transfer.last_action_key,
+                "updated_at": updated.updated_at,
+            }
+        )
+        await asyncio.to_thread(store.put_handoff_transfer, user_id, updated)
+        return _session_transfer_payload(updated, source_id=source_id)
 
     # ── POST /sessions/{session_id}/managed-host ────────────────
 

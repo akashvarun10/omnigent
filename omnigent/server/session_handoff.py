@@ -544,28 +544,88 @@ _FACT_STOPWORDS = frozenset(
     {
         "a",
         "an",
-        "and",
-        "are",
-        "as",
-        "at",
-        "be",
-        "by",
-        "for",
-        "from",
-        "in",
-        "into",
-        "is",
-        "it",
-        "of",
-        "on",
-        "or",
-        "that",
         "the",
-        "this",
+        "and",
+        "or",
         "to",
+        "of",
+        "for",
+        "in",
+        "on",
+        "at",
+        "by",
         "with",
+        "from",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "it",
+        "this",
+        "that",
+        "these",
+        "those",
+        "you",
+        "we",
+        "i",
+        "they",
+        "he",
+        "she",
+        "do",
+        "does",
+        "did",
+        "using",
+        "into",
+        "as",
     }
 )
+_NEGATION_TOKENS = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "without",
+        "none",
+        "cannot",
+        "nor",
+        "neither",
+        "nothing",
+        "nobody",
+        "nowhere",
+    }
+)
+_CONTRACTION_NORMALIZATIONS = (
+    (re.compile(r"\bcan't\b", re.IGNORECASE), "cannot"),
+    (re.compile(r"\bwon't\b", re.IGNORECASE), "will not"),
+    (re.compile(r"\bshan't\b", re.IGNORECASE), "shall not"),
+    (re.compile(r"\b(\w+)n't\b", re.IGNORECASE), r"\1 not"),
+)
+_UNCHECKABLE_MISSING_FACT = "<empty or uncheckable required fact>"
+_MISSING_REQUIRED_FACTS = "No verifiable required facts were captured."
+
+
+def _normalize_fact_text(text: str) -> str:
+    normalized = text.replace("\u2019", "'").replace("\u2018", "'")
+    for pattern, replacement in _CONTRACTION_NORMALIZATIONS:
+        normalized = pattern.sub(replacement, normalized)
+    return normalized.casefold()
+
+
+def _fact_tokens(text: str) -> list[str]:
+    normalized = _normalize_fact_text(text)
+    return [token for token in _FACT_TOKEN_RE.findall(normalized) if token not in _FACT_STOPWORDS]
+
+
+def _fact_is_checkable(fact: object) -> bool:
+    if not isinstance(fact, str) or not fact.strip():
+        return False
+    tokens = _fact_tokens(fact)
+    if not tokens:
+        return False
+    return any(any(ch.isdigit() for ch in token) or len(token) >= 3 for token in tokens)
 
 
 @dataclass(frozen=True)
@@ -722,29 +782,60 @@ def compute_source_revision(
     return digest.hexdigest()
 
 
-def _fact_present_in_summary(fact: str, summary: str) -> bool:
+def _summary_segments(summary: str) -> list[str]:
+    return [segment for segment in re.split(r"(?<=[.!?])\s+|\n+", summary) if segment]
+
+
+def _fact_present_in_summary(
+    fact: str, summary: str, *, allowed_polarity: frozenset[str] = frozenset()
+) -> bool:
+    """Fail-closed check: every fact token, number, identifier and polarity must match."""
+    if not _fact_is_checkable(fact):
+        return False
     fact_tokens = _fact_tokens(fact)
-    if not fact_tokens:
-        return True
-    summary_tokens = set(_fact_tokens(summary))
+    summary_tokens = _fact_tokens(summary)
     if not summary_tokens:
         return False
-    normalized_fact = " ".join(fact_tokens)
-    normalized_summary = " ".join(_fact_tokens(summary))
-    if normalized_fact in normalized_summary:
-        return True
-    unique = list(dict.fromkeys(fact_tokens))
-    present = sum(1 for token in unique if token in summary_tokens)
-    if len(unique) <= 4:
-        return present == len(unique)
-    return present / len(unique) >= 0.7
+    fact_set = set(fact_tokens)
+    summary_set = set(summary_tokens)
+    if not fact_set <= summary_set:
+        return False
+    fact_polarity = fact_set & _NEGATION_TOKENS
+    for segment in _summary_segments(summary):
+        segment_tokens = set(_fact_tokens(segment))
+        if not (segment_tokens & fact_set):
+            continue
+        extra_polarity = (segment_tokens & _NEGATION_TOKENS) - fact_polarity
+        if extra_polarity - allowed_polarity:
+            return False
+    return True
 
 
 def compare_receiver_summary(summary: str, required_facts: Sequence[str]) -> list[str]:
-    """Return required facts missing from the receiver's tool-free summary."""
+    """Return required facts missing or unverifiable against the receiver summary."""
+    facts = list(required_facts)
+    if not facts:
+        return [_MISSING_REQUIRED_FACTS]
     if not summary.strip():
-        return list(required_facts)
-    return [fact for fact in required_facts if not _fact_present_in_summary(fact, summary)]
+        return [
+            fact if isinstance(fact, str) and fact.strip() else _UNCHECKABLE_MISSING_FACT
+            for fact in facts
+        ]
+    allowed_polarity = frozenset(
+        token
+        for fact in facts
+        if isinstance(fact, str)
+        for token in (set(_fact_tokens(fact)) & _NEGATION_TOKENS)
+    )
+    missing: list[str] = []
+    for fact in facts:
+        if not _fact_is_checkable(fact) or not _fact_present_in_summary(
+            fact, summary, allowed_polarity=allowed_polarity
+        ):
+            missing.append(
+                fact if isinstance(fact, str) and fact.strip() else _UNCHECKABLE_MISSING_FACT
+            )
+    return missing
 
 
 def render_verified_transfer_prompt(
@@ -777,27 +868,119 @@ def render_verified_transfer_prompt(
     return f"{base_prompt}\n\n{structured_block}\n{verification}"
 
 
+TOOL_FREE_ENFORCED_HARNESSES = frozenset(
+    {
+        "claude-native",
+        "codex-native",
+        "pi-native",
+        "claude-sdk",
+        "pi",
+    }
+)
+
+
+def harness_enforces_tool_free_verification(harness: str | None) -> bool:
+    """Whether tool calls for *harness* are gated pre-execution by server policy."""
+    if not harness:
+        return False
+    from omnigent.harness_aliases import canonicalize_harness
+
+    canonical = canonicalize_harness(harness) or harness
+    return canonical in TOOL_FREE_ENFORCED_HARNESSES
+
+
+@dataclass(frozen=True)
+class ReceiverSummaryLookup:
+    """Result of locating the receiver summary bound to one transfer attempt."""
+
+    summary: str | None
+    error: str | None
+
+
+_TOOL_ACTIVITY_ITEM_TYPES = frozenset(
+    {"function_call", "function_call_output", "terminal_command"}
+)
+
+
+def find_attempt_receiver_summary(
+    items: Sequence[ConversationItem],
+    *,
+    attempt_item_id: str | None,
+) -> ReceiverSummaryLookup:
+    """Bind a receiver summary strictly to one completed attempt item."""
+    if not attempt_item_id:
+        return ReceiverSummaryLookup(
+            summary=None,
+            error="Missing delivery receipt item for this transfer attempt.",
+        )
+    attempt_index: int | None = None
+    for index, item in enumerate(items):
+        if item.id == attempt_item_id:
+            attempt_index = index
+            break
+    if attempt_index is None:
+        return ReceiverSummaryLookup(
+            summary=None,
+            error="The delivery receipt for this transfer attempt was not found.",
+        )
+    attempt_item = items[attempt_index]
+    if getattr(attempt_item, "status", "completed") != "completed":
+        return ReceiverSummaryLookup(
+            summary=None,
+            error="The delivery receipt for this transfer attempt is not complete.",
+        )
+    if (
+        not isinstance(attempt_item.data, MessageData)
+        or attempt_item.data.role != "user"
+        or attempt_item.data.is_meta
+    ):
+        return ReceiverSummaryLookup(
+            summary=None,
+            error="The delivery receipt for this transfer attempt is not a user input.",
+        )
+
+    summary_parts: list[str] = []
+    for item in items[attempt_index + 1 :]:
+        if item.type in _TOOL_ACTIVITY_ITEM_TYPES:
+            return ReceiverSummaryLookup(
+                summary=None,
+                error="Tool activity occurred during the tool-free verification turn.",
+            )
+        if not isinstance(item.data, MessageData) or item.data.is_meta:
+            continue
+        if item.data.role == "user":
+            if summary_parts:
+                break
+            return ReceiverSummaryLookup(
+                summary=None,
+                error="Another user turn started before verification completed.",
+            )
+        if item.data.role != "assistant":
+            continue
+        if getattr(item, "status", "completed") != "completed":
+            continue
+        text = extract_item_text(item.data.content).strip()
+        if text:
+            summary_parts.append(text)
+    if not summary_parts:
+        return ReceiverSummaryLookup(summary=None, error=None)
+    return ReceiverSummaryLookup(summary="\n\n".join(summary_parts), error=None)
+
+
 def extract_receiver_summary(
     items: Sequence[ConversationItem],
     *,
     after_item_id: str | None = None,
     baseline_count: int = 0,
 ) -> str | None:
-    """Return the newest non-meta assistant message text after a dispatch boundary."""
-    scoped = list(items)
-    if after_item_id is not None:
-        for index, item in enumerate(scoped):
-            if item.id == after_item_id:
-                scoped = scoped[index + 1 :]
-                break
-    elif baseline_count > 0:
-        scoped = scoped[baseline_count:]
-    for item in reversed(scoped):
-        if not isinstance(item.data, MessageData):
-            continue
-        if item.data.role != "assistant" or item.data.is_meta:
-            continue
-        text = extract_item_text(item.data.content).strip()
-        if text:
-            return text
-    return None
+    """Return the completed receiver summary after *after_item_id*, or ``None``.
+
+    Missing dispatch IDs fail closed instead of scanning the whole session history.
+    """
+    del baseline_count
+    if after_item_id is None:
+        return None
+    lookup = find_attempt_receiver_summary(items, attempt_item_id=after_item_id)
+    if lookup.error is not None:
+        return None
+    return lookup.summary

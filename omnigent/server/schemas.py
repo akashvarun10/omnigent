@@ -3437,6 +3437,15 @@ class SessionHandoffRequest(_SandboxProfileSelection):
         return self
 
 
+class SessionHandoffTransferActionRequest(BaseModel):
+    """Body of session handoff transfer retry / return / confirm actions."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    confirm_incomplete: bool = False
+
+
 class SessionHandoffResponse(BaseModel):
     """Response body for ``POST /v1/sessions/{source_id}/handoff``."""
 
@@ -3446,6 +3455,11 @@ class SessionHandoffResponse(BaseModel):
     omitted_items: int
     source_item_count: int
     mode: Literal["status", "transcript"]
+    transfer: dict[str, object] | None = None
+    transfer_id: str | None = None
+    transfer_status: str | None = None
+    delivered: bool | None = None
+    message: str | None = None
 
 
 class SessionManagedHostRequest(BaseModel):

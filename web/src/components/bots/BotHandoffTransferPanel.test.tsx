@@ -3,7 +3,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotHandoffTransferPanel } from "./BotHandoffTransferPanel";
 import type * as BotsApiModule from "@/lib/botsApi";
-import type { BotHandoffTransfer, BotHandoffTransferResult } from "@/lib/botsApi";
+import type {
+  BotHandoffTransfer,
+  BotHandoffTransferResult,
+  SessionHandoffTransferResult,
+} from "@/lib/botsApi";
 
 vi.mock("@/lib/botsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof BotsApiModule>()),
@@ -11,6 +15,10 @@ vi.mock("@/lib/botsApi", async (importOriginal) => ({
   retryBotHandoffTransfer: vi.fn(),
   returnBotHandoffTransferToSource: vi.fn(),
   confirmBotHandoffTransfer: vi.fn(),
+  verifySessionHandoffTransfer: vi.fn(),
+  retrySessionHandoffTransfer: vi.fn(),
+  returnSessionHandoffTransferToSource: vi.fn(),
+  confirmSessionHandoffTransfer: vi.fn(),
 }));
 
 const botsApi = await import("@/lib/botsApi");
@@ -118,5 +126,44 @@ describe("BotHandoffTransferPanel", () => {
     fireEvent.click(screen.getByTestId("test-transfer-return"));
     await waitFor(() => expect(botsApi.returnBotHandoffTransferToSource).toHaveBeenCalledOnce());
     expect(onResult).toHaveBeenCalled();
+  });
+
+  it("routes actions through session handoff endpoints when a source session is set", async () => {
+    const delivered = transfer({
+      kind: "session_handoff",
+      status: "delivered",
+      verification_status: "pending",
+      missing_facts: [],
+      error: null,
+    });
+    const verified = {
+      transfer: transfer({ kind: "session_handoff", status: "promoted" }),
+      transfer_id: "htr_1",
+      transfer_status: "promoted",
+      session_id: "target",
+      source_session_id: "source",
+      handoff_prompt: "prompt",
+      missing_facts: [],
+      verified: true,
+    } as SessionHandoffTransferResult;
+    vi.mocked(botsApi.verifySessionHandoffTransfer).mockResolvedValue(verified);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onResult = vi.fn();
+    render(
+      <QueryClientProvider client={client}>
+        <BotHandoffTransferPanel
+          botId=""
+          sourceSessionId="source"
+          transfer={delivered}
+          onResult={onResult}
+          testIdPrefix="session-test"
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId("session-test-transfer-verify"));
+    await waitFor(() =>
+      expect(botsApi.verifySessionHandoffTransfer).toHaveBeenCalledWith("source", delivered.id),
+    );
+    expect(onResult).toHaveBeenCalledWith(verified);
   });
 });

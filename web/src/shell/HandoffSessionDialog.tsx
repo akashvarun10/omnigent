@@ -12,7 +12,10 @@ import {
 } from "lucide-react";
 import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
 import { BotAvatar } from "@/components/bots/BotAvatar";
-import { BotHandoffTransferPanel } from "@/components/bots/BotHandoffTransferPanel";
+import {
+  BotHandoffTransferPanel,
+  type BotHandoffTransferPanelResult,
+} from "@/components/bots/BotHandoffTransferPanel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -83,7 +86,12 @@ import {
 } from "@/lib/sandboxRepositories";
 import { launchBotRunner, saveBotDraft } from "@/lib/botDelivery";
 import { setSessionDraft } from "@/lib/sessionDrafts";
-import type { BotHandoffTransferResult, HandoffBotSessionResult } from "@/lib/botsApi";
+import {
+  retrySessionHandoffTransfer,
+  type BotHandoffTransferResult,
+  type HandoffBotSessionResult,
+  type SessionHandoffTransferResult,
+} from "@/lib/botsApi";
 import { conversationRowFromSession, insertCreatedRowIntoCaches } from "@/lib/sessionListCache";
 import {
   fetchSessionRepositoryBranches,
@@ -91,6 +99,7 @@ import {
   launchRunner,
   postEvent,
   type HandoffContextMode,
+  type HandoffSessionResult,
 } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { nativeModelLabel } from "@/components/HarnessConfigControls";
@@ -265,9 +274,15 @@ function HandoffSessionForm({
   const [error, setError] = useState<string | null>(null);
   const [handoffTransferResult, setHandoffTransferResult] =
     useState<HandoffBotSessionResult | null>(null);
+  const [sessionTransferResult, setSessionTransferResult] = useState<HandoffSessionResult | null>(
+    null,
+  );
 
   useEffect(() => {
-    if (!visible) setHandoffTransferResult(null);
+    if (!visible) {
+      setHandoffTransferResult(null);
+      setSessionTransferResult(null);
+    }
   }, [visible]);
   const [showErrors, setShowErrors] = useState(false);
   const [focusField, setFocusField] = useState<HandoffField | null>(null);
@@ -955,6 +970,9 @@ function HandoffSessionForm({
         });
       }
 
+      let finalResult = result;
+      let runnerLaunched = false;
+      let runnerLaunchFailed = false;
       // The server can wait for a connecting runner only after launch binds its ID.
       try {
         if (isCodingSource && !sandboxSelected && selectedHostId && !result.session.runnerId) {
@@ -981,9 +999,70 @@ function HandoffSessionForm({
           } else {
             await launchRunner(selectedHostId, result.session.id, launchPath);
           }
+          runnerLaunched = true;
         }
+      } catch (err) {
+        if (result.transfer) {
+          setSessionTransferResult(result);
+        } else if (sendImmediately) {
+          runnerLaunchFailed = true;
+          setSessionDraft(result.session.id, { text: result.handoffPrompt, files: [] });
+        }
+        toast.error(
+          result.transfer
+            ? "Could not start the runner for the pending handoff."
+            : sendImmediately
+              ? "Handoff incomplete. The prompt is saved as a draft."
+              : "Couldn't start the runner for the handed-off session.",
+          { description: err instanceof Error ? err.message : undefined },
+        );
+        if (result.transfer) {
+          rememberForkSource(result.session.id, sourceSessionId);
+          insertCreatedRowIntoCaches(queryClient, conversationRowFromSession(result.session));
+          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+          void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
+          return;
+        }
+      }
 
-        if (sendImmediately && !sandboxSelected) {
+      if (result.transfer) {
+        const needsRedelivery =
+          sendImmediately &&
+          !sandboxSelected &&
+          (result.transfer.delivery_status === "unavailable" ||
+            result.transfer.delivery_status === "failed" ||
+            result.transfer.delivery_status === "pending");
+        if (needsRedelivery && (runnerLaunched || !result.session.hostId)) {
+          try {
+            const retried = await retrySessionHandoffTransfer(sourceSessionId, result.transfer.id, {
+              idempotency_key: `launch-${result.transfer.id}`,
+            });
+            finalResult = { ...result, ...retried };
+          } catch (retryError) {
+            toast.error("Could not deliver the handoff context yet.", {
+              description: retryError instanceof Error ? retryError.message : undefined,
+            });
+          }
+        }
+        if (finalResult.transfer && finalResult.transfer.status !== "promoted") {
+          setSessionTransferResult(finalResult);
+          rememberForkSource(finalResult.session.id, sourceSessionId);
+          insertCreatedRowIntoCaches(queryClient, conversationRowFromSession(finalResult.session));
+          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+          void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
+          if (finalResult.transfer.status === "failed") {
+            toast.error("Handoff is pending. Context delivery failed.", {
+              description: finalResult.transfer.error ?? finalResult.message ?? undefined,
+            });
+          } else {
+            toast.info("Handoff is pending verification.", {
+              description: "Check the receiver summary before using the new session.",
+            });
+          }
+          return;
+        }
+      } else if (sendImmediately && !sandboxSelected && !runnerLaunchFailed) {
+        try {
           const delivery = await postEvent(
             result.session.id,
             {
@@ -995,27 +1074,21 @@ function HandoffSessionForm({
           if (delivery.rejected || delivery.denied) {
             throw new Error(delivery.reason || "The new session could not accept the handoff.");
           }
-        }
-      } catch (err) {
-        // The session already exists. Open it for recovery instead of creating a duplicate.
-        if (sendImmediately) {
+        } catch (err) {
           setSessionDraft(result.session.id, { text: result.handoffPrompt, files: [] });
+          toast.error("Handoff incomplete. The prompt is saved as a draft.", {
+            description: err instanceof Error ? err.message : undefined,
+          });
         }
-        toast.error(
-          sendImmediately
-            ? "Handoff incomplete. The prompt is saved as a draft."
-            : "Couldn't start the runner for the handed-off session.",
-          { description: err instanceof Error ? err.message : undefined },
-        );
       }
 
-      rememberForkSource(result.session.id, sourceSessionId);
-      insertCreatedRowIntoCaches(queryClient, conversationRowFromSession(result.session));
+      rememberForkSource(finalResult.session.id, sourceSessionId);
+      insertCreatedRowIntoCaches(queryClient, conversationRowFromSession(finalResult.session));
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
 
       onClose();
-      navigate(`/c/${result.session.id}`);
+      navigate(`/c/${finalResult.session.id}`);
     } catch (e) {
       const message = e instanceof Error ? e.message : "Couldn't hand off the session. Try again.";
       setError(message);
@@ -1711,25 +1784,62 @@ function HandoffSessionForm({
             onClose();
             navigate(`/bots/${encodeURIComponent(selectedBot.slug)}`);
           }}
-          onResult={(updated: BotHandoffTransferResult) => {
+          onResult={(updated: BotHandoffTransferPanelResult) => {
+            if (!("bot" in updated)) return;
+            const botUpdated = updated as BotHandoffTransferResult;
             setHandoffTransferResult((previous) => {
               if (!previous) return previous;
               return {
                 ...previous,
-                ...updated,
-                bot: updated.bot ?? previous.bot,
-                session: updated.session ?? previous.session,
-                session_id: updated.session_id ?? previous.session_id,
-                handoff_prompt: updated.handoff_prompt ?? previous.handoff_prompt,
-                exchange: updated.exchange ?? previous.exchange,
-                transfer: updated.transfer,
-                transfer_id: updated.transfer_id,
-                transfer_status: updated.transfer_status,
+                ...botUpdated,
+                bot: botUpdated.bot ?? previous.bot,
+                session: botUpdated.session ?? previous.session,
+                session_id: botUpdated.session_id ?? previous.session_id,
+                handoff_prompt: botUpdated.handoff_prompt ?? previous.handoff_prompt,
+                exchange: botUpdated.exchange ?? previous.exchange,
+                transfer: botUpdated.transfer,
+                transfer_id: botUpdated.transfer_id,
+                transfer_status: botUpdated.transfer_status,
               };
             });
-            if (updated.transfer_status === "promoted") {
+            if (botUpdated.transfer_status === "promoted") {
               toast.success("Handoff verified and promoted.");
-            } else if (updated.transfer_status === "returned") {
+            } else if (botUpdated.transfer_status === "returned") {
+              toast.info("Returned to the original source session.");
+            }
+          }}
+        />
+      )}
+
+      {sessionTransferResult?.transfer && (
+        <BotHandoffTransferPanel
+          botId=""
+          sourceSessionId={sourceSessionId}
+          transfer={sessionTransferResult.transfer}
+          testIdPrefix="handoff-session-transfer"
+          onClose={() => {
+            const wasPromoted = sessionTransferResult.transfer?.status === "promoted";
+            setSessionTransferResult(null);
+            onClose();
+            if (wasPromoted) navigate(`/c/${sessionTransferResult.session.id}`);
+          }}
+          onResult={(updated: BotHandoffTransferPanelResult) => {
+            if (!("source_session_id" in updated)) return;
+            const sessionUpdated = updated as SessionHandoffTransferResult;
+            setSessionTransferResult((previous) => {
+              if (!previous) return previous;
+              return {
+                ...previous,
+                ...sessionUpdated,
+                handoffPrompt: sessionUpdated.handoff_prompt ?? previous.handoffPrompt,
+                transfer: sessionUpdated.transfer,
+                transfer_id: sessionUpdated.transfer_id,
+                transfer_status: sessionUpdated.transfer_status,
+              };
+            });
+            if (sessionUpdated.transfer_status === "promoted") {
+              toast.success("Handoff verified and promoted.");
+            } else if (sessionUpdated.transfer_status === "returned") {
               toast.info("Returned to the original source session.");
             }
           }}

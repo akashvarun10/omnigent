@@ -19,11 +19,12 @@ from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.bot_store import PRIMARY_BOT_ID, clear_bot_store_cache
+from omnigent.stores.bot_store import PRIMARY_BOT_ID, BotStore, clear_bot_store_cache
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import (
     HANDOFF_SOURCE_LABEL_KEY,
     HANDOFF_STATUS_LABEL_KEY,
+    HANDOFF_TOOL_FREE_LABEL_KEY,
     HANDOFF_TRANSFER_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -87,7 +88,7 @@ def _append_message(
     response_id = f"resp_{uuid.uuid4().hex}"
     data = MessageData(
         role=role,
-        agent=agent,
+        agent=agent if agent is not None else ("receiver" if role == "assistant" else None),
         content=[{"type": "input_text" if role == "user" else "output_text", "text": text}],
     )
     stored = conv_store.append(
@@ -232,9 +233,10 @@ async def test_verified_switch_pi_claude_round_trip_promotes_only_after_match(
         assert target_conv.labels[HANDOFF_SOURCE_LABEL_KEY] == home_id
         assert target_conv.labels[HANDOFF_TRANSFER_LABEL_KEY] == body["transfer_id"]
         assert target_conv.labels[HANDOFF_STATUS_LABEL_KEY] == "pending"
+        assert target_conv.labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "1"
         assert len(receiver.dispatches) == 1
         assert receiver.dispatches[0]["session_id"] == target_id
-        assert receiver.dispatches[0]["tools"] == []
+        assert receiver.dispatches[0]["tools"] is None
         assert _UNIQUE_FACT in receiver.dispatches[0]["text"]
 
         # Duplicate start with the same idempotency key reuses the pending target.
@@ -279,6 +281,7 @@ async def test_verified_switch_pi_claude_round_trip_promotes_only_after_match(
         assert promoted_target.model_override == "provider/verified-model"
         assert promoted_target.reasoning_effort == "high"
         assert promoted_target.labels[HANDOFF_STATUS_LABEL_KEY] == "promoted"
+        assert promoted_target.labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "0"
 
         # Duplicate receipt/verify is idempotent: no second promotion or exchange.
         before_exchanges = (
@@ -636,8 +639,9 @@ async def test_manual_session_to_bot_handoff_waits_for_verification_then_promote
         assert target_id != source_id
         assert _UNIQUE_FACT in sbody["transfer"]["transfer_prompt"]
         assert "Continue the rollout" in sbody["transfer"]["transfer_prompt"]
-        assert receiver.dispatches[0]["tools"] == []
+        assert receiver.dispatches[0]["tools"] is None
         assert receiver.dispatches[0]["session_id"] == target_id
+        assert conv_store.get_conversation(target_id).labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "1"
         # Target is not Home Chat yet.
         bot_pending = (await client.get(f"/v1/bots/{bot_id}", headers=_OWNER_HEADERS)).json()[
             "bot"
@@ -678,3 +682,571 @@ async def test_manual_session_to_bot_handoff_waits_for_verification_then_promote
         assert receiver.dispatches[1]["tools"] is None
     finally:
         app.state.session_event_dispatch = original_dispatch
+
+
+@pytest.mark.parametrize(
+    ("summary", "label"),
+    [
+        ("Deploy the release to production using build 1234", "missing polarity"),
+        ("Do not deploy the release to production using build 5678", "changed number"),
+    ],
+)
+async def test_polarity_and_number_changes_never_promote(
+    verified_env: dict[str, Any], summary: str, label: str
+) -> None:
+    env = verified_env
+    app: FastAPI = env["app"]
+    client: httpx.AsyncClient = env["client"]
+    conv_store: SqlAlchemyConversationStore = env["conv_store"]
+    fact = "Do not deploy the release to production using build 1234"
+    setup = await _setup_bot(
+        env,
+        source_harness="pi-native",
+        target_harness="claude-native",
+        fact=fact,
+    )
+    home_id = setup["home_id"]
+    receiver = FakeReceiver(lambda _record: summary)
+    receiver.conv_store = conv_store
+    original_dispatch = app.state.session_event_dispatch
+    app.state.session_event_dispatch = receiver.dispatch
+    try:
+        started = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": setup["target_agent"]["id"], "host_type": "external"},
+        )
+        assert started.status_code == 201, started.text
+        transfer_id = started.json()["transfer_id"]
+        target_id = started.json()["session_id"]
+        verified = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{transfer_id}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert verified.status_code == 200, verified.text
+        body = verified.json()
+        assert body["transfer_status"] == "mismatch", label
+        assert body["verified"] is False, label
+        assert body["missing_facts"], label
+        bot = (await client.get(f"/v1/bots/{PRIMARY_BOT_ID}", headers=_OWNER_HEADERS)).json()[
+            "bot"
+        ]
+        assert bot["home_session_id"] == home_id, label
+        assert bot["home_session_id"] != target_id, label
+    finally:
+        app.state.session_event_dispatch = original_dispatch
+
+
+async def test_missing_stale_overlapping_and_tool_activity_receipts_never_promote(
+    verified_env: dict[str, Any],
+) -> None:
+    env = verified_env
+    app: FastAPI = env["app"]
+    client: httpx.AsyncClient = env["client"]
+    conv_store: SqlAlchemyConversationStore = env["conv_store"]
+    bot_store: BotStore = env["bot_store"]
+    setup = await _setup_bot(env, source_harness="pi-native", target_harness="claude-native")
+    home_id = setup["home_id"]
+
+    async def start_without_summary() -> tuple[str, str]:
+        receiver = FakeReceiver(lambda _record: None)
+        receiver.conv_store = conv_store
+        original_dispatch = app.state.session_event_dispatch
+        app.state.session_event_dispatch = receiver.dispatch
+        try:
+            started = await client.post(
+                f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
+                headers=_OWNER_HEADERS,
+                json={"agent_id": setup["target_agent"]["id"], "host_type": "external"},
+            )
+            assert started.status_code == 201, started.text
+            return started.json()["transfer_id"], started.json()["session_id"]
+        finally:
+            app.state.session_event_dispatch = original_dispatch
+
+    # Missing receipt ID fails closed.
+    transfer_id, target_id = await start_without_summary()
+    transfer = bot_store.get_handoff_transfer_readonly(_OWNER, transfer_id)
+    assert transfer is not None
+    _append_message(conv_store, target_id, "assistant", _complete_summary({}))
+    bot_store.put_handoff_transfer(
+        _OWNER,
+        transfer.model_copy(update={"dispatched_item_id": None, "delivery_receipt_id": None}),
+    )
+    missing = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{transfer_id}/verify",
+        headers=_OWNER_HEADERS,
+    )
+    assert missing.status_code == 200, missing.text
+    assert missing.json()["transfer_status"] == "failed"
+    assert "Missing delivery receipt" in (missing.json()["transfer"].get("error") or "")
+
+    # Stale receipt ID pointing at another item fails closed.
+    transfer_id, target_id = await start_without_summary()
+    transfer = bot_store.get_handoff_transfer_readonly(_OWNER, transfer_id)
+    assert transfer is not None
+    _append_message(conv_store, target_id, "assistant", _complete_summary({}))
+    bot_store.put_handoff_transfer(
+        _OWNER,
+        transfer.model_copy(update={"dispatched_item_id": "stale_other_attempt"}),
+    )
+    stale = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{transfer_id}/verify",
+        headers=_OWNER_HEADERS,
+    )
+    assert stale.status_code == 200, stale.text
+    assert stale.json()["transfer_status"] == "failed"
+    assert "not found" in (stale.json()["transfer"].get("error") or "").lower()
+
+    # Overlapping later turn must not satisfy this attempt.
+    transfer_id, target_id = await start_without_summary()
+    _append_message(conv_store, target_id, "user", "A newer overlapping turn")
+    _append_message(conv_store, target_id, "assistant", _complete_summary({}))
+    overlapping = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{transfer_id}/verify",
+        headers=_OWNER_HEADERS,
+    )
+    assert overlapping.status_code == 200, overlapping.text
+    assert overlapping.json()["transfer_status"] == "failed"
+    assert "Another user turn" in (overlapping.json()["transfer"].get("error") or "")
+
+    # Tool activity during verification fails closed even if the summary matches.
+    # Start a fresh transfer and append a tool call before the matching summary.
+    original_dispatch = app.state.session_event_dispatch
+
+    async def tool_receiving_dispatch(
+        ctx: Any, session_id: str, event_body: Any
+    ) -> dict[str, Any]:
+        stable_id = event_body.data.get("stable_id") or getattr(ctx, "input_id", None)
+        user_item = _append_message(
+            conv_store,
+            session_id,
+            "user",
+            event_body.data["content"][0]["text"],
+            stable_id=stable_id,
+        )
+        conv_store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="function_call",
+                    response_id="tool_resp",
+                    data=__import__(
+                        "omnigent.entities.conversation", fromlist=["FunctionCallData"]
+                    ).FunctionCallData(
+                        agent="receiver",
+                        name="bash",
+                        arguments='{"command": "pwd"}',
+                        call_id="call_tool_activity",
+                    ),
+                )
+            ],
+        )
+        _append_message(
+            conv_store, session_id, "assistant", _complete_summary({}), agent="receiver"
+        )
+        return {"queued": True, "item_id": user_item.id}
+
+    app.state.session_event_dispatch = tool_receiving_dispatch
+    try:
+        started = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": setup["target_agent"]["id"], "host_type": "external"},
+        )
+        assert started.status_code == 201, started.text
+        tool_transfer_id = started.json()["transfer_id"]
+    finally:
+        app.state.session_event_dispatch = original_dispatch
+    tool_verify = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{tool_transfer_id}/verify",
+        headers=_OWNER_HEADERS,
+    )
+    assert tool_verify.status_code == 200, tool_verify.text
+    assert tool_verify.json()["transfer_status"] == "failed"
+    assert "Tool activity" in (tool_verify.json()["transfer"].get("error") or "")
+
+    bot = (await client.get(f"/v1/bots/{PRIMARY_BOT_ID}", headers=_OWNER_HEADERS)).json()["bot"]
+    assert bot["home_session_id"] == home_id
+
+
+async def test_real_dispatch_persists_tool_free_receipt_and_policy_denies_tools(
+    verified_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = verified_env
+    client: httpx.AsyncClient = env["client"]
+    conv_store: SqlAlchemyConversationStore = env["conv_store"]
+    setup = await _setup_bot(env, source_harness="pi-native", target_harness="claude-sdk")
+    home_id = setup["home_id"]
+    forwarded: list[dict[str, Any]] = []
+
+    def runner_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            import json
+
+            forwarded.append(json.loads(request.content))
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner_handler), base_url="http://runner.test"
+    ) as fake_runner:
+
+        async def resolve_runner(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            return fake_runner
+
+        monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve_runner)
+        started = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": setup["target_agent"]["id"], "host_type": "external"},
+        )
+    assert started.status_code == 201, started.text
+    body = started.json()
+    assert body["transfer_status"] == "delivered", body
+    assert body["transfer"]["delivery_status"] == "accepted"
+    target_id = body["session_id"]
+    receipt_id = body["transfer"]["dispatched_item_id"]
+    assert receipt_id
+    receipt = conv_store.get_item(target_id, receipt_id)
+    assert receipt is not None, (
+        body["transfer"],
+        [
+            item.model_dump()
+            for item in conv_store.list_items(target_id, limit=10, order="asc").data
+        ],
+    )
+    assert isinstance(receipt.data, MessageData)
+    assert receipt.data.role == "user"
+    assert _UNIQUE_FACT in str(receipt.data.content)
+    assert receipt.status == "completed"
+    assert conv_store.get_conversation(target_id).labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "1"
+    assert forwarded and _UNIQUE_FACT in str(forwarded[-1])
+
+    # The server policy gate denies every tool call while the target is pending.
+    evaluate_before = await client.post(
+        f"/v1/sessions/{target_id}/policies/evaluate",
+        headers={**_OWNER_HEADERS, "Content-Type": "application/json"},
+        json={
+            "event": {
+                "type": "PHASE_TOOL_CALL",
+                "target": "",
+                "data": {"name": "Bash", "arguments": {"command": "echo should-not-run"}},
+                "context": {"harness": "claude-sdk"},
+            }
+        },
+    )
+    assert evaluate_before.status_code == 200, evaluate_before.text
+    assert evaluate_before.json()["result"] == "POLICY_ACTION_DENY"
+    assert "tool-free" in (evaluate_before.json().get("reason") or "").lower()
+
+    _append_message(conv_store, target_id, "assistant", _complete_summary({}))
+    verified = await client.post(
+        f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{body['transfer_id']}/verify",
+        headers=_OWNER_HEADERS,
+    )
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["transfer_status"] == "promoted"
+    assert conv_store.get_conversation(target_id).labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "0"
+    bot = (await client.get(f"/v1/bots/{PRIMARY_BOT_ID}", headers=_OWNER_HEADERS)).json()["bot"]
+    assert bot["home_session_id"] == target_id
+    assert home_id in bot["thread_session_ids"]
+
+
+async def test_manual_session_handoff_verifies_and_return_to_source(
+    verified_env: dict[str, Any],
+) -> None:
+    env = verified_env
+    app: FastAPI = env["app"]
+    client: httpx.AsyncClient = env["client"]
+    conv_store: SqlAlchemyConversationStore = env["conv_store"]
+    await client.get("/v1/bots", headers=_OWNER_HEADERS)
+    source_agent = await create_test_agent(
+        client,
+        name="session-handoff-source",
+        user=_OWNER,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    target_agent = await create_test_agent(
+        client,
+        name="session-handoff-target",
+        user=_OWNER,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    source_resp = await client.post(
+        "/v1/sessions",
+        headers=_OWNER_HEADERS,
+        json={"agent_id": source_agent["id"], "title": "Manual session source"},
+    )
+    assert source_resp.status_code == 201, source_resp.text
+    source_id = source_resp.json()["id"]
+    _append_message(conv_store, source_id, "user", _UNIQUE_FACT)
+    source_items_before = [
+        item.id for item in conv_store.list_items(source_id, limit=100, order="asc").data
+    ]
+
+    receiver = FakeReceiver(lambda record: _complete_summary(record))
+    receiver.conv_store = conv_store
+    original_dispatch = app.state.session_event_dispatch
+    app.state.session_event_dispatch = receiver.dispatch
+    try:
+        started = await client.post(
+            f"/v1/sessions/{source_id}/handoff",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": target_agent["id"], "mode": "status"},
+        )
+        assert started.status_code == 201, started.text
+        body = started.json()
+        assert body["transfer_status"] == "delivered"
+        assert body["transfer"]["delivery_status"] == "accepted"
+        target_id = body["session"]["id"]
+        transfer_id = body["transfer_id"]
+        target_conv = conv_store.get_conversation(target_id)
+        assert target_conv is not None
+        assert target_conv.labels[HANDOFF_TRANSFER_LABEL_KEY] == transfer_id
+        assert target_conv.labels[HANDOFF_STATUS_LABEL_KEY] == "pending"
+        assert target_conv.labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "1"
+        assert receiver.dispatches[0]["session_id"] == target_id
+        assert receiver.dispatches[0]["tools"] is None
+        assert _UNIQUE_FACT in receiver.dispatches[0]["text"]
+        # Pending target does not alter the source transcript.
+        assert [
+            item.id for item in conv_store.list_items(source_id, limit=100, order="asc").data
+        ] == source_items_before
+
+        # Replay of retry with the same key is idempotent after a delivered attempt.
+        verified = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{transfer_id}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["transfer_status"] == "promoted"
+        promoted_target = conv_store.get_conversation(target_id)
+        assert promoted_target is not None
+        assert promoted_target.labels[HANDOFF_STATUS_LABEL_KEY] == "promoted"
+        assert promoted_target.labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "0"
+        again = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{transfer_id}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert again.status_code == 200, again.text
+        assert again.json()["transfer_status"] == "promoted"
+
+        # A mismatched manual handoff stays pending, requires confirmation, and can be returned.
+        mismatch_receiver = FakeReceiver(lambda _record: "Only a vague transcript echo.")
+        mismatch_receiver.conv_store = conv_store
+        app.state.session_event_dispatch = mismatch_receiver.dispatch
+        second = await client.post(
+            f"/v1/sessions/{source_id}/handoff",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": target_agent["id"], "mode": "status"},
+        )
+        assert second.status_code == 201, second.text
+        second_body = second.json()
+        second_transfer_id = second_body["transfer_id"]
+        second_target_id = second_body["session"]["id"]
+        mismatch = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{second_transfer_id}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert mismatch.status_code == 200, mismatch.text
+        assert mismatch.json()["transfer_status"] == "mismatch"
+        assert mismatch.json()["missing_facts"]
+        bad_confirm = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{second_transfer_id}/confirm",
+            headers=_OWNER_HEADERS,
+            json={"confirm_incomplete": False},
+        )
+        assert bad_confirm.status_code == 400
+        returned = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{second_transfer_id}/return-to-source",
+            headers=_OWNER_HEADERS,
+            json={"idempotency_key": "return-manual-1"},
+        )
+        assert returned.status_code == 200, returned.text
+        assert returned.json()["transfer_status"] == "returned"
+        returned_target = conv_store.get_conversation(second_target_id)
+        assert returned_target is not None
+        assert returned_target.archived is True
+        assert returned_target.labels[HANDOFF_STATUS_LABEL_KEY] == "returned"
+        assert returned_target.labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "0"
+        return_replay = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{second_transfer_id}/return-to-source",
+            headers=_OWNER_HEADERS,
+            json={"idempotency_key": "return-manual-1"},
+        )
+        assert return_replay.status_code == 200, return_replay.text
+        assert return_replay.json()["transfer_status"] == "returned"
+    finally:
+        app.state.session_event_dispatch = original_dispatch
+
+
+async def test_manual_session_handoff_stale_source_blocks_then_retry_recaptures(
+    verified_env: dict[str, Any],
+) -> None:
+    env = verified_env
+    app: FastAPI = env["app"]
+    client: httpx.AsyncClient = env["client"]
+    conv_store: SqlAlchemyConversationStore = env["conv_store"]
+    await client.get("/v1/bots", headers=_OWNER_HEADERS)
+    source_agent = await create_test_agent(
+        client,
+        name="session-race-source",
+        user=_OWNER,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    target_agent = await create_test_agent(
+        client,
+        name="session-race-target",
+        user=_OWNER,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    source_resp = await client.post(
+        "/v1/sessions",
+        headers=_OWNER_HEADERS,
+        json={"agent_id": source_agent["id"], "title": "Race source"},
+    )
+    assert source_resp.status_code == 201, source_resp.text
+    source_id = source_resp.json()["id"]
+    _append_message(conv_store, source_id, "user", _UNIQUE_FACT)
+    new_fact = "Also update the rollback plan for release 1234."
+    summaries = iter(
+        [
+            _complete_summary({}),
+            _complete_summary({}) + " " + new_fact,
+        ]
+    )
+    receiver = FakeReceiver(lambda _record: next(summaries))
+    receiver.conv_store = conv_store
+    original_dispatch = app.state.session_event_dispatch
+    app.state.session_event_dispatch = receiver.dispatch
+    try:
+        started = await client.post(
+            f"/v1/sessions/{source_id}/handoff",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": target_agent["id"], "mode": "status"},
+        )
+        assert started.status_code == 201, started.text
+        transfer_id = started.json()["transfer_id"]
+        target_id = started.json()["session"]["id"]
+        _append_message(conv_store, source_id, "user", new_fact)
+        stale = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{transfer_id}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert stale.status_code == 200, stale.text
+        assert stale.json()["transfer_status"] == "stale_source"
+        retried = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{transfer_id}/retry",
+            headers=_OWNER_HEADERS,
+            json={"idempotency_key": "retry-manual-race"},
+        )
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["transfer_status"] == "delivered"
+        assert len(receiver.dispatches) == 2
+        assert new_fact in receiver.dispatches[1]["text"]
+        replay = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{transfer_id}/retry",
+            headers=_OWNER_HEADERS,
+            json={"idempotency_key": "retry-manual-race"},
+        )
+        assert replay.status_code == 200, replay.text
+        assert len(receiver.dispatches) == 2
+        verified = await client.post(
+            f"/v1/sessions/{source_id}/handoffs/{transfer_id}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["transfer_status"] == "promoted"
+        assert (
+            conv_store.get_conversation(target_id).labels[HANDOFF_STATUS_LABEL_KEY] == "promoted"
+        )
+    finally:
+        app.state.session_event_dispatch = original_dispatch
+
+
+async def test_real_dispatch_manual_session_handoff_uses_verified_boundary(
+    verified_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = verified_env
+    client: httpx.AsyncClient = env["client"]
+    conv_store: SqlAlchemyConversationStore = env["conv_store"]
+    await client.get("/v1/bots", headers=_OWNER_HEADERS)
+    source_agent = await create_test_agent(
+        client,
+        name="real-session-source",
+        user=_OWNER,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    target_agent = await create_test_agent(
+        client,
+        name="real-session-target",
+        user=_OWNER,
+        executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
+    )
+    source = await client.post(
+        "/v1/sessions",
+        headers=_OWNER_HEADERS,
+        json={"agent_id": source_agent["id"], "title": "Real dispatch source"},
+    )
+    assert source.status_code == 201, source.text
+    source_id = source.json()["id"]
+    _append_message(conv_store, source_id, "user", _UNIQUE_FACT)
+    forwarded: list[dict[str, Any]] = []
+
+    def runner_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            import json
+
+            forwarded.append(json.loads(request.content))
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner_handler), base_url="http://runner.test"
+    ) as fake_runner:
+
+        async def resolve_runner(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            return fake_runner
+
+        monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve_runner)
+        started = await client.post(
+            f"/v1/sessions/{source_id}/handoff",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": target_agent["id"], "mode": "status"},
+        )
+    assert started.status_code == 201, started.text
+    body = started.json()
+    assert body["transfer_status"] == "delivered", body
+    target_id = body["session"]["id"]
+    receipt_id = body["transfer"]["dispatched_item_id"]
+    receipt = conv_store.get_item(target_id, receipt_id)
+    assert receipt is not None
+    assert isinstance(receipt.data, MessageData)
+    assert receipt.data.role == "user"
+    assert receipt.status == "completed"
+    assert forwarded and _UNIQUE_FACT in str(forwarded[-1])
+
+    evaluate = await client.post(
+        f"/v1/sessions/{target_id}/policies/evaluate",
+        headers={**_OWNER_HEADERS, "Content-Type": "application/json"},
+        json={
+            "event": {
+                "type": "PHASE_TOOL_CALL",
+                "target": "",
+                "data": {"name": "Bash", "arguments": {"command": "echo blocked"}},
+                "context": {"harness": "claude-sdk"},
+            }
+        },
+    )
+    assert evaluate.status_code == 200, evaluate.text
+    assert evaluate.json()["result"] == "POLICY_ACTION_DENY"
+
+    _append_message(conv_store, target_id, "assistant", _complete_summary({}))
+    verified = await client.post(
+        f"/v1/sessions/{source_id}/handoffs/{body['transfer_id']}/verify",
+        headers=_OWNER_HEADERS,
+    )
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["transfer_status"] == "promoted"
+    assert conv_store.get_conversation(target_id).labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "0"

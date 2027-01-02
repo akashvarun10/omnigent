@@ -218,6 +218,11 @@ async def test_handoff_cross_harness_antigravity_native_and_no_inference_snapsho
         name="claude-agent",
         executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
     )
+    pi_agent = await create_test_agent(
+        client,
+        name="pi-agent",
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
 
     source = await _create_session(client, claude_agent["id"], title="SDK research")
     _seed_items(db_uri, source["id"])
@@ -245,15 +250,23 @@ async def test_handoff_cross_harness_antigravity_native_and_no_inference_snapsho
             )
         )
 
-    resp = await client.post(
+    # Antigravity has no pre-execution tool policy hook, so verified handoff fails closed.
+    unsupported = await client.post(
         f"/v1/sessions/{source['id']}/handoff",
         json={"agent_id": agy_agent["id"], "mode": "transcript"},
+    )
+    assert unsupported.status_code == 400
+    assert "not supported" in unsupported.text
+
+    resp = await client.post(
+        f"/v1/sessions/{source['id']}/handoff",
+        json={"agent_id": pi_agent["id"], "mode": "transcript"},
     )
     assert resp.status_code == 201, resp.text
     body = resp.json()
     handed_off = body["session"]
 
-    assert handed_off["harness"] == "antigravity-native"
+    assert handed_off["harness"] == "pi-native"
     assert handed_off["title"] == "Handoff from SDK research"
     assert handed_off["labels"][HANDOFF_SOURCE_LABEL_KEY] == source["id"]
     assert handed_off["labels"][HANDOFF_MODE_LABEL_KEY] == "transcript"
@@ -266,7 +279,7 @@ async def test_handoff_cross_harness_antigravity_native_and_no_inference_snapsho
     assert stored_target is not None
     assert stored_target.inference_snapshot is None
 
-    # Reverse direction: antigravity-native -> claude-sdk
+    # Reverse direction: pi-native -> claude-sdk
     resp_back = await client.post(
         f"/v1/sessions/{handed_off['id']}/handoff",
         json={"agent_id": claude_agent["id"], "mode": "status"},
@@ -274,7 +287,7 @@ async def test_handoff_cross_harness_antigravity_native_and_no_inference_snapsho
     assert resp_back.status_code == 201, resp_back.text
     back_body = resp_back.json()
     assert back_body["session"]["harness"] == "claude-sdk"
-    assert back_body["session"]["labels"][HANDOFF_SOURCE_HARNESS_LABEL_KEY] == "antigravity-native"
+    assert back_body["session"]["labels"][HANDOFF_SOURCE_HARNESS_LABEL_KEY] == "pi-native"
 
 
 async def test_handoff_child_and_side_chat_create_top_level_session(

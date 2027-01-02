@@ -317,7 +317,7 @@ export interface BotHandoffStructuredTransfer {
 export interface BotHandoffTransfer {
   id: string;
   bot_id: string;
-  kind: "runtime_switch" | "session_to_bot" | "bot_to_session";
+  kind: "runtime_switch" | "session_to_bot" | "bot_to_session" | "session_handoff";
   status: BotHandoffTransferStatus;
   delivery_status: BotHandoffDeliveryStatus;
   delivery_receipt_id: string | null;
@@ -1003,4 +1003,77 @@ export async function confirmBotHandoffTransfer(
     },
   );
   return readJsonOrThrow<BotHandoffTransferResult>(res);
+}
+
+export interface SessionHandoffTransferResult {
+  transfer: BotHandoffTransfer;
+  transfer_id: string;
+  transfer_status: BotHandoffTransferStatus;
+  session_id: string | null;
+  source_session_id: string;
+  handoff_prompt: string;
+  missing_facts: string[];
+  verified: boolean;
+}
+
+export async function verifySessionHandoffTransfer(
+  sourceId: string,
+  transferId: string,
+): Promise<SessionHandoffTransferResult> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sourceId)}/handoffs/${encodeURIComponent(transferId)}/verify`,
+    { method: "POST", retryRateLimited: true },
+  );
+  return readJsonOrThrow<SessionHandoffTransferResult>(res);
+}
+
+export async function retrySessionHandoffTransfer(
+  sourceId: string,
+  transferId: string,
+  payload: BotHandoffTransferActionPayload = {},
+): Promise<SessionHandoffTransferResult> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sourceId)}/handoffs/${encodeURIComponent(transferId)}/retry`,
+    {
+      method: "POST",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  return readJsonOrThrow<SessionHandoffTransferResult>(res);
+}
+
+export async function returnSessionHandoffTransferToSource(
+  sourceId: string,
+  transferId: string,
+  payload: BotHandoffTransferActionPayload = {},
+): Promise<SessionHandoffTransferResult> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sourceId)}/handoffs/${encodeURIComponent(transferId)}/return-to-source`,
+    {
+      method: "POST",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  return readJsonOrThrow<SessionHandoffTransferResult>(res);
+}
+
+export async function confirmSessionHandoffTransfer(
+  sourceId: string,
+  transferId: string,
+  payload: BotHandoffTransferActionPayload = {},
+): Promise<SessionHandoffTransferResult> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sourceId)}/handoffs/${encodeURIComponent(transferId)}/confirm`,
+    {
+      method: "POST",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, confirm_incomplete: true }),
+    },
+  );
+  return readJsonOrThrow<SessionHandoffTransferResult>(res);
 }

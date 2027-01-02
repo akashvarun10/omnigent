@@ -6,18 +6,26 @@ import { Button } from "@/components/ui/button";
 import { BOTS_QUERY_KEY, botQueryKey } from "@/hooks/useBots";
 import {
   confirmBotHandoffTransfer,
+  confirmSessionHandoffTransfer,
   retryBotHandoffTransfer,
+  retrySessionHandoffTransfer,
   returnBotHandoffTransferToSource,
+  returnSessionHandoffTransferToSource,
   verifyBotHandoffTransfer,
+  verifySessionHandoffTransfer,
   type BotHandoffTransfer,
   type BotHandoffTransferResult,
   type BotHandoffTransferStatus,
+  type SessionHandoffTransferResult,
 } from "@/lib/botsApi";
+
+export type BotHandoffTransferPanelResult = BotHandoffTransferResult | SessionHandoffTransferResult;
 
 export interface BotHandoffTransferPanelProps {
   botId: string;
+  sourceSessionId?: string;
   transfer: BotHandoffTransfer;
-  onResult: (result: BotHandoffTransferResult) => void;
+  onResult: (result: BotHandoffTransferPanelResult) => void;
   onBeforeRetry?: () => Promise<void>;
   onClose?: () => void;
   testIdPrefix: string;
@@ -54,6 +62,7 @@ function statusVariant(status: BotHandoffTransferStatus) {
 
 export function BotHandoffTransferPanel({
   botId,
+  sourceSessionId,
   transfer,
   onResult,
   onBeforeRetry,
@@ -70,7 +79,7 @@ export function BotHandoffTransferPanel({
   }, [transfer.id, transfer.status]);
 
   async function run(
-    action: () => Promise<BotHandoffTransferResult>,
+    action: () => Promise<BotHandoffTransferPanelResult>,
     before?: () => Promise<void>,
   ) {
     if (busy) return;
@@ -81,7 +90,7 @@ export function BotHandoffTransferPanel({
       const result = await action();
       onResult(result);
       void queryClient.invalidateQueries({ queryKey: BOTS_QUERY_KEY });
-      void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
+      if (botId) void queryClient.invalidateQueries({ queryKey: botQueryKey(botId) });
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update the transfer.");
@@ -189,7 +198,13 @@ export function BotHandoffTransferPanel({
             variant="secondary"
             disabled={busy}
             data-testid={`${testIdPrefix}-transfer-verify`}
-            onClick={() => void run(() => verifyBotHandoffTransfer(botId, transfer.id))}
+            onClick={() =>
+              void run(() =>
+                sourceSessionId
+                  ? verifySessionHandoffTransfer(sourceSessionId, transfer.id)
+                  : verifyBotHandoffTransfer(botId, transfer.id),
+              )
+            }
           >
             Check verification
           </Button>
@@ -204,9 +219,13 @@ export function BotHandoffTransferPanel({
             onClick={() =>
               void run(
                 () =>
-                  retryBotHandoffTransfer(botId, transfer.id, {
-                    idempotency_key: `retry-${transfer.id}-${transfer.updated_at}`,
-                  }),
+                  sourceSessionId
+                    ? retrySessionHandoffTransfer(sourceSessionId, transfer.id, {
+                        idempotency_key: `retry-${transfer.id}-${transfer.updated_at}`,
+                      })
+                    : retryBotHandoffTransfer(botId, transfer.id, {
+                        idempotency_key: `retry-${transfer.id}-${transfer.updated_at}`,
+                      }),
                 onBeforeRetry,
               )
             }
@@ -224,9 +243,13 @@ export function BotHandoffTransferPanel({
             data-testid={`${testIdPrefix}-transfer-return`}
             onClick={() =>
               void run(() =>
-                returnBotHandoffTransferToSource(botId, transfer.id, {
-                  idempotency_key: `return-${transfer.id}`,
-                }),
+                sourceSessionId
+                  ? returnSessionHandoffTransferToSource(sourceSessionId, transfer.id, {
+                      idempotency_key: `return-${transfer.id}`,
+                    })
+                  : returnBotHandoffTransferToSource(botId, transfer.id, {
+                      idempotency_key: `return-${transfer.id}`,
+                    }),
               )
             }
           >
@@ -243,9 +266,13 @@ export function BotHandoffTransferPanel({
             data-testid={`${testIdPrefix}-transfer-confirm`}
             onClick={() =>
               void run(() =>
-                confirmBotHandoffTransfer(botId, transfer.id, {
-                  idempotency_key: `confirm-${transfer.id}`,
-                }),
+                sourceSessionId
+                  ? confirmSessionHandoffTransfer(sourceSessionId, transfer.id, {
+                      idempotency_key: `confirm-${transfer.id}`,
+                    })
+                  : confirmBotHandoffTransfer(botId, transfer.id, {
+                      idempotency_key: `confirm-${transfer.id}`,
+                    }),
               )
             }
           >

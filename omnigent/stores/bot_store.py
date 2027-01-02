@@ -303,7 +303,7 @@ class BotHandoffTransferRecord(BaseModel):
 
     id: str
     bot_id: str
-    kind: Literal["runtime_switch", "session_to_bot", "bot_to_session"]
+    kind: Literal["runtime_switch", "session_to_bot", "bot_to_session", "session_handoff"]
     status: Literal[
         "pending",
         "delivered",

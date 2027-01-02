@@ -1405,6 +1405,21 @@ def register_hooks_routes(
                 f"Session {session_id!r} not found.",
                 code=ErrorCode.NOT_FOUND,
             )
+        from omnigent.stores.conversation_store import HANDOFF_TOOL_FREE_LABEL_KEY
+
+        if (
+            phase == Phase.TOOL_CALL
+            and (conv.labels or {}).get(HANDOFF_TOOL_FREE_LABEL_KEY) == "1"
+        ):
+            return Response(
+                content=json.dumps(
+                    {
+                        "result": "POLICY_ACTION_DENY",
+                        "reason": "Verified handoff verification turns are tool-free.",
+                    }
+                ),
+                media_type="application/json",
+            )
         # Dedup the native request-phase gate. A native session's
         # ``UserPromptSubmit`` hook posts ``PHASE_REQUEST`` here for *every*
         # prompt, but a web-UI prompt was already gated server-side by

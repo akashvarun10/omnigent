@@ -457,7 +457,7 @@ async def test_live_model_sync_and_switch_runtime(bots_env: dict[str, Any]) -> N
         client,
         name="agent-codex",
         user=_OWNER,
-        executor={"type": "omnigent", "config": {"harness": "codex"}},
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
     )
     agent_ag = await create_test_agent(
         client,
@@ -551,26 +551,14 @@ async def test_live_model_sync_and_switch_runtime(bots_env: dict[str, Any]) -> N
     assert new_conv.labels[BOT_ID_LABEL_KEY] == PRIMARY_BOT_ID
     assert new_conv.host_id is None
 
-    # antigravity-native always creates a fresh session rather than switching in place.
+    # Unsupported harnesses fail closed for verified tool-free handoffs.
     ag_first = await client.post(
         f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
         headers=_OWNER_HEADERS,
         json={"agent_id": agent_ag["id"], "host_type": "external"},
     )
-    assert ag_first.status_code == 201
-    ag_session_1 = ag_first.json()["session_id"]
-    ag_second = await client.post(
-        f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
-        headers=_OWNER_HEADERS,
-        json={
-            "agent_id": agent_ag["id"],
-            "model_override": "gemini-2.5-pro",
-            "host_type": "external",
-        },
-    )
-    assert ag_second.status_code == 201
-    assert ag_second.json()["switched_in_place"] is False
-    assert ag_second.json()["session_id"] != ag_session_1
+    assert ag_first.status_code == 400
+    assert "not supported" in ag_first.text
 
 
 async def test_bot_delegation_guards_defanging_and_runner_unavailable(

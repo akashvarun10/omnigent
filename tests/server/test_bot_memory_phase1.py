@@ -352,8 +352,24 @@ async def test_phase1_scoped_fts5_recall_no_memory_and_preflush(
     async def fake_dispatch(_ctx: Any, session_id: str, event_body: Any) -> dict[str, Any]:
         assert event_body.type == "message"
         prompt_text = event_body.data["content"][0]["text"]
+        stable_id = event_body.data.get("stable_id")
+        conv_store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"resp_{uuid.uuid4().hex[:8]}",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": prompt_text}],
+                    ),
+                    stable_id=stable_id,
+                )
+            ],
+        )
+        item = conv_store.get_item(session_id, stable_id) if stable_id else None
         _append_msg(conv_store, session_id, "assistant", f"Summary: {prompt_text}")
-        return {"queued": True}
+        return {"queued": True, "item_id": item.id if item else None}
 
     app.state.session_event_dispatch = fake_dispatch
     try:
