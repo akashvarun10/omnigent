@@ -19,6 +19,7 @@ from omnigent.entities.swarm import (
     SwarmRun,
     validate_swarm_graph,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_swarms import BotSwarmExecutor
 from omnigent.server.app import create_app
@@ -238,11 +239,16 @@ async def _callback(
     run_id: str,
     node_id: str,
     payload: dict[str, Any],
+    *,
+    source_session_id: str | None = None,
 ) -> httpx.Response:
+    headers = dict(_ALICE)
+    if source_session_id is not None:
+        headers[ORCHESTRATION_SOURCE_HEADER] = source_session_id
     return await client.post(
         f"/v1/swarm-runs/{run_id}/nodes/{node_id}/callback",
         json=payload,
-        headers=_ALICE,
+        headers=headers,
     )
 
 
@@ -263,6 +269,7 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
     assert initial["nodes"]["planner"]["status"] == "running"
     assert initial["nodes"]["worker-a"]["status"] == "pending"
     assert len(executor.dispatches) == 1
+    planner_session = initial["nodes"]["planner"]["session_id"]
 
     # Planner completes; both independent workers start in parallel.
     planner = await _callback(
@@ -277,12 +284,14 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
             "spend_usd": 0.05,
             "checks": [{"check": "plan covers both workers", "passed": True}],
         },
+        source_session_id=planner_session,
     )
     assert planner.status_code == 200, planner.text
     state = planner.json()["run"]
     assert state["nodes"]["worker-a"]["status"] == "running"
     assert state["nodes"]["worker-b"]["status"] == "running"
     assert len(executor.dispatches) == 3
+    worker_b_session = state["nodes"]["worker-b"]["session_id"]
 
     # Force worker-a to time out while worker-b succeeds.
     clock[0] += 301
@@ -300,7 +309,13 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
         "spend_usd": 0.2,
         "checks": [{"check": "tests cover the change", "passed": True}],
     }
-    done_b = await _callback(swarm_client, run_id, "worker-b", worker_b_payload)
+    done_b = await _callback(
+        swarm_client,
+        run_id,
+        "worker-b",
+        worker_b_payload,
+        source_session_id=worker_b_session,
+    )
     assert done_b.status_code == 200, done_b.text
     state = done_b.json()["run"]
     # Successful work is retained even though worker-a timed out.
@@ -311,7 +326,13 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
     assert state["report"]["spend"]["total_usd"] == pytest.approx(0.25)
 
     # A duplicate callback must not double-spend or duplicate artifacts.
-    duplicate = await _callback(swarm_client, run_id, "worker-b", worker_b_payload)
+    duplicate = await _callback(
+        swarm_client,
+        run_id,
+        "worker-b",
+        worker_b_payload,
+        source_session_id=worker_b_session,
+    )
     assert duplicate.status_code == 200, duplicate.text
     assert duplicate.json()["duplicate"] is True
     duplicate_state = duplicate.json()["run"]
@@ -327,6 +348,7 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
     assert state["nodes"]["worker-a"]["status"] == "running"
     assert state["nodes"]["worker-b"]["status"] == "completed"
     assert state["nodes"]["worker-b"]["output"] == "Worker B finished tests"
+    worker_a_retry_session = state["nodes"]["worker-a"]["session_id"]
 
     # Worker-a's differing content for the same path is a file conflict.
     done_a = await _callback(
@@ -341,6 +363,7 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
             "spend_usd": 0.15,
             "checks": [{"check": "implementation is complete", "passed": True}],
         },
+        source_session_id=worker_a_retry_session,
     )
     assert done_a.status_code == 200, done_a.text
     state = done_a.json()["run"]
@@ -349,6 +372,7 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
     conflict = state["conflicts"][0]
     assert conflict["path"] == "shared.txt"
     assert set(conflict["node_ids"]) == {"worker-a", "worker-b"}
+    reviewer_session = state["nodes"]["reviewer"]["session_id"]
 
     # Reviewer receives the exact artifacts and acceptance criteria.
     reviewer_dispatches = [d for d in executor.dispatches if d.node.id == "reviewer"]
@@ -374,19 +398,27 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
             "spend_usd": 0.05,
             "checks": [{"check": "review explains acceptance checks", "passed": True}],
         },
+        source_session_id=reviewer_session,
     )
     assert reviewed.status_code == 200, reviewed.text
     state = reviewed.json()["run"]
     assert state["status"] == "needs_resolution"
 
-    # Resolve the conflict before consolidation.
+    # Resolve the conflict before consolidation; an agent cannot resolve it.
+    conflict_body = {
+        "resolution": "choose",
+        "artifact_id": state["nodes"]["worker-a"]["artifacts"][0]["id"],
+        "note": "implementation wins",
+    }
+    agent_conflict = await swarm_client.post(
+        f"/v1/swarm-runs/{run_id}/conflicts/{conflict['id']}/resolve",
+        json=conflict_body,
+        headers={**_ALICE, ORCHESTRATION_SOURCE_HEADER: reviewer_session},
+    )
+    assert agent_conflict.status_code == 403
     resolved = await swarm_client.post(
         f"/v1/swarm-runs/{run_id}/conflicts/{conflict['id']}/resolve",
-        json={
-            "resolution": "choose",
-            "artifact_id": state["nodes"]["worker-a"]["artifacts"][0]["id"],
-            "note": "implementation wins",
-        },
+        json=conflict_body,
         headers=_ALICE,
     )
     assert resolved.status_code == 200, resolved.text
@@ -404,6 +436,64 @@ async def test_swarm_acceptance_planner_workers_reviewer_with_timeout_duplicate_
         "reviewer",
     }
     assert any(item["path"] == "shared.txt" for item in report["artifacts"])
+
+
+@pytest.mark.asyncio
+async def test_callback_requires_bound_child_session_source(
+    swarm_app: tuple[FastAPI, FakeExecutor, dict[str, Any]],
+    swarm_client: httpx.AsyncClient,
+) -> None:
+    app, _, _ = swarm_app
+    app.state.swarm_service._now = lambda: 1_500
+    created = await swarm_client.post(
+        "/v1/swarm-runs",
+        json={
+            "goal": "Bind callbacks",
+            "max_parallelism": 2,
+            "nodes": [
+                {"id": "worker-a", "role": "worker", "task": "Work A"},
+                {"id": "worker-b", "role": "worker", "task": "Work B"},
+            ],
+        },
+        headers=_ALICE,
+    )
+    assert created.status_code == 201, created.text
+    state = created.json()
+    run_id = state["id"]
+    source_a = state["nodes"]["worker-a"]["session_id"]
+    source_b = state["nodes"]["worker-b"]["session_id"]
+    assert source_a and source_b and source_a != source_b
+    payload = {
+        "callback_id": "a-done",
+        "status": "completed",
+        "output": "A finished",
+        "spend_usd": 0.1,
+    }
+    missing_source = await _callback(swarm_client, run_id, "worker-a", payload)
+    assert missing_source.status_code == 403
+    sibling_source = await _callback(
+        swarm_client,
+        run_id,
+        "worker-a",
+        payload,
+        source_session_id=source_b,
+    )
+    assert sibling_source.status_code == 403
+    unchanged = await swarm_client.get(f"/v1/swarm-runs/{run_id}", headers=_ALICE)
+    assert unchanged.status_code == 200
+    unchanged_state = unchanged.json()
+    assert unchanged_state["nodes"]["worker-a"]["status"] == "running"
+    assert unchanged_state["nodes"]["worker-a"]["spend_usd"] == 0
+
+    accepted = await _callback(
+        swarm_client,
+        run_id,
+        "worker-a",
+        payload,
+        source_session_id=source_a,
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["run"]["nodes"]["worker-a"]["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -450,6 +540,7 @@ async def test_cancellation_prevents_new_children_and_retains_completed_work(
         run_id,
         "planner",
         {"callback_id": "late-plan", "status": "completed", "output": "late"},
+        source_session_id=planner_session,
     )
     ticked = await swarm_client.post(f"/v1/swarm-runs/{run_id}/tick", headers=_ALICE)
     assert ticked.status_code == 200
@@ -493,6 +584,14 @@ async def test_sensitive_node_waits_for_explicit_approval_and_permission_scope(
     assert state["nodes"]["deployer"]["status"] == "waiting_for_approval"
     assert executor.dispatches == []
 
+    agent_approval = await swarm_client.post(
+        f"/v1/swarm-runs/{state['id']}/nodes/deployer/approve",
+        json={"note": "agent trying to approve"},
+        headers={**_ALICE, ORCHESTRATION_SOURCE_HEADER: "conv_child_agent"},
+    )
+    assert agent_approval.status_code == 403
+    assert executor.dispatches == []
+
     approved = await swarm_client.post(
         f"/v1/swarm-runs/{state['id']}/nodes/deployer/approve",
         json={"note": "approved by reviewer"},
@@ -528,8 +627,10 @@ async def test_uncertain_review_requires_resolution_and_restart_recovery(
     }
     created = await swarm_client.post("/v1/swarm-runs", json=body, headers=_ALICE)
     assert created.status_code == 201, created.text
-    run_id = created.json()["id"]
-    await _callback(
+    created_state = created.json()
+    run_id = created_state["id"]
+    worker_session = created_state["nodes"]["worker"]["session_id"]
+    worker_done = await _callback(
         swarm_client,
         run_id,
         "worker",
@@ -539,7 +640,10 @@ async def test_uncertain_review_requires_resolution_and_restart_recovery(
             "output": "implemented",
             "artifacts": [{"path": "change.txt", "content": "diff"}],
         },
+        source_session_id=worker_session,
     )
+    assert worker_done.status_code == 200, worker_done.text
+    reviewer_session = worker_done.json()["run"]["nodes"]["reviewer"]["session_id"]
     reviewed = await _callback(
         swarm_client,
         run_id,
@@ -552,9 +656,17 @@ async def test_uncertain_review_requires_resolution_and_restart_recovery(
             "accepted": False,
             "checks": [{"check": "change is verified", "passed": False, "uncertain": True}],
         },
+        source_session_id=reviewer_session,
     )
     assert reviewed.status_code == 200, reviewed.text
     assert reviewed.json()["run"]["status"] == "needs_resolution"
+
+    agent_resolve = await swarm_client.post(
+        f"/v1/swarm-runs/{run_id}/nodes/reviewer/resolve",
+        json={"accepted": True, "note": "agent trying to resolve"},
+        headers={**_ALICE, ORCHESTRATION_SOURCE_HEADER: reviewer_session},
+    )
+    assert agent_resolve.status_code == 403
 
     resolved = await swarm_client.post(
         f"/v1/swarm-runs/{run_id}/nodes/reviewer/resolve",
@@ -639,7 +751,9 @@ async def test_spend_cap_blocks_new_children_and_keeps_incomplete_work(
         headers=_ALICE,
     )
     assert created.status_code == 201, created.text
-    run_id = created.json()["id"]
+    created_state = created.json()
+    run_id = created_state["id"]
+    planner_session = created_state["nodes"]["planner"]["session_id"]
     completed = await _callback(
         swarm_client,
         run_id,
@@ -650,6 +764,7 @@ async def test_spend_cap_blocks_new_children_and_keeps_incomplete_work(
             "output": "done",
             "spend_usd": 0.2,
         },
+        source_session_id=planner_session,
     )
     assert completed.status_code == 200, completed.text
     state = completed.json()["run"]
@@ -820,3 +935,13 @@ async def test_default_executor_isolates_write_workspaces_and_fails_closed() -> 
     failed = await executor.delegate(dispatch)
     assert not failed.ok
     assert "isolated Git workspace" in (failed.error or "")
+
+    # An unrelated bot is never used as a fallback when the role does not match.
+    unrelated = SimpleNamespace(slug="jarvis", name="Jarvis")
+    bot_store.list_bots = lambda uid: [unrelated]
+    before = len(captured_bodies)
+    assert executor._resolve_bot(run.nodes["worker"]) is None
+    no_match = await executor.delegate(dispatch)
+    assert not no_match.ok
+    assert "not found" in (no_match.error or "")
+    assert len(captured_bodies) == before

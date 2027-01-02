@@ -39,6 +39,7 @@ from omnigent.server.bot_context import (
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.bots import _build_session_create_input
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.workflow_permissions import readable_workflow
 from omnigent.server.startup_inputs import StartupInputContext
 from omnigent.server.swarm_orchestration import (
@@ -63,7 +64,6 @@ _logger = logging.getLogger(__name__)
 SWARM_RUN_ID_LABEL_KEY = "omnigent.swarm.run_id"
 SWARM_NODE_ID_LABEL_KEY = "omnigent.swarm.node_id"
 SWARM_ROLE_LABEL_KEY = "omnigent.swarm.role"
-SWARM_CALLBACK_MAX_SOURCE_AGE_S = 60
 
 
 class SwarmCancelRequest(BaseModel):
@@ -110,7 +110,7 @@ class BotSwarmExecutor:
         for bot in bots:
             if role in bot.slug:
                 return bot
-        return bots[0] if bots else None
+        return None
 
     def _resolve_agent_id(self, bot: BotRecord) -> str | None:
         if bot.default_agent_id:
@@ -220,7 +220,8 @@ class BotSwarmExecutor:
             )
         callback_hint = (
             f"Report completion to POST /v1/swarm-runs/{run.id}/nodes/{node.id}/callback "
-            "with a unique callback_id, output, artifacts and spend_usd."
+            f"with {ORCHESTRATION_SOURCE_HEADER}: {target_session_id}, a unique callback_id, "
+            "output, artifacts and spend_usd."
         )
         envelope = build_bot_delegation_envelope(
             exchange_id=exchange_id,
@@ -363,6 +364,15 @@ def create_swarm_runs_router(
     def _user(request: Request) -> str | None:
         return require_user(request, auth_provider)
 
+    def _human_user(request: Request, action: str) -> str | None:
+        user_id = _user(request)
+        if request_from_agent(request):
+            raise OmnigentError(
+                f"Only a person can {action}.",
+                code=ErrorCode.FORBIDDEN,
+            )
+        return user_id
+
     def _swarm_error(exc: SwarmStateError) -> OmnigentError:
         return OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT)
 
@@ -481,16 +491,23 @@ def create_swarm_runs_router(
         """Accept a child's idempotent completion or failure callback."""
         user_id = _user(request)
         raw_source = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
-        if raw_source:
-            run = await _service().get_run(user_id, run_id)
-            if run is None:
-                raise OmnigentError("Swarm run not found", code=ErrorCode.NOT_FOUND)
-            node = run.nodes.get(node_id)
-            if node is not None and node.session_id and raw_source != node.session_id:
-                raise OmnigentError(
-                    "Callback source does not match the node's child session",
-                    code=ErrorCode.FORBIDDEN,
-                )
+        if not raw_source:
+            raise OmnigentError(
+                f"Callback requires the {ORCHESTRATION_SOURCE_HEADER} header "
+                "naming the node's child session",
+                code=ErrorCode.FORBIDDEN,
+            )
+        run = await _service().get_run(user_id, run_id)
+        if run is None:
+            raise OmnigentError("Swarm run not found", code=ErrorCode.NOT_FOUND)
+        node = run.nodes.get(node_id)
+        if node is None:
+            raise OmnigentError(f"Unknown swarm node {node_id!r}", code=ErrorCode.NOT_FOUND)
+        if not node.session_id or raw_source != node.session_id:
+            raise OmnigentError(
+                "Callback source does not match the node's child session",
+                code=ErrorCode.FORBIDDEN,
+            )
         try:
             result = await _service().handle_callback(
                 user_id, run_id, node_id, body, _executor(request, user_id)
@@ -521,7 +538,7 @@ def create_swarm_runs_router(
         body: SwarmApprovalRequest | None = None,
     ) -> SwarmRun:
         """Approve a sensitive node before its child is spawned."""
-        user_id = _user(request)
+        user_id = _human_user(request, "approve a sensitive swarm node")
         try:
             run = await _service().approve_node(
                 user_id,
@@ -567,7 +584,7 @@ def create_swarm_runs_router(
         body: SwarmNodeResolveRequest,
     ) -> SwarmRun:
         """Resolve uncertain results or a rejected review before consolidation."""
-        user_id = _user(request)
+        user_id = _human_user(request, "resolve a swarm result")
         try:
             run = await _service().resolve_node(
                 user_id, run_id, node_id, body, _executor(request, user_id)
@@ -586,7 +603,7 @@ def create_swarm_runs_router(
         body: SwarmConflictResolveRequest,
     ) -> SwarmRun:
         """Resolve conflicting patches/files before consolidation."""
-        user_id = _user(request)
+        user_id = _human_user(request, "resolve a swarm conflict")
         try:
             run = await _service().resolve_conflict(
                 user_id, run_id, conflict_id, body, _executor(request, user_id)
