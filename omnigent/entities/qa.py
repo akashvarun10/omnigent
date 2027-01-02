@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -437,10 +438,24 @@ def parse_qa_findings(raw: object) -> list[QaFindingInput]:
     return findings
 
 
-def qa_dedupe_key(repository: str, pull_request_number: int | None, head_sha: str) -> str:
-    """Return the stable key for one report per repository, PR and tested SHA."""
+def qa_config_digest(config: QaConfig) -> str:
+    """Return a stable digest binding results to the trusted check configuration."""
+    canonical = json.dumps(config.to_dict(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def qa_dedupe_key(
+    repository: str,
+    pull_request_number: int | None,
+    base_sha: str,
+    head_sha: str,
+    trusted: bool,
+) -> str:
+    """Return the stable key for one report per PR, base/head and trust state."""
     pr = pull_request_number if pull_request_number is not None else "-"
-    canonical = f"{repository.strip().lower()}#{pr}@{head_sha.lower()}"
+    canonical = (
+        f"{repository.strip().lower()}#{pr}@{base_sha.lower()}..{head_sha.lower()}:{int(trusted)}"
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -471,16 +486,23 @@ class QaRun:
     updated_at: int
     started_at: int | None = None
     completed_at: int | None = None
+    pr_updated_at: int | None = None
+    config_digest: str | None = None
 
-    def approves(self, head_sha: str) -> bool:
-        """Whether this report may approve *head_sha*."""
+    def approves(self, head_sha: str, base_sha: str | None = None) -> bool:
+        """Whether this report may approve *head_sha* for this base."""
         return (
             self.approved
             and not self.stale
             and self.verdict == "passed"
             and self.head_sha.lower() == head_sha.lower()
+            and (base_sha is None or self.base_sha.lower() == base_sha.lower())
         )
 
     def approved_head_sha(self) -> str | None:
         """The SHA this report approves, when it is still current."""
         return self.head_sha if self.approves(self.head_sha) else None
+
+    def approved_base_sha(self) -> str | None:
+        """The base SHA this report approves, when it is still current."""
+        return self.base_sha if self.approves(self.head_sha) else None

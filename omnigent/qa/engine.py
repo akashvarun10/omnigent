@@ -21,19 +21,25 @@ from omnigent.entities.qa import (
     QaFindingInput,
     parse_qa_config,
     parse_qa_findings,
-    qa_config_from_dict,
+    qa_config_digest,
     qa_paths_match_any,
 )
 from omnigent.qa.checkout import CheckoutError, CheckoutPreparer, GitCheckoutPreparer, QaCheckout
 from omnigent.qa.checks import CommandRunner, SubprocessCommandRunner
-from omnigent.qa.environment import isolated_env
+from omnigent.qa.environment import (
+    CommandExecutor,
+    WrappedIsolatedExecutor,
+    isolated_env,
+)
 from omnigent.qa.evidence import (
     CaptureContext,
     CommandEvidenceCapturer,
     EvidenceCapturer,
+    EvidenceMasker,
 )
 from omnigent.qa.redaction import redact_private_text, sanitize_evidence_bytes
 from omnigent.qa.review import Reviewer, ReviewOutcome, ReviewRequest, SubprocessReviewer
+from omnigent.qa.trust import QaTrustPolicy
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.qa_store import QaStore
 
@@ -68,6 +74,9 @@ class QaService:
         capturer: EvidenceCapturer | None = None,
         checkout: CheckoutPreparer | None = None,
         command_runner: CommandRunner | None = None,
+        trust_policy: QaTrustPolicy | None = None,
+        isolated_executor: CommandExecutor | None = None,
+        evidence_masker: EvidenceMasker | None = None,
         webhook_secret: str | None = None,
         webhook_owner: str | None = None,
         work_root: Path | None = None,
@@ -78,13 +87,16 @@ class QaService:
         self.capturer = capturer
         self.checkout = checkout or GitCheckoutPreparer(work_root=work_root)
         self.command_runner = command_runner or SubprocessCommandRunner()
+        self.trust_policy = trust_policy or QaTrustPolicy()
+        self.isolated_executor = isolated_executor
+        self.evidence_masker = evidence_masker
         self._webhook_secret = webhook_secret
         self.webhook_owner = webhook_owner
         self._tasks: set[asyncio.Task[None]] = set()
 
     @classmethod
     def from_environment(cls, storage_location: str, artifact_store: ArtifactStore) -> QaService:
-        """Build the default local service from environment configuration."""
+        """Build the default local service from admin environment configuration."""
         work_root_raw = os.environ.get("OMNIGENT_QA_WORK_ROOT", "").strip()
         return cls(
             store=QaStore(storage_location),
@@ -92,6 +104,12 @@ class QaService:
             reviewer=SubprocessReviewer.from_env(os.environ.get("OMNIGENT_QA_REVIEW_COMMAND")),
             capturer=CommandEvidenceCapturer.from_env(
                 os.environ.get("OMNIGENT_QA_CAPTURE_COMMAND")
+            ),
+            trust_policy=QaTrustPolicy.from_env(
+                os.environ.get("OMNIGENT_QA_TRUSTED_REPOSITORIES")
+            ),
+            isolated_executor=WrappedIsolatedExecutor.from_env(
+                os.environ.get("OMNIGENT_QA_ISOLATED_EXECUTOR_COMMAND")
             ),
             webhook_secret=os.environ.get("OMNIGENT_QA_GITHUB_WEBHOOK_SECRET") or None,
             webhook_owner=os.environ.get("OMNIGENT_QA_EVENT_OWNER") or None,
@@ -117,9 +135,9 @@ class QaService:
         event_id: str | None,
         trusted: bool,
         fork_repository: str | None,
-        check_config: dict[str, Any] | None = None,
+        pr_updated_at: int | None = None,
     ) -> tuple[Any, bool]:
-        """Create or deduplicate a run and schedule it when new."""
+        """Create or deduplicate one owner's run and schedule it when new."""
         run, created, _previous = await asyncio.to_thread(
             self.store.create_or_get,
             user_id=user_id,
@@ -131,51 +149,68 @@ class QaService:
             event_id=event_id,
             trusted=trusted,
             fork_repository=fork_repository,
-            check_config=check_config,
+            pr_updated_at=pr_updated_at,
         )
         if created:
-            self._schedule(run.id)
+            self._schedule(run.id, run.user_id)
         return run, created
 
-    def _schedule(self, run_id: str) -> None:
-        task = asyncio.create_task(self._execute_async(run_id))
+    def _schedule(self, run_id: str, user_id: str) -> None:
+        task = asyncio.create_task(self._execute_async(run_id, user_id))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _execute_async(self, run_id: str) -> None:
+    async def _execute_async(self, run_id: str, user_id: str) -> None:
         try:
-            await asyncio.to_thread(self.execute_run, run_id)
+            await asyncio.to_thread(self.execute_run, run_id, user_id)
         except Exception:
             _logger.exception("QA run %s worker failed", run_id)
 
-    def execute_run(self, run_id: str) -> None:
-        """Execute one queued run and publish its report."""
-        run = self.store.get_internal(run_id)
+    def execute_run(self, run_id: str, user_id: str) -> None:
+        """Execute one owner-scoped queued run and publish its report."""
+        run = self.store.get_internal(run_id, user_id=user_id)
         if run is None:
             return
-        if run.stale:
+
+        def finish(report: dict[str, Any], verdict: str, approved: bool) -> None:
+            fitted, fits = _fit_report(report)
+            if not fits:
+                verdict = "infrastructure_error"
+                approved = False
+                fitted["blocked_reason"] = "report_too_large"
             self.store.complete(
                 run_id,
-                report=_empty_report(
-                    blocked_reason="stale",
-                    error="superseded before execution",
-                ),
-                verdict="stale",
-                approved=False,
+                user_id=user_id,
+                report=fitted,
+                verdict=verdict,
+                approved=approved,
+            )
+
+        if run.stale:
+            finish(
+                _empty_report(blocked_reason="stale", error="superseded before execution"),
+                "stale",
+                False,
             )
             return
-        running = self.store.mark_running(run_id)
+        if not run.trusted and self.isolated_executor is None:
+            finish(
+                _empty_report(
+                    blocked_reason="isolated_executor_unavailable",
+                    error="untrusted code requires an isolated executor",
+                ),
+                "infrastructure_error",
+                False,
+            )
+            return
+        running = self.store.mark_running(run_id, user_id=user_id)
         if running is None:
             return
         if running.stale:
-            self.store.complete(
-                run_id,
-                report=_empty_report(
-                    blocked_reason="stale",
-                    error="superseded before execution",
-                ),
-                verdict="stale",
-                approved=False,
+            finish(
+                _empty_report(blocked_reason="stale", error="superseded before execution"),
+                "stale",
+                False,
             )
             return
         checkout: QaCheckout | None = None
@@ -183,11 +218,17 @@ class QaService:
             checkout = self.checkout.prepare(
                 run.repository, run.base_sha, run.head_sha, trusted=run.trusted
             )
-            config = self._load_config(run.check_config, checkout)
+            config = self._load_config(checkout)
             config_dict = config.to_dict()
-            self.store.set_check_config(run_id, config_dict)
+            config_digest = qa_config_digest(config)
+            self.store.set_check_config(
+                run_id,
+                config_dict,
+                config_digest,
+                user_id=user_id,
+            )
             previous = (
-                self.store.get_internal(run.previous_run_id)
+                self.store.get_internal(run.previous_run_id, user_id=user_id)
                 if run.previous_run_id is not None
                 else None
             )
@@ -198,20 +239,44 @@ class QaService:
                 and previous.report is not None
                 else None
             )
-            changed_between = None
-            if previous is not None and previous_report is not None:
-                changed_between = checkout.changed_files_between(previous.head_sha, run.head_sha)
-            checks = self._run_checks(
-                run, config, checkout, previous, previous_report, changed_between
+            can_reuse = (
+                previous is not None
+                and previous_report is not None
+                and previous.base_sha == run.base_sha
+                and previous.config_digest == config_digest
+                and previous.trusted == run.trusted
             )
-            findings, review = self._run_review(run, checkout, previous, previous_report)
+            changed_between = (
+                checkout.changed_files_between(previous.head_sha, run.head_sha)
+                if can_reuse and previous is not None
+                else None
+            )
+            checks = self._run_checks(
+                run,
+                config,
+                checkout,
+                previous if can_reuse else None,
+                previous_report if can_reuse else None,
+                changed_between,
+            )
+            findings, review = self._run_review(
+                run,
+                checkout,
+                previous if can_reuse else None,
+                previous_report if can_reuse else None,
+            )
             evidence, evidence_error, ui_changed = self._capture_evidence(run, config, checkout)
             verdict, approved, blocked_reason = _verdict(
                 run, checks, findings, review, evidence_error
             )
             report = {
+                "base_sha": run.base_sha,
+                "head_sha": run.head_sha,
+                "trusted": run.trusted,
+                "config_digest": config_digest,
                 "changed_files": list(checkout.changed_files),
                 "ui_changed": ui_changed,
+                "evidence_available": evidence_error is None,
                 "checks": checks,
                 "findings": findings,
                 "review": review,
@@ -219,51 +284,34 @@ class QaService:
                 "blocked_reason": blocked_reason,
                 "error": None,
             }
-            fitted, fits = _fit_report(report)
-            if not fits:
-                verdict = "infrastructure_error"
-                approved = False
-                fitted["blocked_reason"] = "report_too_large"
-            self.store.complete(
-                run_id,
-                report=fitted,
-                verdict=verdict,
-                approved=approved,
-            )
+            finish(report, verdict, approved)
         except (CheckoutError, InvalidQaConfigError, _QaSetupError) as exc:
             message = redact_private_text(str(exc))[:1000]
-            self.store.complete(
-                run_id,
-                report=_empty_report(blocked_reason="setup_failed", error=message),
-                verdict="infrastructure_error",
-                approved=False,
+            finish(
+                _empty_report(blocked_reason="setup_failed", error=message),
+                "infrastructure_error",
+                False,
             )
         except Exception as exc:
             _logger.exception("QA run %s failed", run_id)
             message = redact_private_text(f"{type(exc).__name__}: {exc}")[:1000]
-            self.store.complete(
-                run_id,
-                report=_empty_report(blocked_reason="internal_error", error=message),
-                verdict="infrastructure_error",
-                approved=False,
+            finish(
+                _empty_report(blocked_reason="internal_error", error=message),
+                "infrastructure_error",
+                False,
             )
         finally:
             if checkout is not None:
                 checkout.cleanup()
 
-    def _load_config(self, inline_config: dict[str, Any] | None, checkout: QaCheckout) -> QaConfig:
-        if inline_config is not None:
-            try:
-                return qa_config_from_dict(inline_config)
-            except InvalidQaConfigError as exc:
-                raise _QaSetupError(f"invalid QA configuration: {exc}") from exc
-        config_path = checkout.root / ".omnigent" / "qa.json"
+    def _load_config(self, checkout: QaCheckout) -> QaConfig:
+        config_path = checkout.base_root / ".omnigent" / "qa.json"
         resolved = config_path.resolve()
-        root = checkout.root.resolve()
+        root = checkout.base_root.resolve()
         if not resolved.is_relative_to(root):
-            raise _QaSetupError("project QA configuration escapes the checkout")
+            raise _QaSetupError("project QA configuration escapes the base checkout")
         if not resolved.is_file():
-            raise _QaSetupError("project QA configuration .omnigent/qa.json is missing")
+            raise _QaSetupError("trusted base configuration .omnigent/qa.json is missing")
         if resolved.stat().st_size > _MAX_CONFIG_FILE_BYTES:
             raise _QaSetupError("project QA configuration is too large")
         try:
@@ -324,6 +372,7 @@ class QaService:
                 and previous_report is not None
                 and changed_between is not None
                 and previous.trusted == run.trusted
+                and previous.base_sha == run.base_sha
                 and previous_configs.get(check.id) == check.to_dict()
                 and not qa_paths_match_any(check.paths, changed_between)
             ):
@@ -355,12 +404,21 @@ class QaService:
             checkout.scratch_dir / f"{check.id}-{hashlib.sha256(run.id.encode()).hexdigest()[:8]}"
         )
         env = isolated_env(scratch / "home", scratch / "tmp", trusted=run.trusted)
-        result = self.command_runner.run(
-            check.command,
-            cwd=checkout.root,
-            env=env,
-            timeout_seconds=check.timeout_seconds,
-        )
+        if not run.trusted:
+            assert self.isolated_executor is not None
+            result = self.isolated_executor.run(
+                check.command,
+                cwd=checkout.root,
+                env=env,
+                timeout_seconds=check.timeout_seconds,
+            )
+        else:
+            result = self.command_runner.run(
+                check.command,
+                cwd=checkout.root,
+                env=env,
+                timeout_seconds=check.timeout_seconds,
+            )
         raw_log = "\n".join(part for part in (result.stdout, result.stderr) if part)
         log_tail = redact_private_text(raw_log)[-_MAX_LOG_TAIL_CHARS:]
         error: str | None = None
@@ -406,6 +464,10 @@ class QaService:
                 "duration_ms": None,
                 "error": None,
             }
+        reviewer = self.reviewer
+        if not run.trusted and isinstance(reviewer, SubprocessReviewer):
+            assert self.isolated_executor is not None
+            reviewer = reviewer.with_executor(self.isolated_executor)
         request = ReviewRequest(
             repository=run.repository,
             base_sha=run.base_sha,
@@ -415,7 +477,7 @@ class QaService:
             trusted=run.trusted,
         )
         try:
-            outcome = self.reviewer.review(request)
+            outcome = reviewer.review(request)
         except Exception as exc:  # noqa: BLE001 - injected reviewer failure becomes infra evidence
             outcome = ReviewOutcome(
                 status="infrastructure_error",
@@ -454,7 +516,10 @@ class QaService:
                     for index, record in enumerate(findings)
                     if index not in matched_indices
                     and record.get("status") == "pending_verification"
-                    and (str(record.get("file", "")).lower(), int(record.get("line", 0)))
+                    and (
+                        str(record.get("file", "")).lower(),
+                        int(record.get("line", 0)),
+                    )
                     == fingerprint
                 ),
                 None,
@@ -494,6 +559,10 @@ class QaService:
             return [], None, False
         if self.capturer is None:
             return [], "UI evidence capturer is not configured", True
+        capturer = self.capturer
+        if not run.trusted and isinstance(capturer, CommandEvidenceCapturer):
+            assert self.isolated_executor is not None
+            capturer = capturer.with_executor(self.isolated_executor)
         entries: list[dict[str, Any]] = []
         error: str | None = None
         for side, checkout_root in (("before", checkout.base_root), ("after", checkout.root)):
@@ -508,26 +577,55 @@ class QaService:
                     checkout_root=checkout_root,
                 )
                 artifact_id = f"{side}-{viewport.name}"
+                base_entry = {
+                    "id": artifact_id,
+                    "side": side,
+                    "viewport": viewport.name,
+                    "width": viewport.width,
+                    "height": viewport.height,
+                }
                 try:
-                    captured = self.capturer.capture(context)
+                    captured = capturer.capture(context)
                     data = captured.data
                     media_type = captured.media_type
                     if not isinstance(data, bytes) or not data or not media_type:
                         raise RuntimeError("capturer returned empty evidence")
-                    sanitized, redacted = sanitize_evidence_bytes(data, media_type)
+                    if self.evidence_masker is not None:
+                        masked_data = self.evidence_masker.mask(data, media_type)
+                        if not isinstance(masked_data, bytes) or not masked_data:
+                            raise RuntimeError("evidence masker returned empty evidence")
+                        data = masked_data
+                        masked = True
+                    elif getattr(captured, "masked", False) is True:
+                        masked = True
+                    else:
+                        message = (
+                            f"capture {side} {viewport.name} withheld: evidence was not "
+                            "visibly masked by a trusted masker"
+                        )
+                        error = error or message
+                        entries.append(
+                            {
+                                **base_entry,
+                                "status": "unavailable",
+                                "masked": False,
+                                "redacted": False,
+                                "error": message,
+                            }
+                        )
+                        continue
+                    sanitized, sanitize_changed = sanitize_evidence_bytes(data, media_type)
                     storage_key = f"qa/{run.id}/{artifact_id}"
                     self.artifact_store.put(storage_key, sanitized)
                     entry = {
-                        "id": artifact_id,
-                        "side": side,
-                        "viewport": viewport.name,
-                        "width": viewport.width,
-                        "height": viewport.height,
+                        **base_entry,
                         "media_type": media_type,
                         "byte_size": len(sanitized),
                         "sha256": hashlib.sha256(sanitized).hexdigest(),
                         "storage_key": storage_key,
-                        "redacted": bool(redacted),
+                        "redacted": True,
+                        "masked": masked,
+                        "defense_in_depth_sanitized": bool(sanitize_changed),
                         "label": getattr(captured, "label", None),
                         "status": "captured",
                         "error": None,
@@ -538,12 +636,10 @@ class QaService:
                     ]
                     error = error or message
                     entry = {
-                        "id": artifact_id,
-                        "side": side,
-                        "viewport": viewport.name,
-                        "width": viewport.width,
-                        "height": viewport.height,
-                        "status": "error",
+                        **base_entry,
+                        "status": "unavailable",
+                        "masked": False,
+                        "redacted": False,
                         "error": message,
                     }
                 entries.append(entry)
@@ -604,7 +700,7 @@ def _verdict(
     if any(check.get("outcome") == "infrastructure_error" for check in checks):
         return "infrastructure_error", False, "check_infrastructure_error"
     if evidence_error:
-        return "infrastructure_error", False, "ui_evidence_failed"
+        return "infrastructure_error", False, "ui_evidence_unavailable"
     if review.get("status") == "infrastructure_error":
         return "infrastructure_error", False, "review_infrastructure_error"
     if any(finding.get("status") in ("open", "pending_verification") for finding in findings):
@@ -620,6 +716,7 @@ def _empty_report(*, blocked_reason: str, error: str) -> dict[str, Any]:
     return {
         "changed_files": [],
         "ui_changed": False,
+        "evidence_available": False,
         "checks": [],
         "findings": [],
         "review": {"status": "not_run", "duration_ms": None, "error": None},
@@ -666,6 +763,7 @@ def _fit_report(report: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         {
             "changed_files": list(candidate.get("changed_files", []))[:100],
             "ui_changed": bool(candidate.get("ui_changed", False)),
+            "evidence_available": False,
             "checks": [],
             "findings": [],
             "review": candidate.get("review"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 # Only non-secret process essentials reach untrusted checkouts. Never inherit
 # the server environment, which can hold provider, database, or GitHub secrets.
@@ -157,4 +159,80 @@ def run_isolated_command(
             timed_out=timed_out,
             stdout=_read_tail(stdout_file),
             stderr=_read_tail(stderr_file),
+        )
+
+
+class CommandExecutor(Protocol):
+    """Executes a command for a QA check, reviewer or evidence capturer."""
+
+    def run(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: int,
+        stdin_bytes: bytes = b"",
+    ) -> CommandResult:
+        """Run *command* and return its bounded result."""
+
+
+class LocalCommandExecutor:
+    """Trusted in-process executor for configured server commands."""
+
+    def run(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: int,
+        stdin_bytes: bytes = b"",
+    ) -> CommandResult:
+        return run_isolated_command(
+            command,
+            cwd=cwd,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            stdin_bytes=stdin_bytes,
+        )
+
+
+class WrappedIsolatedExecutor:
+    """Runs commands inside an operator-configured isolation wrapper.
+
+    The wrapper prefix, e.g. a container or OS-sandbox launcher, must itself
+    enforce the isolation boundary; the QA engine fails closed without one
+    for untrusted runs.
+    """
+
+    def __init__(self, prefix: Sequence[str]) -> None:
+        if not prefix:
+            raise ValueError("isolation wrapper prefix must not be empty")
+        self.prefix = tuple(prefix)
+        self._delegate = LocalCommandExecutor()
+
+    @classmethod
+    def from_env(cls, raw: str | None) -> WrappedIsolatedExecutor | None:
+        """Build an executor from a server-owned wrapper command, if set."""
+        command_text = (raw or "").strip()
+        if not command_text:
+            return None
+        return cls(shlex.split(command_text))
+
+    def run(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: int,
+        stdin_bytes: bytes = b"",
+    ) -> CommandResult:
+        return self._delegate.run(
+            [*self.prefix, *command],
+            cwd=cwd,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            stdin_bytes=stdin_bytes,
         )

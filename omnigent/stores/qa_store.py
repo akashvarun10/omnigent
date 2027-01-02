@@ -16,10 +16,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.entities.qa import (
-    QaRun,
-    qa_dedupe_key,
-)
+from omnigent.entities.qa import QaRun, qa_dedupe_key
 from omnigent.server.auth import RESERVED_USER_LOCAL
 
 QA_PAGE_MAX = 100
@@ -58,6 +55,8 @@ def _to_run(row: SqlQaRun) -> QaRun:
         updated_at=row.updated_at,
         started_at=row.started_at,
         completed_at=row.completed_at,
+        pr_updated_at=row.pr_updated_at,
+        config_digest=row.config_digest,
     )
 
 
@@ -68,6 +67,27 @@ def _repository_pr_filter(repository: str, pull_request_number: int | None) -> t
     else:
         filters.append(SqlQaRun.pull_request_number == pull_request_number)
     return tuple(filters)
+
+
+def _owner_filters(user_id: str | None) -> tuple[Any, ...]:
+    return (
+        SqlQaRun.workspace_id == current_workspace_id(),
+        SqlQaRun.user_id == _owner(user_id),
+    )
+
+
+def _outdated_report(head_sha: str) -> dict[str, Any]:
+    return {
+        "changed_files": [],
+        "ui_changed": False,
+        "checks": [],
+        "findings": [],
+        "review": {"status": "not_run", "duration_ms": None, "error": None},
+        "evidence": [],
+        "evidence_available": False,
+        "blocked_reason": "outdated_event",
+        "error": (f"outdated event for {head_sha} ignored; current report is newer"),
+    }
 
 
 class QaStore:
@@ -82,6 +102,32 @@ class QaStore:
             engine, query_name_prefix="omnigent.qa", immediate=True
         )
 
+    def _existing(
+        self,
+        session: Session,
+        *,
+        owner: str,
+        dedupe_key: str,
+        event_id: str | None,
+    ) -> SqlQaRun | None:
+        if event_id is not None:
+            existing = session.execute(
+                select(SqlQaRun).where(
+                    SqlQaRun.workspace_id == current_workspace_id(),
+                    SqlQaRun.user_id == owner,
+                    SqlQaRun.event_id == event_id,
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing
+        return session.execute(
+            select(SqlQaRun).where(
+                SqlQaRun.workspace_id == current_workspace_id(),
+                SqlQaRun.user_id == owner,
+                SqlQaRun.dedupe_key == dedupe_key,
+            )
+        ).scalar_one_or_none()
+
     def create_or_get(
         self,
         *,
@@ -94,51 +140,81 @@ class QaStore:
         event_id: str | None,
         trusted: bool,
         fork_repository: str | None,
-        check_config: dict[str, Any] | None = None,
+        pr_updated_at: int | None = None,
     ) -> tuple[QaRun, bool, QaRun | None]:
-        """Create a run, or return the existing run for this event or tested SHA.
+        """Create or return this owner's run for the event or bound revision.
 
-        A new head for the same repository and PR marks earlier reports stale
-        and cannot approve the new commit. Returns ``(run, created, previous)``.
+        Dedupe, stale writes and previous-report lookup are owner-scoped.
+        Delayed older events create an inert stale record and never supersede
+        a newer current report.
         """
         owner = _owner(user_id)
-        dedupe_key = qa_dedupe_key(repository, pull_request_number, head_sha)
+        dedupe_key = qa_dedupe_key(repository, pull_request_number, base_sha, head_sha, trusted)
         now = now_epoch()
 
         def write(session: Session) -> tuple[QaRun, bool, QaRun | None]:
-            existing = None
-            if event_id is not None:
-                existing = session.execute(
-                    select(SqlQaRun).where(
-                        SqlQaRun.workspace_id == current_workspace_id(),
-                        SqlQaRun.event_id == event_id,
-                    )
-                ).scalar_one_or_none()
-            if existing is None:
-                existing = session.execute(
-                    select(SqlQaRun).where(
-                        SqlQaRun.workspace_id == current_workspace_id(),
-                        SqlQaRun.dedupe_key == dedupe_key,
-                    )
-                ).scalar_one_or_none()
+            existing = self._existing(
+                session, owner=owner, dedupe_key=dedupe_key, event_id=event_id
+            )
             if existing is not None:
                 return _to_run(existing), False, None
 
-            previous_row = session.execute(
+            current_row = session.execute(
                 select(SqlQaRun)
                 .where(
-                    SqlQaRun.workspace_id == current_workspace_id(),
+                    *_owner_filters(user_id),
                     *_repository_pr_filter(repository, pull_request_number),
                     SqlQaRun.stale.is_(False),
                 )
                 .order_by(SqlQaRun.created_at.desc(), SqlQaRun.id.desc())
                 .limit(1)
             ).scalar_one_or_none()
-            previous = _to_run(previous_row) if previous_row is not None else None
+            if current_row is not None and (
+                current_row.head_sha != head_sha or current_row.base_sha != base_sha
+            ):
+                older_event = (
+                    pr_updated_at is not None
+                    and current_row.pr_updated_at is not None
+                    and pr_updated_at < current_row.pr_updated_at
+                )
+                untrusted_cannot_replace_trusted = current_row.trusted and not trusted
+                if older_event or untrusted_cannot_replace_trusted:
+                    outdated = SqlQaRun(
+                        workspace_id=current_workspace_id(),
+                        id=uuid.uuid4().hex,
+                        user_id=owner,
+                        repository=repository,
+                        pull_request_number=pull_request_number,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        trigger=trigger,
+                        event_id=event_id,
+                        dedupe_key=dedupe_key,
+                        trusted=trusted,
+                        fork_repository=fork_repository,
+                        status="completed",
+                        verdict="stale",
+                        approved=False,
+                        stale=True,
+                        stale_reason=f"outdated_event_for:{current_row.head_sha}",
+                        previous_run_id=None,
+                        check_config=None,
+                        config_digest=None,
+                        report=_outdated_report(head_sha),
+                        created_at=now,
+                        updated_at=now,
+                        started_at=None,
+                        completed_at=now,
+                        pr_updated_at=pr_updated_at,
+                    )
+                    session.add(outdated)
+                    return _to_run(outdated), False, None
+
+            previous = _to_run(current_row) if current_row is not None else None
             session.execute(
                 update(SqlQaRun)
                 .where(
-                    SqlQaRun.workspace_id == current_workspace_id(),
+                    *_owner_filters(user_id),
                     *_repository_pr_filter(repository, pull_request_number),
                     SqlQaRun.stale.is_(False),
                 )
@@ -146,7 +222,7 @@ class QaStore:
                     stale=True,
                     approved=False,
                     verdict="stale",
-                    stale_reason=f"superseded_by:{head_sha}",
+                    stale_reason=f"superseded_by:{base_sha[:12]}..{head_sha}",
                     updated_at=now,
                 )
                 .execution_options(synchronize_session=False)
@@ -170,12 +246,14 @@ class QaStore:
                 stale=False,
                 stale_reason=None,
                 previous_run_id=previous.id if previous is not None else None,
-                check_config=check_config,
+                check_config=None,
+                config_digest=None,
                 report=None,
                 created_at=now,
                 updated_at=now,
                 started_at=None,
                 completed_at=None,
+                pr_updated_at=pr_updated_at,
             )
             session.add(run)
             return _to_run(run), True, previous
@@ -184,32 +262,20 @@ class QaStore:
             return run_write_transaction(self._session_immediate, "create_qa_run", write)
         except IntegrityError:
             with self._session("get_duplicate_qa_run") as session:
-                existing = None
-                if event_id is not None:
-                    existing = session.execute(
-                        select(SqlQaRun).where(
-                            SqlQaRun.workspace_id == current_workspace_id(),
-                            SqlQaRun.event_id == event_id,
-                        )
-                    ).scalar_one_or_none()
-                if existing is None:
-                    existing = session.execute(
-                        select(SqlQaRun).where(
-                            SqlQaRun.workspace_id == current_workspace_id(),
-                            SqlQaRun.dedupe_key == dedupe_key,
-                        )
-                    ).scalar_one_or_none()
+                existing = self._existing(
+                    session, owner=owner, dedupe_key=dedupe_key, event_id=event_id
+                )
                 if existing is not None:
                     return _to_run(existing), False, None
             raise
 
-    def mark_running(self, run_id: str) -> QaRun | None:
-        """Mark a run as running, keeping its original started_at if already set."""
+    def mark_running(self, run_id: str, *, user_id: str | None) -> QaRun | None:
+        """Mark one owner's run as running, keeping its original started_at."""
 
         def write(session: Session) -> QaRun | None:
             row = session.execute(
                 select(SqlQaRun).where(
-                    SqlQaRun.workspace_id == current_workspace_id(),
+                    *_owner_filters(user_id),
                     SqlQaRun.id == run_id,
                 )
             ).scalar_one_or_none()
@@ -224,19 +290,27 @@ class QaStore:
 
         return run_write_transaction(self._session_immediate, "mark_qa_run_running", write)
 
-    def set_check_config(self, run_id: str, config: dict[str, Any]) -> QaRun | None:
-        """Store the resolved check configuration once the checkout provides it."""
+    def set_check_config(
+        self,
+        run_id: str,
+        config: dict[str, Any],
+        config_digest: str,
+        *,
+        user_id: str | None,
+    ) -> QaRun | None:
+        """Store the trusted base check configuration and its digest."""
 
         def write(session: Session) -> QaRun | None:
             row = session.execute(
                 select(SqlQaRun).where(
-                    SqlQaRun.workspace_id == current_workspace_id(),
+                    *_owner_filters(user_id),
                     SqlQaRun.id == run_id,
                 )
             ).scalar_one_or_none()
             if row is None:
                 return None
             row.check_config = config
+            row.config_digest = config_digest
             row.updated_at = now_epoch()
             return _to_run(row)
 
@@ -246,16 +320,17 @@ class QaStore:
         self,
         run_id: str,
         *,
+        user_id: str | None,
         report: dict[str, Any],
         verdict: str,
         approved: bool,
     ) -> QaRun | None:
-        """Publish a completed report, keeping stale runs unapproved."""
+        """Publish one owner's completed report, keeping stale runs unapproved."""
 
         def write(session: Session) -> QaRun | None:
             row = session.execute(
                 select(SqlQaRun).where(
-                    SqlQaRun.workspace_id == current_workspace_id(),
+                    *_owner_filters(user_id),
                     SqlQaRun.id == run_id,
                 )
             ).scalar_one_or_none()
@@ -284,19 +359,18 @@ class QaStore:
         with self._session("get_qa_run") as session:
             row = session.execute(
                 select(SqlQaRun).where(
-                    SqlQaRun.workspace_id == current_workspace_id(),
+                    *_owner_filters(user_id),
                     SqlQaRun.id == run_id,
-                    SqlQaRun.user_id == _owner(user_id),
                 )
             ).scalar_one_or_none()
             return None if row is None else _to_run(row)
 
-    def get_internal(self, run_id: str) -> QaRun | None:
-        """Return a report by ID regardless of owner, for the worker."""
+    def get_internal(self, run_id: str, *, user_id: str | None) -> QaRun | None:
+        """Return one owner's report for the worker; never crosses ownership."""
         with self._session("get_qa_run_internal") as session:
             row = session.execute(
                 select(SqlQaRun).where(
-                    SqlQaRun.workspace_id == current_workspace_id(),
+                    *_owner_filters(user_id),
                     SqlQaRun.id == run_id,
                 )
             ).scalar_one_or_none()
@@ -316,10 +390,7 @@ class QaStore:
         if not 1 <= limit <= QA_PAGE_MAX:
             raise ValueError(f"limit must be 1 to {QA_PAGE_MAX}")
         with self._session("list_qa_runs") as session:
-            filters: list[Any] = [
-                SqlQaRun.workspace_id == current_workspace_id(),
-                SqlQaRun.user_id == _owner(user_id),
-            ]
+            filters: list[Any] = list(_owner_filters(user_id))
             if repository is not None:
                 filters.append(SqlQaRun.repository == repository)
             if pull_request_number is not None:
@@ -329,9 +400,8 @@ class QaStore:
             if after is not None:
                 anchor = session.execute(
                     select(SqlQaRun).where(
-                        SqlQaRun.workspace_id == current_workspace_id(),
+                        *_owner_filters(user_id),
                         SqlQaRun.id == after,
-                        SqlQaRun.user_id == _owner(user_id),
                     )
                 ).scalar_one_or_none()
                 if anchor is None:
@@ -364,9 +434,8 @@ class QaStore:
                 session.execute(
                     delete(SqlQaRun)
                     .where(
-                        SqlQaRun.workspace_id == current_workspace_id(),
+                        *_owner_filters(user_id),
                         SqlQaRun.id == run_id,
-                        SqlQaRun.user_id == _owner(user_id),
                     )
                     .execution_options(synchronize_session=False)
                 ),

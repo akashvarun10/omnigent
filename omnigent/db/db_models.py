@@ -2974,6 +2974,7 @@ class SqlQaRun(OmnigentBase):
     check_config: Mapped[dict[str, Any] | None] = mapped_column(
         EnvelopedJSON(max_stored_bytes=QA_MAX_STORED_BYTES), nullable=True
     )
+    config_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     report: Mapped[dict[str, Any] | None] = mapped_column(
         EnvelopedJSON(max_stored_bytes=QA_MAX_STORED_BYTES), nullable=True
     )
@@ -2981,13 +2982,27 @@ class SqlQaRun(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     started_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     completed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    pr_updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
-        Index("uq_qa_runs_dedupe_key", "workspace_id", "dedupe_key", unique=True),
-        Index("uq_qa_runs_event_id", "workspace_id", "event_id", unique=True),
+        Index(
+            "uq_qa_runs_dedupe_key",
+            "workspace_id",
+            "user_id",
+            "dedupe_key",
+            unique=True,
+        ),
+        Index(
+            "uq_qa_runs_event_id",
+            "workspace_id",
+            "user_id",
+            "event_id",
+            unique=True,
+        ),
         Index(
             "ix_qa_runs_repo_created",
             "workspace_id",
+            "user_id",
             "repository",
             "pull_request_number",
             "created_at",

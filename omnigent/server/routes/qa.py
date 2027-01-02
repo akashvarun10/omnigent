@@ -9,18 +9,19 @@ import json
 import logging
 import threading
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnigent.db.utils import now_epoch
 from omnigent.entities.qa import (
     InvalidQaConfigError,
     QaRun,
     normalize_qa_repository,
     normalize_qa_sha,
-    parse_qa_config,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.qa.engine import QaService
@@ -43,9 +44,6 @@ class CreateQaRunRequest(BaseModel):
     pull_request_number: int | None = Field(default=None, ge=0)
     base_sha: str
     head_sha: str
-    is_fork: bool = False
-    fork_repository: str | None = None
-    check_config: dict[str, Any] | None = None
 
 
 def verify_github_webhook_signature(
@@ -83,13 +81,17 @@ def serialize_qa_run(run: QaRun) -> dict[str, Any]:
         "verdict": run.verdict,
         "approved": run.approved,
         "approved_head_sha": run.approved_head_sha(),
+        "approved_base_sha": run.approved_base_sha(),
         "stale": run.stale,
         "stale_reason": run.stale_reason,
         "blocked_reason": report.get("blocked_reason"),
         "previous_run_id": run.previous_run_id,
         "check_config": run.check_config,
+        "config_digest": run.config_digest,
+        "pr_updated_at": run.pr_updated_at,
         "changed_files": report.get("changed_files", []),
         "ui_changed": report.get("ui_changed", False),
+        "evidence_available": report.get("evidence_available", False),
         "checks": report.get("checks", []),
         "findings": report.get("findings", []),
         "review": report.get("review"),
@@ -104,6 +106,20 @@ def serialize_qa_run(run: QaRun) -> dict[str, Any]:
 
 def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def _parse_pr_updated_at(pull_request: Mapping[str, Any]) -> int | None:
+    """Parse the verified GitHub PR ``updated_at`` timestamp into epoch seconds."""
+    raw = pull_request.get("updated_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return int(parsed.timestamp())
 
 
 def create_qa_router(
@@ -154,16 +170,6 @@ def create_qa_router(
             repository = normalize_qa_repository(body.repository)
             base_sha = normalize_qa_sha(body.base_sha, field="base_sha")
             head_sha = normalize_qa_sha(body.head_sha, field="head_sha")
-            fork_repository = (
-                normalize_qa_repository(body.fork_repository)
-                if body.fork_repository is not None
-                else None
-            )
-            check_config = (
-                parse_qa_config(body.check_config).to_dict()
-                if body.check_config is not None
-                else None
-            )
         except (InvalidQaConfigError, ValueError) as exc:
             raise _invalid(str(exc)) from exc
         service = _service(request)
@@ -175,9 +181,10 @@ def create_qa_router(
             head_sha=head_sha,
             trigger="manual",
             event_id=None,
-            trusted=not body.is_fork,
-            fork_repository=fork_repository if body.is_fork else None,
-            check_config=check_config,
+            # Manual requests lack verified PR metadata and are never trusted.
+            trusted=False,
+            fork_repository=None,
+            pr_updated_at=now_epoch(),
         )
         return serialize_qa_run(run)
 
@@ -221,16 +228,17 @@ def create_qa_router(
             raise _invalid(f"Invalid pull_request webhook payload: {exc}") from exc
         head_repo = pull_request.get("head", {}).get("repo")
         head_full_name = head_repo.get("full_name") if isinstance(head_repo, Mapping) else None
-        trusted = (
+        head_is_same_repo = (
             isinstance(head_full_name, str)
             and head_full_name.lower() == repository.lower()
             and isinstance(head_repo, Mapping)
             and not head_repo.get("fork")
         )
+        trusted = head_is_same_repo and service.trust_policy.trusts(repository)
         try:
             fork_repository = (
                 normalize_qa_repository(head_full_name)
-                if isinstance(head_full_name, str) and not trusted
+                if isinstance(head_full_name, str) and not head_is_same_repo
                 else None
             )
         except InvalidQaConfigError as exc:
@@ -246,7 +254,7 @@ def create_qa_router(
             event_id=delivery_id,
             trusted=trusted,
             fork_repository=fork_repository,
-            check_config=None,
+            pr_updated_at=_parse_pr_updated_at(pull_request),
         )
         return serialize_qa_run(run)
 

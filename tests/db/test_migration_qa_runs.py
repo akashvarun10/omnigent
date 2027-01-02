@@ -34,6 +34,17 @@ def test_migration_matches_model_and_downgrade_drops_table(tmp_path: Path) -> No
         "uq_qa_runs_dedupe_key",
         "uq_qa_runs_event_id",
     }
+    assert indexes["uq_qa_runs_dedupe_key"]["column_names"] == [
+        "workspace_id",
+        "user_id",
+        "dedupe_key",
+    ]
+    assert indexes["uq_qa_runs_event_id"]["column_names"] == [
+        "workspace_id",
+        "user_id",
+        "event_id",
+    ]
+    assert {"config_digest", "pr_updated_at"} <= set(columns)
     assert inspector.get_foreign_keys(_TABLE) == []
 
     config = _build_alembic_config(uri)

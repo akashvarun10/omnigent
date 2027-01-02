@@ -53,11 +53,12 @@ def _strip_png_metadata(data: bytes) -> tuple[bytes, bool]:
 
 
 def sanitize_evidence_bytes(data: bytes, media_type: str) -> tuple[bytes, bool]:
-    """Redact private data from captured evidence before attaching it.
+    """Apply defense-in-depth scrubbing after a trusted masking step.
 
     Text-like evidence is scrubbed with the shared secret redactor; PNG and
-    JPEG files are scrubbed of metadata. Opaque binary formats are returned
-    unchanged and must be trusted to be already redacted by the capturer.
+    JPEG trailing metadata is removed. Image metadata stripping does not
+    redact visible screenshot pixels; callers must require their own trusted
+    masking step before storing evidence.
     """
     normalized_media_type = media_type.split(";", 1)[0].strip().lower()
     if normalized_media_type == "image/png":

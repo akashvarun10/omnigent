@@ -15,7 +15,11 @@ from omnigent.entities.qa import (
     QaFindingInput,
     parse_qa_findings,
 )
-from omnigent.qa.environment import isolated_env, run_isolated_command
+from omnigent.qa.environment import (
+    CommandExecutor,
+    LocalCommandExecutor,
+    isolated_env,
+)
 from omnigent.qa.redaction import redact_private_text
 
 _DEFAULT_REVIEW_TIMEOUT_SECONDS = 120
@@ -64,11 +68,19 @@ class SubprocessReviewer:
         command: Sequence[str],
         *,
         timeout_seconds: int = _DEFAULT_REVIEW_TIMEOUT_SECONDS,
+        executor: CommandExecutor | None = None,
     ) -> None:
         if not command:
             raise ValueError("review command must not be empty")
         self.command = tuple(command)
         self.timeout_seconds = timeout_seconds
+        self._executor = executor or LocalCommandExecutor()
+
+    def with_executor(self, executor: CommandExecutor) -> SubprocessReviewer:
+        """Return a reviewer running its command through *executor*."""
+        return SubprocessReviewer(
+            self.command, timeout_seconds=self.timeout_seconds, executor=executor
+        )
 
     @classmethod
     def from_env(cls, raw: str | None) -> SubprocessReviewer | None:
@@ -93,7 +105,7 @@ class SubprocessReviewer:
                 },
                 separators=(",", ":"),
             ).encode("utf-8")
-            result = run_isolated_command(
+            result = self._executor.run(
                 self.command,
                 cwd=root,
                 env=env,

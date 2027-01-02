@@ -58,29 +58,38 @@ def upgrade() -> None:
         sa.Column("stale_reason", sa.String(255), nullable=True),
         sa.Column("previous_run_id", Uuid16(), nullable=True),
         sa.Column("check_config", _ENVELOPE, nullable=True),
+        sa.Column("config_digest", sa.String(64), nullable=True),
         sa.Column("report", _ENVELOPE, nullable=True),
         sa.Column("created_at", sa.BigInteger(), nullable=False),
         sa.Column("updated_at", sa.BigInteger(), nullable=False),
         sa.Column("started_at", sa.BigInteger(), nullable=True),
         sa.Column("completed_at", sa.BigInteger(), nullable=True),
+        sa.Column("pr_updated_at", sa.BigInteger(), nullable=True),
         sa.PrimaryKeyConstraint("workspace_id", "id"),
     )
     op.create_index(
         "uq_qa_runs_dedupe_key",
         _TABLE,
-        ["workspace_id", "dedupe_key"],
+        ["workspace_id", "user_id", "dedupe_key"],
         unique=True,
     )
     op.create_index(
         "uq_qa_runs_event_id",
         _TABLE,
-        ["workspace_id", "event_id"],
+        ["workspace_id", "user_id", "event_id"],
         unique=True,
     )
     op.create_index(
         "ix_qa_runs_repo_created",
         _TABLE,
-        ["workspace_id", "repository", "pull_request_number", "created_at", "id"],
+        [
+            "workspace_id",
+            "user_id",
+            "repository",
+            "pull_request_number",
+            "created_at",
+            "id",
+        ],
         unique=False,
     )
     op.create_index(

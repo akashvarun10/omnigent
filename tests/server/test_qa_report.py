@@ -89,7 +89,7 @@ def test_findings_require_file_line_reproduction_and_severity() -> None:
             parse_qa_findings([broken])
 
 
-def test_redaction_scrubs_text_and_image_metadata() -> None:
+def test_redaction_scrubs_text_and_metadata_as_defense_in_depth() -> None:
     text = "token=ghp_" + "a" * 24 + " email=alice@example.test"
     redacted = redact_private_text(text)
     assert "ghp_" not in redacted
@@ -141,8 +141,11 @@ def test_only_a_current_approved_report_approves_its_head() -> None:
     }
     current = QaRun(**base_row)
     assert current.approves("1" * 40)
+    assert current.approves("1" * 40, "0" * 40)
     assert current.approved_head_sha() == "1" * 40
+    assert current.approved_base_sha() == "0" * 40
     assert not current.approves("2" * 40)
+    assert not current.approves("1" * 40, "3" * 40)
     stale = QaRun(**{**base_row, "stale": True, "verdict": "stale", "approved": False})
     assert stale.approved_head_sha() is None
     untrusted = QaRun(**{**base_row, "trusted": False, "approved": False})
