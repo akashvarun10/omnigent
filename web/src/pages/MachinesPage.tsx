@@ -48,8 +48,10 @@ import {
   type HostKind,
 } from "@/hooks/useHosts";
 import { useRecentWorkspaces } from "@/hooks/useRecentWorkspaces";
+import { fetchTerminals, findAgentTerminal, terminalTabKey } from "@/hooks/useTerminals";
 import { useOmnigentPageView } from "@/lib/analytics";
-import { Link } from "@/lib/routing";
+import { Link, useNavigate } from "@/lib/routing";
+import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import {
   readMachinesLayout,
   withHostWorkspacePreference,
@@ -117,6 +119,7 @@ function StatusDot({ online }: { online: boolean }) {
 
 function CheckBadge({ check }: { check: HostDiagnosticCheck }) {
   const pass = check.status === "pass" || check.status === "ok" || check.status === "connected";
+  const unverified = check.status === "unverified";
   return (
     <li
       className="flex items-start gap-2 rounded-md border p-2 text-xs"
@@ -124,6 +127,8 @@ function CheckBadge({ check }: { check: HostDiagnosticCheck }) {
     >
       {pass ? (
         <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-green-600" />
+      ) : unverified ? (
+        <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600" />
       ) : (
         <XCircleIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" />
       )}
@@ -206,6 +211,7 @@ function HostWorkspaceEditor({
 export function MachinesPage() {
   useOmnigentPageView("machines");
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const { data: hosts = [], isLoading } = useHosts({ includeSandbox: true });
   const conversationsQuery = useConversations("", false, { enabled: true });
   const [layout, setLayout] = useState<MachinesLayoutState>(() => readMachinesLayout());
@@ -308,11 +314,35 @@ export function MachinesPage() {
     setReconnectingSession(session.id);
     try {
       const result = await reconnectHostSession(host.host_id, session.id);
-      toast.success(
-        result.reconnected
-          ? "Reconnected to the existing runner."
-          : `Existing runner is ${result.runner_status}; no new runner was created.`,
-      );
+      if (!result.reconnected) {
+        throw new Error(
+          `Existing runner is unavailable (${result.runner_status}); no new runner was created.`,
+        );
+      }
+      const terminals = await fetchTerminals(session.id);
+      const terminal = findAgentTerminal(terminals) ?? terminals[0];
+      if (!terminal) {
+        throw new Error(
+          "The existing runner is alive, but no existing terminal is available to attach. No new runner was created.",
+        );
+      }
+      const key = terminalTabKey(terminal);
+      if (session.labels?.["omnigent.ui"] === "terminal") {
+        try {
+          window.sessionStorage.setItem(`omnigent.web.panel-key:${session.id}`, key);
+        } catch {
+          // Session storage is optional; the URL still opens the terminal view.
+        }
+        navigate(`/c/${encodeURIComponent(session.id)}?view=terminal`);
+      } else {
+        writeSessionWorkspaceState(session.id, {
+          open: true,
+          selectedFilePath: null,
+          selectedTerminalKey: key,
+        });
+        navigate(`/c/${encodeURIComponent(session.id)}`);
+      }
+      toast.success("Opening the existing terminal — no new runner was created.");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Couldn't reconnect the session.");
     } finally {
@@ -645,8 +675,9 @@ export function MachinesPage() {
         <div className="flex flex-col gap-1">
           <h2 className="text-sm font-medium">Check before moving work</h2>
           <p className="text-xs text-muted-foreground">
-            Reconnect stays on the same machine. Moving to another machine checks the destination
-            workspace, repository branch, credentials and artifact conflicts before handoff.
+            Reconnect stays on the same machine. Moving to another machine checks the selected
+            destination workspace, repository branch, required runtime credentials and artifact
+            conflicts before handoff. Unverified checks block moving.
           </p>
         </div>
         <div className="mt-3 grid gap-3 md:grid-cols-3">
@@ -754,10 +785,18 @@ export function MachinesPage() {
               </span>
               <span
                 className={`font-medium ${
-                  handoffResult.allowed ? "text-green-600" : "text-destructive"
+                  handoffResult.allowed
+                    ? "text-green-600"
+                    : handoffResult.checks.some((check) => check.status === "fail")
+                      ? "text-destructive"
+                      : "text-amber-600"
                 }`}
               >
-                {handoffResult.allowed ? "Ready" : "Needs attention"}
+                {handoffResult.allowed
+                  ? "Ready"
+                  : handoffResult.checks.some((check) => check.status === "fail")
+                    ? "Blocked"
+                    : "Unverified"}
               </span>
               <span className="text-muted-foreground">{handoffResult.note}</span>
             </div>

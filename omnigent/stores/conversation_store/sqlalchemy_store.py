@@ -5434,30 +5434,40 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
-    def host_session_counts(self, host_ids: Sequence[str]) -> dict[str, dict[str, int]]:
+    def host_session_counts(
+        self, host_ids: Sequence[str], *, accessible_by: str | None = None
+    ) -> dict[str, dict[str, int]]:
         """Count sessions bound to each host in one grouped read.
 
-        The query uses the ``(workspace_id, host_id, id)`` index and is only
-        called by the opt-in host inventory path, so the ordinary host list
-        pays no extra query.
+        The query uses the ``(workspace_id, host_id, id)`` index. When
+        *accessible_by* is set, a correlated permission probe scopes the count
+        to sessions the caller can see so a host owner cannot infer another
+        user's private session count on a shared host.
         """
         unique_ids = list(dict.fromkeys(host_ids))
         if not unique_ids:
             return {}
-        query = (
-            select(
-                SqlConversationMetadata.host_id,
-                SqlConversationMetadata.live_status,
-                func.count(),
+        query = select(
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.live_status,
+            func.count(),
+        ).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.host_id.in_(unique_ids),
+        )
+        if accessible_by is not None:
+            query = query.where(
+                select(SqlSessionPermission.conversation_id)
+                .where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.conversation_id == SqlConversationMetadata.id,
+                    SqlSessionPermission.user_id == accessible_by,
+                )
+                .exists()
             )
-            .where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.host_id.in_(unique_ids),
-            )
-            .group_by(
-                SqlConversationMetadata.host_id,
-                SqlConversationMetadata.live_status,
-            )
+        query = query.group_by(
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.live_status,
         )
         counts = {
             host_id: {"total": 0, "active": 0, "running": 0, "waiting": 0, "idle": 0, "failed": 0}

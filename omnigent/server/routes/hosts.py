@@ -72,6 +72,7 @@ from omnigent.onboarding.harness_install import (
     ui_install_key,
     ui_installable_harnesses,
 )
+from omnigent.planes.session_harness import resolve_continuation_harness
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_session_scope import require_session_scope
@@ -922,6 +923,17 @@ def _host_kind(host: Host, conn: HostConnection | None) -> str:
     return "host"
 
 
+def _same_host_path(left: str, right: str) -> bool:
+    """Compare two host paths, normalizing Windows separators and trailing slashes."""
+    windows = _is_windows_absolute_path(left) or _is_windows_absolute_path(right)
+    normalize = (
+        (lambda value: value.replace("\\", "/").rstrip("/").lower())
+        if windows
+        else (lambda value: value.rstrip("/"))
+    )
+    return normalize(left) == normalize(right)
+
+
 def _host_inventory_fields(
     host: Host,
     conn: HostConnection | None,
@@ -951,12 +963,18 @@ def _host_inventory_fields(
 async def _load_host_session_counts(
     conversation_store: ConversationStore,
     hosts: list[Host],
+    *,
+    accessible_by: str | None = None,
 ) -> dict[str, dict[str, int]]:
-    """Batch-read session counts for the listed hosts without an N+1 query."""
+    """Batch-read caller-visible session counts for the listed hosts."""
     if not hosts:
         return {}
     host_ids = [host.host_id for host in hosts]
-    loaded = await asyncio.to_thread(conversation_store.host_session_counts, host_ids)
+    loaded = await asyncio.to_thread(
+        conversation_store.host_session_counts,
+        host_ids,
+        accessible_by=accessible_by,
+    )
     return {host_id: dict(counts) for host_id, counts in loaded.items()}
 
 
@@ -1124,6 +1142,14 @@ def create_hosts_router(
         if not harness_install_enabled(harness_install_gate):
             raise HTTPException(status_code=404, detail="not found")
 
+    async def visible_session_scope(user_id: str | None) -> str | None:
+        """Return the ACL actor for session counts, or ``None`` when unfiltered."""
+        if user_id is None or permission_store is None:
+            return None
+        if await asyncio.to_thread(permission_store.is_admin, user_id):
+            return None
+        return user_id
+
     def prune_terminal_harness_logins(conn: HostConnection) -> None:
         cutoff = now_epoch() - _HARNESS_LOGIN_TERMINAL_GRACE_S
         for login_id, state in list(conn.harness_logins.items()):
@@ -1180,7 +1206,11 @@ def create_hosts_router(
             getattr(request.app.state, "host_liveness_ttl_s", None)
         )
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
-        session_counts = await _load_host_session_counts(conversation_store, hosts)
+        session_counts = await _load_host_session_counts(
+            conversation_store,
+            hosts,
+            accessible_by=await visible_session_scope(user_id),
+        )
         result: list[dict[str, Any]] = []
         for host in hosts:
             # Status comes from the DB, not host_registry. The registry
@@ -1276,7 +1306,11 @@ def create_hosts_router(
         )
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
-        session_counts = await _load_host_session_counts(conversation_store, [host])
+        session_counts = await _load_host_session_counts(
+            conversation_store,
+            [host],
+            accessible_by=await visible_session_scope(user_id),
+        )
         result: dict[str, Any] = {
             "disk_status": _disk_status(host_registry, host.host_id),
             "host_id": host.host_id,
@@ -1364,13 +1398,17 @@ def create_hosts_router(
     @router.get("/hosts/{host_id}/diagnostics")
     async def get_host_diagnostics(request: Request, host_id: str) -> dict[str, Any]:
         """Return owner-only liveness, runtime and session diagnostics for one host."""
-        _user_id, host = await _owned_host(request, host_id)
+        user_id, host = await _owned_host(request, host_id)
         now = now_epoch()
         ttl_s = resolve_host_liveness_window_s(
             getattr(request.app.state, "host_liveness_ttl_s", None)
         )
         conn = host_registry.get(host.host_id)
-        counts = await _load_host_session_counts(conversation_store, [host])
+        counts = await _load_host_session_counts(
+            conversation_store,
+            [host],
+            accessible_by=await visible_session_scope(user_id),
+        )
         summary = _host_inventory_fields(
             host,
             conn,
@@ -1435,8 +1473,12 @@ def create_hosts_router(
     @router.post("/hosts/{host_id}/disconnect")
     async def disconnect_host(request: Request, host_id: str) -> dict[str, Any]:
         """Drop the current host tunnel without stopping existing runners."""
-        _user_id, host = await _owned_host(request, host_id)
-        counts = await _load_host_session_counts(conversation_store, [host])
+        user_id, host = await _owned_host(request, host_id)
+        counts = await _load_host_session_counts(
+            conversation_store,
+            [host],
+            accessible_by=await visible_session_scope(user_id),
+        )
         session_counts = counts.get(host.host_id, dict(_EMPTY_SESSION_COUNTS))
         conn = host_registry.get(host.host_id)
         disconnected = False
@@ -1462,8 +1504,12 @@ def create_hosts_router(
     @router.post("/hosts/{host_id}/revoke")
     async def revoke_host(request: Request, host_id: str) -> dict[str, Any]:
         """Revoke a host's registration so it can no longer reconnect."""
-        _user_id, host = await _owned_host(request, host_id)
-        counts = await _load_host_session_counts(conversation_store, [host])
+        user_id, host = await _owned_host(request, host_id)
+        counts = await _load_host_session_counts(
+            conversation_store,
+            [host],
+            accessible_by=await visible_session_scope(user_id),
+        )
         session_counts = counts.get(host.host_id, dict(_EMPTY_SESSION_COUNTS))
         conn = host_registry.get(host.host_id)
         disconnected = False
@@ -1524,12 +1570,19 @@ def create_hosts_router(
             runner_id=conv.runner_id,
         )
         runner_status = str(result.get("status") or "unknown")
+        if runner_status != "alive":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Existing runner is unavailable ({runner_status}); no new runner was created."
+                ),
+            )
         return {
             "session_id": session_id,
             "host_id": host.host_id,
             "runner_id": conv.runner_id,
             "runner_status": runner_status,
-            "reconnected": runner_status == "alive",
+            "reconnected": True,
             "created_runner": False,
             "attach": "terminal-attach",
         }
@@ -1562,13 +1615,13 @@ def create_hosts_router(
         conn = host_registry.get(host.host_id)
         checks: list[dict[str, Any]] = []
         canonical_workspace: str | None = None
-        workspace_ok = False
+        workspace_ready = False
         if conn is None:
             checks.append(
                 {
                     "name": "workspace",
-                    "status": "fail",
-                    "detail": "destination host is offline",
+                    "status": "unverified",
+                    "detail": "destination host is offline; workspace could not be checked",
                 }
             )
         else:
@@ -1583,142 +1636,209 @@ def create_hosts_router(
                     if isinstance(stat.get("canonical_path"), str)
                     else None
                 )
-                workspace_ok = bool(stat.get("exists")) and stat.get("type") == "directory"
+                workspace_ready = bool(stat.get("exists")) and stat.get("type") == "directory"
                 checks.append(
                     {
                         "name": "workspace",
-                        "status": "pass" if workspace_ok else "fail",
+                        "status": "pass" if workspace_ready else "fail",
                         "detail": (
                             f"workspace exists: {canonical_workspace or body.workspace}"
-                            if workspace_ok
+                            if workspace_ready
                             else "workspace does not exist or is not a directory"
                         ),
                         "workspace": canonical_workspace or body.workspace,
                     }
                 )
             except WorkspaceValidationError as exc:
-                checks.append({"name": "workspace", "status": "fail", "detail": exc.message})
+                checks.append(
+                    {
+                        "name": "workspace",
+                        "status": "unverified",
+                        "detail": f"workspace check failed: {exc.message}",
+                    }
+                )
 
+        selected_workspace = canonical_workspace or body.workspace
         expected_branch = body.branch if body.branch is not None else conv.git_branch
-        if conn is not None and workspace_ok:
-            if expected_branch:
-                try:
-                    worktrees = await list_worktrees_on_host(
-                        host_registry=host_registry,
-                        host_conn=conn,
-                        repo_path=canonical_workspace or body.workspace,
-                    )
-                    branches = [
+        if not workspace_ready:
+            checks.append(
+                {
+                    "name": "repository_revision",
+                    "status": "unverified",
+                    "detail": (
+                        "selected destination workspace could not be verified before "
+                        "checking repository revision"
+                    ),
+                    "expected_branch": expected_branch,
+                }
+            )
+        elif not expected_branch:
+            checks.append(
+                {
+                    "name": "repository_revision",
+                    "status": "unverified",
+                    "detail": (
+                        "source session has no recorded git branch/revision; destination "
+                        "revision cannot be verified"
+                    ),
+                }
+            )
+        elif conn is None:
+            checks.append(
+                {
+                    "name": "repository_revision",
+                    "status": "unverified",
+                    "detail": "destination host is offline; worktree lookup could not run",
+                    "expected_branch": expected_branch,
+                }
+            )
+        else:
+            try:
+                worktrees = await list_worktrees_on_host(
+                    host_registry=host_registry,
+                    host_conn=conn,
+                    repo_path=selected_workspace,
+                )
+                branches = sorted(
+                    {
                         str(tree.get("branch"))
                         for tree in worktrees
                         if isinstance(tree.get("branch"), str)
-                    ]
-                    ok = expected_branch in branches
-                    checks.append(
-                        {
-                            "name": "repository_revision",
-                            "status": "pass" if ok else "fail",
-                            "detail": (
-                                f"destination has branch {expected_branch!r}"
-                                if ok
-                                else (
-                                    f"destination is missing branch {expected_branch!r}; "
-                                    f"found {sorted(set(branches))}"
-                                )
-                            ),
-                            "expected_branch": expected_branch,
-                            "destination_branches": sorted(set(branches)),
-                        }
-                    )
-                except WorktreeProxyError as exc:
+                    }
+                )
+                selected_tree = next(
+                    (
+                        tree
+                        for tree in worktrees
+                        if isinstance(tree.get("path"), str)
+                        and _same_host_path(str(tree["path"]), selected_workspace)
+                    ),
+                    None,
+                )
+                branch_note = (
+                    f"; branch {expected_branch!r} exists elsewhere in the repository"
+                    if expected_branch in branches
+                    else ""
+                )
+                if selected_tree is None:
                     checks.append(
                         {
                             "name": "repository_revision",
                             "status": "fail",
-                            "detail": exc.message,
-                            "expected_branch": expected_branch,
-                        }
-                    )
-            else:
-                try:
-                    worktrees = await list_worktrees_on_host(
-                        host_registry=host_registry,
-                        host_conn=conn,
-                        repo_path=canonical_workspace or body.workspace,
-                    )
-                    branches = sorted(
-                        {
-                            str(tree.get("branch"))
-                            for tree in worktrees
-                            if isinstance(tree.get("branch"), str)
-                        }
-                    )
-                    checks.append(
-                        {
-                            "name": "repository_revision",
-                            "status": "pass",
                             "detail": (
-                                f"destination repository branches: {branches}"
-                                if branches
-                                else "source session has no recorded git branch"
+                                "selected workspace does not match a listed worktree root"
+                                f"{branch_note}"
                             ),
+                            "expected_branch": expected_branch,
+                            "selected_workspace": selected_workspace,
                             "destination_branches": branches,
                         }
                     )
-                except WorktreeProxyError as exc:
+                else:
+                    selected_branch = selected_tree.get("branch")
+                    branch_ok = (
+                        isinstance(selected_branch, str) and selected_branch == expected_branch
+                    )
                     checks.append(
                         {
                             "name": "repository_revision",
-                            "status": "pass",
+                            "status": "pass" if branch_ok else "fail",
                             "detail": (
-                                "source session has no recorded git branch; "
-                                f"destination repository check: {exc.message}"
+                                f"selected workspace is on expected branch {expected_branch!r}"
+                                if branch_ok
+                                else (
+                                    f"selected workspace is on branch {selected_branch!r}, "
+                                    f"expected {expected_branch!r}{branch_note}"
+                                )
                             ),
+                            "expected_branch": expected_branch,
+                            "selected_branch": selected_branch,
+                            "selected_workspace": selected_workspace,
+                            "destination_branches": branches,
                         }
                     )
-        elif not workspace_ok:
+            except WorktreeProxyError as exc:
+                checks.append(
+                    {
+                        "name": "repository_revision",
+                        "status": "unverified",
+                        "detail": f"worktree lookup failed: {exc.message}",
+                        "expected_branch": expected_branch,
+                        "selected_workspace": selected_workspace,
+                    }
+                )
+
+        required_runtime = await asyncio.to_thread(
+            resolve_continuation_harness,
+            conv,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+        if not required_runtime:
             checks.append(
                 {
-                    "name": "repository_revision",
-                    "status": "fail",
+                    "name": "credentials",
+                    "status": "unverified",
                     "detail": (
-                        "workspace check must pass before repository revision can be checked"
+                        "could not resolve the session's required runtime; destination "
+                        "credentials cannot be verified"
                     ),
                 }
             )
-
-        available_runtimes = _available_runtimes(host.configured_harnesses)
-        if host.configured_harnesses is None:
+        elif host.configured_harnesses is None:
             checks.append(
                 {
                     "name": "credentials",
-                    "status": "fail",
-                    "detail": "destination host has not reported runtime readiness",
-                }
-            )
-        elif not available_runtimes:
-            checks.append(
-                {
-                    "name": "credentials",
-                    "status": "fail",
-                    "detail": "destination host has no ready runtime credentials",
+                    "status": "unverified",
+                    "detail": (
+                        f"destination host has not reported runtime readiness for required "
+                        f"runtime {required_runtime!r}"
+                    ),
+                    "required_runtime": required_runtime,
                 }
             )
         else:
-            checks.append(
-                {
-                    "name": "credentials",
-                    "status": "pass",
-                    "detail": f"ready runtimes: {', '.join(available_runtimes)}",
-                    "available_runtimes": available_runtimes,
-                }
-            )
+            report = host.configured_harnesses
+            ready_runtimes = _available_runtimes(report) or []
+            required_canonical = canonicalize_harness(required_runtime) or required_runtime
+            ready_canonical = {
+                canonicalize_harness(runtime) or runtime for runtime in ready_runtimes
+            }
+            if required_canonical in ready_canonical:
+                checks.append(
+                    {
+                        "name": "credentials",
+                        "status": "pass",
+                        "detail": f"required runtime {required_runtime!r} is ready",
+                        "required_runtime": required_runtime,
+                        "available_runtimes": ready_runtimes,
+                    }
+                )
+            else:
+                configured_value = report.get(required_runtime)
+                reason = (
+                    f" (reported {configured_value!r})"
+                    if configured_value is not None and configured_value is not False
+                    else ""
+                )
+                checks.append(
+                    {
+                        "name": "credentials",
+                        "status": "fail",
+                        "detail": (
+                            f"required runtime {required_runtime!r} is not ready on "
+                            f"destination{reason}; ready runtimes: {ready_runtimes}"
+                        ),
+                        "required_runtime": required_runtime,
+                        "available_runtimes": ready_runtimes,
+                    }
+                )
 
-        if conn is None or not workspace_ok:
+        if conn is None or not workspace_ready:
             checks.append(
                 {
                     "name": "artifacts",
-                    "status": "fail",
+                    "status": "unverified",
                     "detail": (
                         "destination workspace could not be checked for conflicting artifacts"
                     ),
@@ -1729,46 +1849,58 @@ def create_hosts_router(
                 occupied = await asyncio.to_thread(
                     conversation_store.has_other_live_session_in_workspace,
                     host_id=host.host_id,
-                    workspace=canonical_workspace or body.workspace,
+                    workspace=selected_workspace,
                     exclude_conversation_id=conv.id,
                 )
-                checks.append(
-                    {
-                        "name": "artifacts",
-                        "status": "fail" if occupied else "pass",
-                        "detail": (
-                            "destination workspace is already used by another live session"
-                            if occupied
-                            else (
-                                "destination workspace has no conflicting live session; "
-                                "uncommitted source files and uploads still require a "
-                                "verified transfer via #35"
-                            )
-                        ),
-                    }
-                )
+                if occupied:
+                    checks.append(
+                        {
+                            "name": "artifacts",
+                            "status": "fail",
+                            "detail": (
+                                "destination workspace is already used by another live session"
+                            ),
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "name": "artifacts",
+                            "status": "unverified",
+                            "detail": (
+                                "destination workspace has no conflicting live session, but "
+                                "source artifacts and uncommitted changes require a verified "
+                                "transfer via #35"
+                            ),
+                        }
+                    )
             except Exception as exc:  # noqa: BLE001 - store failure must fail closed
                 checks.append(
                     {
                         "name": "artifacts",
-                        "status": "fail",
+                        "status": "unverified",
                         "detail": f"artifact destination check failed: {exc}",
                     }
                 )
 
         allowed = all(check["status"] == "pass" for check in checks)
+        has_failures = any(check["status"] == "fail" for check in checks)
         return {
             "mode": "move",
             "allowed": allowed,
             "host_id": host.host_id,
             "session_id": body.session_id,
             "source_host_id": conv.host_id,
-            "workspace": canonical_workspace or body.workspace,
+            "workspace": selected_workspace,
             "checks": checks,
             "note": (
                 "All destination checks passed; actual transfer execution lands via #35."
                 if allowed
-                else "Resolve failed destination checks before moving work."
+                else (
+                    "Resolve failed destination checks before moving work."
+                    if has_failures
+                    else "Required destination evidence is unverified; moving work stays blocked."
+                )
             ),
         }
 

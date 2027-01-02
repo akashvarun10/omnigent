@@ -2,15 +2,21 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as RoutingModule from "@/lib/routing";
 
 const mocks = vi.hoisted(() => ({
   hosts: [] as Record<string, unknown>[],
   sessions: [] as Record<string, unknown>[],
+  terminals: [] as Record<string, unknown>[],
   health: vi.fn(),
   disconnect: vi.fn(),
   revoke: vi.fn(),
   reconnect: vi.fn(),
   preflight: vi.fn(),
+  fetchTerminals: vi.fn(),
+  navigate: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastError: vi.fn(),
 }));
 
 vi.mock("@/hooks/useHosts", () => ({
@@ -25,6 +31,20 @@ vi.mock("@/hooks/useHosts", () => ({
 vi.mock("@/hooks/useConversations", () => ({
   useConversations: () => ({ data: { pages: [{ data: mocks.sessions }] } }),
 }));
+
+vi.mock("@/hooks/useTerminals", () => ({
+  fetchTerminals: mocks.fetchTerminals,
+  findAgentTerminal: (terminals: { id: string }[]) =>
+    terminals.find((terminal) =>
+      ["terminal_tui_main", "terminal_claude_main", "terminal_codex_main"].includes(terminal.id),
+    ) ?? null,
+  terminalTabKey: (terminal: { id: string }) => `terminal:${terminal.id}`,
+}));
+
+vi.mock("@/lib/routing", async (importOriginal) => {
+  const actual = await importOriginal<typeof RoutingModule>();
+  return { ...actual, useNavigate: () => mocks.navigate };
+});
 
 vi.mock("@/lib/analytics", () => ({
   useOmnigentPageView: () => {},
@@ -45,11 +65,12 @@ vi.mock("@/shell/WorkspacePickerDialog", () => ({
 }));
 
 vi.mock("sonner", () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
+  toast: { success: mocks.toastSuccess, error: mocks.toastError },
 }));
 
 import { MachinesPage } from "./MachinesPage";
 import { resetMachinesPreferencesForTests } from "@/lib/machinesPreferences";
+import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 
 const macHost = {
   host_id: "host_mac",
@@ -128,11 +149,18 @@ beforeEach(() => {
   resetMachinesPreferencesForTests();
   mocks.hosts = [macHost, vpsHost, cloudHost];
   mocks.sessions = [session];
+  mocks.terminals = [{ id: "terminal_tui_main", name: "tui", session: "main", running: true }];
   mocks.health.mockReset();
   mocks.disconnect.mockReset();
   mocks.revoke.mockReset();
   mocks.reconnect.mockReset();
   mocks.preflight.mockReset();
+  mocks.fetchTerminals.mockReset();
+  mocks.fetchTerminals.mockResolvedValue(mocks.terminals);
+  mocks.navigate.mockReset();
+  mocks.toastSuccess.mockReset();
+  mocks.toastError.mockReset();
+  sessionStorage.clear();
 });
 afterEach(() => {
   cleanup();
@@ -213,23 +241,43 @@ describe("MachinesPage", () => {
     });
     mocks.preflight.mockResolvedValue({
       mode: "move",
-      allowed: true,
+      allowed: false,
       host_id: "host_vps",
       session_id: "conv_1",
       source_host_id: "host_mac",
       workspace: "/work/app",
       checks: [
         { name: "workspace", status: "pass", detail: "workspace exists: /work/app" },
-        { name: "repository_revision", status: "pass", detail: "destination has branch 'feature'" },
-        { name: "credentials", status: "pass", detail: "ready runtimes: claude-native" },
-        { name: "artifacts", status: "pass", detail: "no conflicting live session" },
+        {
+          name: "repository_revision",
+          status: "pass",
+          detail: "selected workspace is on expected branch 'feature'",
+        },
+        {
+          name: "credentials",
+          status: "pass",
+          detail: "required runtime 'claude-native' is ready",
+        },
+        {
+          name: "artifacts",
+          status: "unverified",
+          detail: "source artifacts require a verified transfer via #35",
+        },
       ],
-      note: "All destination checks passed; actual transfer execution lands via #35.",
+      note: "Required destination evidence is unverified; moving work stays blocked.",
     });
     renderPage();
 
     fireEvent.click(screen.getByRole("button", { name: /Reconnect/ }));
     await waitFor(() => expect(mocks.reconnect).toHaveBeenCalledWith("host_mac", "conv_1"));
+    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith("/c/conv_1"));
+    expect(mocks.fetchTerminals).toHaveBeenCalledWith("conv_1");
+    expect(readSessionWorkspaceState("conv_1").selectedTerminalKey).toBe(
+      "terminal:terminal_tui_main",
+    );
+    expect(mocks.toastSuccess).toHaveBeenCalledWith(
+      "Opening the existing terminal — no new runner was created.",
+    );
 
     fireEvent.change(screen.getByLabelText("Session to check"), {
       target: { value: "conv_1" },
@@ -242,10 +290,69 @@ describe("MachinesPage", () => {
         workspace: "/work/app",
       }),
     );
-    expect(await screen.findByTestId("handoff-result")).toHaveTextContent("Move work");
+    const result = await screen.findByTestId("handoff-result");
+    expect(result).toHaveTextContent("Move work");
+    expect(result).toHaveTextContent("Unverified");
     expect(screen.getByTestId("handoff-check-repository_revision")).toHaveTextContent(
-      "destination has branch 'feature'",
+      "selected workspace is on expected branch 'feature'",
     );
+    expect(screen.getByTestId("handoff-check-artifacts")).toHaveTextContent("unverified");
+  });
+
+  it("opens the terminal view for a terminal-first session after reconnect", async () => {
+    mocks.sessions = [{ ...session, labels: { "omnigent.ui": "terminal" } }];
+    mocks.terminals = [{ id: "terminal_tui_main", name: "tui", session: "main", running: true }];
+    mocks.fetchTerminals.mockResolvedValue(mocks.terminals);
+    mocks.reconnect.mockResolvedValue({
+      session_id: "conv_1",
+      host_id: "host_mac",
+      runner_id: "runner_1",
+      runner_status: "alive",
+      reconnected: true,
+      created_runner: false,
+      attach: "terminal-attach",
+    });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: /Reconnect/ }));
+    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith("/c/conv_1?view=terminal"));
+    expect(sessionStorage.getItem("omnigent.web.panel-key:conv_1")).toBe(
+      "terminal:terminal_tui_main",
+    );
+  });
+
+  it("reports an unavailable terminal or runner instead of success", async () => {
+    mocks.fetchTerminals.mockResolvedValue([]);
+    mocks.reconnect.mockResolvedValue({
+      session_id: "conv_1",
+      host_id: "host_mac",
+      runner_id: "runner_1",
+      runner_status: "alive",
+      reconnected: true,
+      created_runner: false,
+      attach: "terminal-attach",
+    });
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /Reconnect/ }));
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        expect.stringContaining("no existing terminal is available"),
+      ),
+    );
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+
+    mocks.reconnect.mockRejectedValue(
+      new Error("Existing runner is unavailable (dead); no new runner was created."),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Reconnect/ }));
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        "Existing runner is unavailable (dead); no new runner was created.",
+      ),
+    );
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
   });
 });
 
