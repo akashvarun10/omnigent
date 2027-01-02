@@ -1,7 +1,7 @@
 """add bot budgets: usage ledger, reservations, warnings, overrides
 
 Revision ID: bb43a1b2c3d4
-Revises: 38a1b2c3d4e5
+Revises: m40a1b2c3d4e
 Create Date: 2026-08-16 00:00:00.000000
 
 Adds four additive tables backing per-bot spending ceilings:
@@ -22,7 +22,7 @@ from alembic import op
 from omnigent.db.db_models import Uuid16
 
 revision: str = "bb43a1b2c3d4"
-down_revision: str | None = "38a1b2c3d4e5"
+down_revision: str | None = "m40a1b2c3d4e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

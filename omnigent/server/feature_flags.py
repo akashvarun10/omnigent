@@ -132,6 +132,7 @@ class Feature(StrEnum):
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     BOT_BUDGETS = "bot_budgets"
+    UNIVERSAL_MESSAGING = "universal_messaging"
 
 
 class FeatureIntent(StrEnum):
@@ -1014,6 +1015,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.35.0",
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.UNIVERSAL_MESSAGING,
+        description=(
+            "Verified inbound messaging channels: explicit account pairing, "
+            "identity boundaries, provider webhooks and the delivery ledger"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
 )
 

@@ -27,7 +27,11 @@ from omnigent.stores.bot_store import (
     BotSessionSnapshot,
     BotStore,
 )
-from omnigent.stores.conversation_store import BOT_ID_LABEL_KEY, STUCK_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    BOT_ID_LABEL_KEY,
+    BOT_NO_MEMORY_LABEL_KEY,
+    STUCK_LABEL_KEY,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -700,10 +704,25 @@ class BotInstructionsProvider:
 
     def current_instructions(self, conversation: Conversation) -> str | None:
         """Return the frozen snapshot for *conversation*, building & freezing it on first init."""
-        bot_id = (conversation.labels or {}).get(BOT_ID_LABEL_KEY)
+        labels = conversation.labels or {}
+        bot_id = labels.get(BOT_ID_LABEL_KEY)
         if not bot_id:
             return None
         owner_id = session_owner_id(self._conversation_store, self._permission_store, conversation)
+        if labels.get(BOT_NO_MEMORY_LABEL_KEY) == "1":
+            # Isolated remote-channel sessions never read private memory, profile,
+            # projects or the bot roster into their prompt.
+            bot = self._bot_store.get_bot_readonly(owner_id, bot_id)
+            if bot is None:
+                return None
+            return build_bot_system_instructions(
+                bot,
+                memory_entries=(),
+                roster=(bot,),
+                linked_projects=(),
+                core_memory=BotCuratedMemory(),
+                shared_profile=BotCuratedMemory(),
+            )
         existing_snap = self._bot_store.get_session_snapshot_readonly(owner_id, conversation.id)
         if existing_snap is not None and existing_snap.bot_id == bot_id:
             return existing_snap.rendered
