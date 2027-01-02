@@ -25,11 +25,57 @@ export interface HostDiskStatus {
   }[];
 }
 
+export type HostKind = "mac" | "vps" | "cloud" | "host";
+
+export interface HostSessionCounts {
+  total: number;
+  active: number;
+  running: number;
+  waiting: number;
+  idle: number;
+  failed: number;
+}
+
+export interface HostDiagnosticCheck {
+  name: string;
+  status: string;
+  detail: string;
+  [key: string]: unknown;
+}
+
+export interface HostDiagnostics extends Host {
+  host_id: string;
+  name: string;
+  owner: string;
+  status: "online" | "offline";
+  tunnel_connected: boolean;
+  version: string | null;
+  connected_at: number | null;
+  heartbeat_age_s: number;
+  checks: HostDiagnosticCheck[];
+}
+
 export interface Host {
   host_id: string;
   name: string;
   owner: string;
   status: "online" | "offline";
+  /** Human-readable machine label; falls back to the host name on older servers. */
+  machine_label?: string;
+  /** Host OS platform reported in the connect handshake. */
+  platform?: string | null;
+  /** Inventory grouping: mac, vps, cloud sandbox, or unclassified host. */
+  host_kind?: HostKind;
+  /** Capability tokens advertised by the connected host; null when not on this replica. */
+  capabilities?: string[] | null;
+  /** Unix epoch seconds of the latest durable heartbeat. */
+  last_heartbeat?: number;
+  last_heartbeat_age_s?: number;
+  liveness_window_s?: number;
+  /** Ready runtimes from configured_harnesses; null when the host never reported readiness. */
+  available_runtimes?: string[] | null;
+  /** Sessions currently bound to this host, grouped by live status. */
+  session_counts?: HostSessionCounts;
   /** Absent on older servers; null until a connected host reports disk usage. */
   disk_status?: HostDiskStatus | null;
   /** Browser receipt time for disk reports; client cache metadata, not an API field. */
@@ -111,6 +157,109 @@ export async function fetchHosts(
 // HostBadge) back into seeing them so it can label sandbox sessions.
 export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null): Host[] {
   return hosts.filter((h) => !h.sandbox_provider || h.host_id === sourceHostId);
+}
+
+export const EMPTY_HOST_SESSION_COUNTS: HostSessionCounts = {
+  total: 0,
+  active: 0,
+  running: 0,
+  waiting: 0,
+  idle: 0,
+  failed: 0,
+};
+
+export interface HostControlImpact {
+  total_sessions: number;
+  active_sessions: number;
+  note: string;
+}
+
+export interface HostControlResult {
+  host_id: string;
+  status: string;
+  disconnected?: boolean;
+  revoked?: boolean;
+  impact: HostControlImpact;
+}
+
+export interface ReconnectHostSessionResult {
+  session_id: string;
+  host_id: string;
+  runner_id: string;
+  runner_status: string;
+  reconnected: boolean;
+  created_runner: false;
+  attach: string;
+}
+
+export interface HandoffPreflightResult {
+  mode: "reconnect" | "move";
+  allowed: boolean;
+  host_id: string;
+  session_id: string;
+  source_host_id?: null | string;
+  workspace: string | null;
+  checks: HostDiagnosticCheck[];
+  note: string;
+}
+
+export async function fetchHostDiagnostics(
+  hostId: string,
+  signal?: AbortSignal,
+): Promise<HostDiagnostics> {
+  const response = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/diagnostics`,
+    signal ? { signal } : undefined,
+  );
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export async function disconnectHost(hostId: string): Promise<HostControlResult> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}/disconnect`, {
+    method: "POST",
+    retryRateLimited: true,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export async function revokeHost(hostId: string): Promise<HostControlResult> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}/revoke`, {
+    method: "POST",
+    retryRateLimited: true,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export async function reconnectHostSession(
+  hostId: string,
+  sessionId: string,
+): Promise<ReconnectHostSessionResult> {
+  const response = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionId)}/reconnect`,
+    { method: "POST", retryRateLimited: true },
+  );
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export async function preflightHostHandoff(
+  hostId: string,
+  body: { session_id: string; workspace: string; branch?: string },
+): Promise<HandoffPreflightResult> {
+  const response = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/handoff-preflight`,
+    {
+      method: "POST",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
 }
 
 /** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */

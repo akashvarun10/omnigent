@@ -1894,6 +1894,41 @@ class HostStore:
                 _delete_host_row(session, row)
             return True
 
+    def revoke_host_access(self, host_id: str) -> Host | None:
+        """Revoke a host's ability to reconnect while keeping its row as a tombstone.
+
+        The row stays in the database with ``deleted_at`` set so the tunnel's
+        ``upsert_on_connect`` refuses the same host id instead of re-registering
+        it. The launch credential is cleared and the row is marked offline;
+        existing conversation bindings are left intact so running sessions can
+        still be inspected and stopped.
+
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :returns: The revoked host snapshot, or ``None`` when no live row exists.
+        """
+        updated_at = now_epoch()
+
+        def write(session: Session) -> Host | None:
+            row = session.execute(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            row.deleted_at = updated_at
+            row.token_hash = None
+            row.token_expires_at = None
+            row.status = encode_host_status("offline")
+            row.updated_at = updated_at
+            return _row_to_host(row)
+
+        return run_write_transaction(self._lifecycle_session, "revoke_host_access", write)
+
     def revoke_launch_token(self, host_id: str) -> None:
         """
         Clear a managed host's launch credential, keeping the row.

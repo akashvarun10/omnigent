@@ -1060,6 +1060,15 @@ class ConversationStore(ABC):
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
 
+    def host_session_counts(self, host_ids: Sequence[str]) -> dict[str, dict[str, int]]:
+        """Count sessions bound to each host, grouped by live status.
+
+        Returns an empty mapping by default so stores that do not track host
+        bindings keep the inventory endpoint cheap and degrade to no counts.
+        """
+        del host_ids
+        return {}
+
     def list_host_startup_work_page(
         self,
         host_id: str,

@@ -121,6 +121,9 @@ const BotsPage = withPageView(
   "bots",
   withPaneLoading(lazy(() => import("@/pages/BotsPage").then((m) => ({ default: m.BotsPage })))),
 );
+const MachinesPage = withPaneLoading(
+  lazy(() => import("@/pages/MachinesPage").then((m) => ({ default: m.MachinesPage }))),
+);
 const TaskDetailPage = withPageView(
   "tasks.detail",
   withPaneLoading(
@@ -363,6 +366,7 @@ function AppRoutes({ basename }: AppProps) {
               )
             }
           />
+          <Route path={`${prefix}/machines`} element={<MachinesPage />} />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
           <Route
             path={`${prefix}/projects/:projectId/:ticketRef`}
