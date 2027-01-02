@@ -19,11 +19,15 @@ from omnigent.entities.swarm import (
     SwarmRun,
     validate_swarm_graph,
 )
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_swarms import BotSwarmExecutor
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.swarm_orchestration import (
     SwarmDelegationResult,
     SwarmDispatch,
@@ -45,10 +49,22 @@ _ALICE = {"X-Forwarded-Email": ALICE}
 _BOB = {"X-Forwarded-Email": BOB}
 
 
-class FakeExecutor:
-    """Deterministic executor capturing every child delegation and cancellation."""
+def _session_token(session_id: str) -> str:
+    return f"tok_{session_id}"
 
-    def __init__(self) -> None:
+
+class FakeExecutor:
+    """Deterministic executor creating bound child sessions plus cancellations."""
+
+    def __init__(
+        self,
+        conversation_store: SqlAlchemyConversationStore,
+        permission_store: SqlAlchemyPermissionStore,
+        owner: str = ALICE,
+    ) -> None:
+        self.conversation_store = conversation_store
+        self.permission_store = permission_store
+        self.owner = owner
         self.dispatches: list[SwarmDispatch] = []
         self.cancelled: list[str] = []
         self.counter = 0
@@ -56,8 +72,13 @@ class FakeExecutor:
     async def delegate(self, dispatch: SwarmDispatch) -> SwarmDelegationResult:
         self.dispatches.append(dispatch)
         self.counter += 1
+        session = self.conversation_store.create_conversation(title=f"swarm child {self.counter}")
+        self.permission_store.grant(self.owner, session.id, LEVEL_OWNER)
+        self.conversation_store.replace_runner_id(
+            session.id, token_bound_runner_id(_session_token(session.id))
+        )
         return SwarmDelegationResult(
-            session_id=f"conv_child_{self.counter}",
+            session_id=session.id,
             workspace=f"/tmp/swarm-worktree-{self.counter}",
             isolated_workspace=dispatch.node.spec.writes_workspace,
             exchange_id=f"bex_{self.counter}",
@@ -158,7 +179,7 @@ def swarm_app(
         host_store=HostStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
     )
-    executor = FakeExecutor()
+    executor = FakeExecutor(conversation_store, permission_store)
     app.state.swarm_executor = executor
     return app, executor, {"conversation_store": conversation_store, "db_uri": db_uri}
 
@@ -241,10 +262,12 @@ async def _callback(
     payload: dict[str, Any],
     *,
     source_session_id: str | None = None,
+    runner_token: str | None = None,
 ) -> httpx.Response:
     headers = dict(_ALICE)
     if source_session_id is not None:
         headers[ORCHESTRATION_SOURCE_HEADER] = source_session_id
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = runner_token or _session_token(source_session_id)
     return await client.post(
         f"/v1/swarm-runs/{run_id}/nodes/{node_id}/callback",
         json=payload,
@@ -479,6 +502,16 @@ async def test_callback_requires_bound_child_session_source(
         source_session_id=source_b,
     )
     assert sibling_source.status_code == 403
+    # Worker B cannot borrow Worker A's source id with its own runner token.
+    borrowed_source = await _callback(
+        swarm_client,
+        run_id,
+        "worker-a",
+        payload,
+        source_session_id=source_a,
+        runner_token=_session_token(source_b),
+    )
+    assert borrowed_source.status_code == 403
     unchanged = await swarm_client.get(f"/v1/swarm-runs/{run_id}", headers=_ALICE)
     assert unchanged.status_code == 200
     unchanged_state = unchanged.json()
@@ -945,3 +978,8 @@ async def test_default_executor_isolates_write_workspaces_and_fails_closed() -> 
     assert not no_match.ok
     assert "not found" in (no_match.error or "")
     assert len(captured_bodies) == before
+
+    # Substring role matches are rejected too; only exact id/slug/name match.
+    substring = SimpleNamespace(slug="worker-specialist", name="Worker Specialist")
+    bot_store.list_bots = lambda uid: [substring]
+    assert executor._resolve_bot(run.nodes["worker"]) is None

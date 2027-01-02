@@ -30,8 +30,13 @@ from omnigent.entities.swarm import (
     SwarmRunCreateRequest,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.server import workflows as workflows_module
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.bot_context import (
     MAX_BOT_HOP_DEPTH,
     build_bot_delegation_envelope,
@@ -41,6 +46,7 @@ from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.bots import _build_session_create_input
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.workflow_permissions import readable_workflow
+from omnigent.server.session_orchestration import require_private_bound_source
 from omnigent.server.startup_inputs import StartupInputContext
 from omnigent.server.swarm_orchestration import (
     SwarmDelegationResult,
@@ -106,9 +112,6 @@ class BotSwarmExecutor:
         role = node.spec.role
         for bot in bots:
             if bot.slug == role or bot.name.strip().lower() == role:
-                return bot
-        for bot in bots:
-            if role in bot.slug:
                 return bot
         return None
 
@@ -504,6 +507,42 @@ def create_swarm_runs_router(
         if node is None:
             raise OmnigentError(f"Unknown swarm node {node_id!r}", code=ErrorCode.NOT_FOUND)
         if not node.session_id or raw_source != node.session_id:
+            raise OmnigentError(
+                "Callback source does not match the node's child session",
+                code=ErrorCode.FORBIDDEN,
+            )
+        if user_id not in (None, RESERVED_USER_LOCAL):
+            if permission_store is None:
+                raise OmnigentError(
+                    "Swarm callbacks need session permissions on this server",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            source = await asyncio.to_thread(
+                require_private_bound_source,
+                request,
+                user_id,
+                conversation_store,
+                permission_store,
+                owner_private=True,
+            )
+        else:
+            source = await asyncio.to_thread(conversation_store.get_conversation, raw_source)
+            if source is None:
+                raise OmnigentError(
+                    "Callback source does not name an available child session",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+            if (
+                not source.runner_id
+                or not token
+                or token_bound_runner_id(token) != source.runner_id
+            ):
+                raise OmnigentError(
+                    "Callback requires the child session's bound runner",
+                    code=ErrorCode.FORBIDDEN,
+                )
+        if source.id != node.session_id:
             raise OmnigentError(
                 "Callback source does not match the node's child session",
                 code=ErrorCode.FORBIDDEN,
