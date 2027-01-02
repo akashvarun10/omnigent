@@ -3278,3 +3278,80 @@ class SqlMonitorEvent(OmnigentBase):
             "id",
         ),
     )
+
+
+QA_MAX_STORED_BYTES = 16_383
+
+
+class SqlQaRun(OmnigentBase):
+    """One isolated engineering QA run and its report.
+
+    Columns route, deduplicate and supersede runs; the resolved check
+    configuration and the report payload live in bounded JSON envelopes.
+    There are no database-level foreign keys (schema Rule R032).
+    """
+
+    __tablename__ = "qa_runs"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    repository: Mapped[str] = mapped_column(String(512), nullable=False)
+    pull_request_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    base_sha: Mapped[str] = mapped_column(String(64), nullable=False)
+    head_sha: Mapped[str] = mapped_column(String(64), nullable=False)
+    trigger: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    trusted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    fork_repository: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    verdict: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approved: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stale: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stale_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    previous_run_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    check_config: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=QA_MAX_STORED_BYTES), nullable=True
+    )
+    config_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    report: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=QA_MAX_STORED_BYTES), nullable=True
+    )
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    started_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    completed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    pr_updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "uq_qa_runs_dedupe_key",
+            "workspace_id",
+            "user_id",
+            "dedupe_key",
+            unique=True,
+        ),
+        Index(
+            "uq_qa_runs_event_id",
+            "workspace_id",
+            "user_id",
+            "event_id",
+            unique=True,
+        ),
+        Index(
+            "ix_qa_runs_repo_created",
+            "workspace_id",
+            "user_id",
+            "repository",
+            "pull_request_number",
+            "created_at",
+            "id",
+        ),
+        Index("ix_qa_runs_user_created", "workspace_id", "user_id", "created_at", "id"),
+    )
