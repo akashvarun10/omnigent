@@ -81,6 +81,7 @@ from omnigent.host.frames import (
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
     HostModelOptionsResultFrame,
+    HostPluginHubResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
@@ -1650,6 +1651,11 @@ async def _receive_loop(
             plugins_future = conn.pending_plugins.pop(frame.request_id, None)
             if plugins_future is not None and not plugins_future.done():
                 plugins_future.set_result(frame)
+            continue
+        if isinstance(frame, HostPluginHubResultFrame):
+            hub_future = conn.pending_plugin_hub.pop(frame.request_id, None)
+            if hub_future is not None and not hub_future.done():
+                hub_future.set_result(frame)
             continue
         if isinstance(frame, HostSkillContentResultFrame):
             content_future = conn.pending_skill_content.pop(frame.request_id, None)

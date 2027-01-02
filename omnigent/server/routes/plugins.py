@@ -29,7 +29,7 @@ from omnigent.server.routes._host_launch import host_absent_error, resolve_host_
 from omnigent.stores.host_store import HostStore
 
 _PLUGINS_TIMEOUT_S = 15.0
-PluginHarness = Literal["claude", "codex", "antigravity", "hermes"]
+PluginHarness = Literal["claude", "codex", "antigravity", "hermes", "pi"]
 
 
 class PluginAsset(BaseModel):
