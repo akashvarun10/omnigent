@@ -14902,10 +14902,49 @@ async def _resolve_fixed_native_model_routing(
     return model, verdict, None
 
 
+async def recommend_native_runtime(
+    request: Request,
+    host: Host,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    task: str,
+    preferred: tuple[str | None, str | None] = (None, None),
+) -> tuple[str, str, str]:
+    """Route on a caller-authorized host using the live catalog and usage dashboard."""
+    from omnigent.server.provider_routing import (
+        NATIVE_CHOICES,
+        active_provider_judge,
+        choose_native,
+    )
+    from omnigent.server.routes.harness_usage import _build_harness_usage_report
+
+    judge = active_provider_judge()
+    if judge is None or not task.strip():
+        raise OmnigentError(
+            "Configure a routing provider and enter a task.", code=ErrorCode.INVALID_INPUT
+        )
+    ready = host.configured_harnesses or {}
+    candidates = [h for h in NATIVE_CHOICES if ready.get(h) is True]
+    catalog, usage = await asyncio.gather(
+        _pre_session_model_catalog(request, host, candidates),
+        asyncio.to_thread(_build_harness_usage_report, conversation_store, user_id),
+    )
+    limited = {
+        row.native_harness for row in usage.harnesses if row.rate_limit_status == "rate_limited"
+    }
+    try:
+        pick = await choose_native(judge, task, catalog, limited, preferred)
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    assert pick.harness is not None
+    return pick.harness, pick.model, pick.rationale
+
+
 async def _resolve_native_smart_routing(
     body: SessionCreateInput,
     request: Request,
     user_id: str | None,
+    conversation_store: ConversationStore | None = None,
 ) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
     """Route a top-level Smart Routing create onto a native terminal harness.
 
@@ -14947,6 +14986,26 @@ async def _resolve_native_smart_routing(
     )
 
     host = await _routing_host_for_create(body, request, user_id)
+    from omnigent.server.provider_routing import active_provider_judge
+
+    if (
+        host is not None
+        and conversation_store is not None
+        and active_provider_judge()
+        and not _external_router_usable()
+    ):
+        selected, model, reason = await recommend_native_runtime(
+            request, host, user_id, conversation_store, body.smart_routing_message or ""
+        )
+        wrapper = native_coding_agent_for_harness(selected)
+        if wrapper is None:
+            return None, None, None, "The selected agent is unavailable."
+        return (
+            wrapper.agent_name,
+            model,
+            {"model": model, "rationale": reason, "router_source": "oss"},
+            None,
+        )
     # Both arms must be gateway-backed before the WORKSPACE router may choose
     # between them: an arm off the gateway cannot run its picks, and the pick is
     # made after the create commits, so there is no safe half-menu. That only
@@ -15594,7 +15653,7 @@ async def _create_session_from_existing_agent(
             _native_routed_model,
             _native_routing_verdict,
             _native_routing_error,
-        ) = await _resolve_native_smart_routing(body, request, user_id)
+        ) = await _resolve_native_smart_routing(body, request, user_id, conversation_store)
         if _routed_agent_name is None:
             raise OmnigentError(
                 _native_routing_error

@@ -36,6 +36,8 @@ import {
   getOnDemandExecutionEligibility,
   type OnDemandExecutionMode,
 } from "@/lib/onDemandExecution";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { recommendBotRuntime } from "@/lib/botsApi";
 import { deliverBotInput } from "@/lib/botDelivery";
 
 const DEFAULT_EFFORT_SENTINEL = "__default__";
@@ -57,6 +59,15 @@ export function BotRuntimeSwitchDialog({
   onOpenChange,
   onSwitched,
 }: BotRuntimeSwitchDialogProps) {
+  const info = useServerInfo();
+  const [task, setTask] = useState("");
+  const [routing, setRouting] = useState(false);
+  const [suggestion, setSuggestion] = useState<{
+    agentId: string;
+    model: string;
+    reason: string;
+    hostId: string;
+  } | null>(null);
   const queryClient = useQueryClient();
   const switchMutation = useSwitchBotRuntime();
   const { data: agents } = useAvailableAgents({ enabled: open });
@@ -135,6 +146,32 @@ export function BotRuntimeSwitchDialog({
     setModelOverride(value);
     if (!settings.effortsForModel(value).some((option) => option.value === reasoningEffort)) {
       setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
+    }
+  }
+
+  async function recommend() {
+    if (!catalogHost || !task.trim() || routing) return;
+    setRouting(true);
+    setSuggestion(null);
+    setError(null);
+    try {
+      const pick = await recommendBotRuntime(bot.id, catalogHost.host_id, task.trim());
+      const agent = selectableAgents.find(
+        (entry) =>
+          nativeCodingAgentForAvailableAgent(entry)?.harness === pick.harness ||
+          entry.harness === pick.harness,
+      );
+      if (!agent) throw new Error("Suggested agent is unavailable on this host.");
+      setSuggestion({
+        agentId: agent.id,
+        model: pick.model,
+        reason: pick.rationale,
+        hostId: catalogHost.host_id,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not recommend a runtime.");
+    } finally {
+      setRouting(false);
     }
   }
 
@@ -223,7 +260,10 @@ export function BotRuntimeSwitchDialog({
         onOpenChange(nextOpen);
       }}
     >
-      <DialogContent data-testid="bot-runtime-switch-dialog" className="sm:max-w-lg">
+      <DialogContent
+        data-testid="bot-runtime-switch-dialog"
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg"
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <ArrowRightLeftIcon aria-hidden="true" className="size-4 text-muted-foreground" />
@@ -266,6 +306,74 @@ export function BotRuntimeSwitchDialog({
               {isCrossHarness ? "Cross-harness" : needsRelaunch ? "New thread" : "In place"}
             </Badge>
           </div>
+
+          {info !== "loading" &&
+            info.native_provider_routing &&
+            catalogHost?.status === "online" &&
+            effectiveExecutionMode === "local" && (
+              <div className="flex min-w-0 flex-col gap-2">
+                <label htmlFor="routing-task" className="text-xs font-medium text-muted-foreground">
+                  Smart Routing · optional
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <Input
+                    id="routing-task"
+                    className="min-w-0 flex-1 basis-48"
+                    placeholder="Describe the task"
+                    maxLength={4000}
+                    value={task}
+                    disabled={routing}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        if (!event.nativeEvent.isComposing) void recommend();
+                      }
+                    }}
+                    onChange={(e) => {
+                      setTask(e.target.value);
+                      setSuggestion(null);
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!task.trim() || routing}
+                    onClick={() => void recommend()}
+                  >
+                    {routing ? "Checking…" : "Recommend"}
+                  </Button>
+                </div>
+                {suggestion && suggestion.hostId === catalogHost.host_id && (
+                  <div
+                    role="status"
+                    className="rounded-md border p-3 text-sm [overflow-wrap:anywhere]"
+                  >
+                    <strong>
+                      {
+                        selectableAgents.find((entry) => entry.id === suggestion.agentId)
+                          ?.display_name
+                      }{" "}
+                      · {suggestion.model}
+                    </strong>
+                    <p className="my-1 text-muted-foreground">{suggestion.reason}</p>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setPickedAgentId(suggestion.agentId);
+                        setHostId(suggestion.hostId);
+                        setModelOverride(suggestion.model);
+                        setReasoningEffort(DEFAULT_EFFORT_SENTINEL);
+                        setSuggestion(null);
+                      }}
+                    >
+                      Use suggestion
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
 
           {/* Target harness & execution mode */}
           <div className="flex flex-col gap-3">

@@ -409,6 +409,7 @@ class ServerInfoResponse(BaseModel):
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
     server_version: str
+    native_provider_routing: bool = False
     smart_routing_enabled: bool
     smart_routing_sources: SmartRoutingSourcesInfo
     features: dict[str, bool]
@@ -5604,6 +5605,8 @@ def create_app(
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
+        from omnigent.server.provider_routing import active_provider_judge
+
         # smart_routing_enabled: true when the server can route from ANY source
         # — a configured RoutingClient (a server llm: block, routing.provider=
         # external, or an explicit routing_backends pair) or a managed
@@ -5702,6 +5705,7 @@ def create_app(
                 "comment_sharing_enabled": comment_sharing_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
+                "native_provider_routing": active_provider_judge() is not None,
                 "smart_routing_enabled": smart_routing_enabled,
                 "smart_routing_sources": smart_routing_sources,
                 "features": frontend_features,

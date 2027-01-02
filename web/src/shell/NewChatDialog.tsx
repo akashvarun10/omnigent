@@ -5770,10 +5770,26 @@ function NewChatLandingContent({
           selectedAgent?.harness,
         )
       : null;
-  // Smart Routing routes between native Claude Code and Codex, so both wrapper
-  // agents must be registered and both CLIs ready on the target host — a router
-  // with one arm is just that arm. The Claude wrapper is the placeholder the
-  // create binds; the server rebinds to whichever the router picks.
+  // A local judge uses any ready native wrapper as the launch placeholder.
+  // The workspace router still requires both gateway-backed families.
+  const localAuto =
+    info !== "loading" && info.native_provider_routing && !externalRoutingConfigured;
+  const localPlaceholder = localAuto
+    ? harnessEntries.find((agent) => {
+        const harness = nativeCodingAgentForAvailableAgent(agent)?.harness;
+        return (
+          harness &&
+          [
+            "claude-native",
+            "codex-native",
+            "pi-native",
+            "antigravity-native",
+            "hermes-native",
+          ].includes(harness) &&
+          harnessWarningHost?.configured_harnesses?.[harness] === true
+        );
+      })
+    : undefined;
   const smartRoutingWrappers = useMemo(() => {
     const byHarness = (harness: string) =>
       harnessEntries.find((a) => nativeCodingAgentForAvailableAgent(a)?.harness === harness);
@@ -5787,23 +5803,31 @@ function NewChatLandingContent({
   // cause (a server with routing off is not a host missing a CLI).
   const smartRoutingUnavailableCause = useMemo(
     (): SmartRoutingUnavailableCause | null =>
-      smartRoutingUnavailableReason({
-        routingEnabled: smartRoutingEnabled,
-        wrappersRegistered:
-          smartRoutingWrappers.claude != null && smartRoutingWrappers.codex != null,
-        unreadyHarnesses: SMART_ROUTING_ARMS.filter((harness) =>
-          harnessUnconfiguredOnHost(harness, harnessWarningHost),
-        ),
-        // Picking the harness is the external router's job alone, so the row
-        // needs it configured AND both families on the gateway its apply layer
-        // rewrites through. The built-in judge routes a model inside one
-        // harness and can't stand in here.
-        externalRoutingAvailable: externalRoutingConfigured,
-        notGatewayBackedHarnesses: SMART_ROUTING_ARMS.filter(
-          (harness) => !hostBacksHarnessWithGateway(harnessWarningHost, harness),
-        ),
-      }),
-    [smartRoutingEnabled, smartRoutingWrappers, harnessWarningHost, externalRoutingConfigured],
+      localPlaceholder
+        ? null
+        : smartRoutingUnavailableReason({
+            routingEnabled: smartRoutingEnabled,
+            wrappersRegistered:
+              smartRoutingWrappers.claude != null && smartRoutingWrappers.codex != null,
+            unreadyHarnesses: SMART_ROUTING_ARMS.filter((harness) =>
+              harnessUnconfiguredOnHost(harness, harnessWarningHost),
+            ),
+            // Picking the harness is the external router's job alone, so the row
+            // needs it configured AND both families on the gateway its apply layer
+            // rewrites through. The built-in judge routes a model inside one
+            // harness and can't stand in here.
+            externalRoutingAvailable: externalRoutingConfigured,
+            notGatewayBackedHarnesses: SMART_ROUTING_ARMS.filter(
+              (harness) => !hostBacksHarnessWithGateway(harnessWarningHost, harness),
+            ),
+          }),
+    [
+      localPlaceholder,
+      smartRoutingEnabled,
+      smartRoutingWrappers,
+      harnessWarningHost,
+      externalRoutingConfigured,
+    ],
   );
   // The curated menu has no Smart Routing row, so a remembered pick of it has
   // nothing behind it either.
@@ -6884,7 +6908,7 @@ function NewChatLandingContent({
   const handleSelectSmartRoutingHarness = () => {
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
-    const placeholder = smartRoutingWrappers.claude;
+    const placeholder = localPlaceholder ?? smartRoutingWrappers.claude;
     if (placeholder == null) return;
     setPickerEdits(null);
     agentFromConfigRef.current = false;

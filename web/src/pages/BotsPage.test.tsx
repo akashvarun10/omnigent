@@ -7,6 +7,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type * as RoutingModule from "@/lib/routing";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import * as botsApi from "@/lib/botsApi";
 import type { BotDetail, BotSummary } from "@/lib/botsApi";
 import { BotsPage } from "./BotsPage";
 
@@ -143,11 +144,13 @@ vi.mock("@/components/chat/FullSessionChat", () => ({
   ),
 }));
 
-function renderPage(initialEntry = "/bots") {
+function renderPage(initialEntry = "/bots", nativeRouting = false) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, bots: true }}>
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, bots: true, native_provider_routing: nativeRouting }}
+      >
         <TooltipProvider>
           <MemoryRouter initialEntries={[initialEntry]}>
             <Routes>
@@ -218,6 +221,28 @@ describe("BotsPage", () => {
         { holdWhenHostOffline: true },
       );
     });
+  });
+
+  it("previews a routing decision without switching on Enter", async () => {
+    const route = vi.spyOn(botsApi, "recommendBotRuntime").mockResolvedValue({
+      harness: "pi-native",
+      model: "provider/beta",
+      rationale: "Fast for a price check.",
+    });
+    try {
+      renderPage("/bots", true);
+      fireEvent.click(screen.getByTestId("bot-switch-runtime-button"));
+      const input = screen.getByPlaceholderText("Describe the task");
+      fireEvent.change(input, { target: { value: "Check price" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(await screen.findByText("Fast for a price check.")).toBeInTheDocument();
+      expect(route).toHaveBeenCalledWith("bot_jarvis", "mac", "Check price");
+      fireEvent.click(screen.getByText("Use suggestion"));
+      expect(screen.getByTestId("bot-runtime-switch-model-select")).toHaveTextContent("Beta");
+      expect(switchRuntime).not.toHaveBeenCalled();
+    } finally {
+      route.mockRestore();
+    }
   });
 
   it("reviews the saved Pi model while the current home still runs Claude", async () => {

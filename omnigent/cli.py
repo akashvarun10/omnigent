@@ -5310,6 +5310,16 @@ def server(
 
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
+    if (server_config or {}).get("smart_routing_provider") and not routing_backends.local:
+        from omnigent.server.provider_routing import with_provider_judge
+
+        try:
+            routing_backends = with_provider_judge(routing_backends, server_config)
+        except (ValueError, OSError, RuntimeError):
+            click.echo(
+                "Smart Routing unavailable. Check smart_routing_provider and its credentials.",
+                err=True,
+            )
 
     caps = RuntimeCaps(
         execution_timeout=int(effective_timeout),
