@@ -906,6 +906,7 @@ class _PiNativeLaunchConfig:
     model_override: str | None = None
     reasoning_effort: str | None = None
     native_usage_baseline: dict[str, int | float] | None = None
+    labels: dict[str, str] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1650,6 +1651,11 @@ async def _pi_native_launch_config(
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
         native_usage_baseline=native_usage_baseline,
+        labels=(
+            {str(key): str(value) for key, value in labels.items()}
+            if isinstance(labels, dict)
+            else None
+        ),
     )
 
 
@@ -3356,6 +3362,17 @@ async def _auto_create_pi_terminal(
             own_login_model = pi_own_login_model_arg(spec_model)
             if own_login_model is not None:
                 provider_args.extend(["--model", own_login_model])
+    from omnigent.plugin_hub.runtime import apply_pi_bot_plugins, ensure_pi_bot_agent_dir
+
+    pi_agent_dir = bridge_dir / "pi-agent"
+    if "PI_CODING_AGENT_DIR" in pi_env:
+        apply_pi_bot_plugins(pi_agent_dir, launch_config.labels)
+    elif ensure_pi_bot_agent_dir(
+        pi_agent_dir,
+        launch_config.labels,
+        global_agent_dir=global_pi_agent_dir(workspace=launch_config.workspace),
+    ):
+        pi_env["PI_CODING_AGENT_DIR"] = str(pi_agent_dir)
     pi_args = _build_pi_native_args(
         terminal_launch_args=launch_config.terminal_launch_args,
         extension_path=pi_extension,
@@ -11635,6 +11652,12 @@ async def _auto_create_claude_terminal(
             session_id, owned_subagent_router, owned_turn_router, augment_error
         )
         raise
+    from omnigent.plugin_hub.runtime import apply_claude_bot_plugins
+
+    plugin_labels = (
+        session_init.snapshot.labels if session_init is not None else launch_metadata.labels
+    )
+    await asyncio.to_thread(apply_claude_bot_plugins, bridge_dir, plugin_labels)
     skill_overlay = claude_agents_skill_overlay(bridge_dir)
     trusted_added_dirs = (skill_overlay,) if str(skill_overlay) in claude_args else ()
 

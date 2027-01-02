@@ -1,7 +1,7 @@
 """Add isolated engineering QA runs and reports.
 
 Revision ID: 42a1b2c3d4e5
-Revises: 38a1b2c3d4e5
+Revises: m40a1b2c3d4e
 Create Date: 2026-01-02 00:00:00.000000
 
 Adds ``qa_runs``: one row per repository, pull request and tested head SHA.
@@ -27,7 +27,7 @@ from sqlalchemy.dialects.mysql import VARBINARY
 from omnigent.db.db_models import QA_MAX_STORED_BYTES, Uuid16
 
 revision: str = "42a1b2c3d4e5"
-down_revision: str | None = "38a1b2c3d4e5"
+down_revision: str | None = "m40a1b2c3d4e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

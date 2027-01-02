@@ -272,6 +272,7 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.memory_store import MemoryStore
 from omnigent.stores.monitor_store import MonitorStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.plugin_hub_store import open_plugin_hub_store
 from omnigent.stores.policy_store import PolicyStore
 from omnigent.stores.preference_store import PreferenceStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
@@ -3236,6 +3237,7 @@ def create_app(
     )
     user_settings_store = open_user_settings_store(conversation_store)
     bot_store = open_bot_store(conversation_store)
+    plugin_hub_store = open_plugin_hub_store(conversation_store)
     swarm_store = open_swarm_store(conversation_store)
     from omnigent.server.swarm_orchestration import SwarmOrchestrationService
 
@@ -3913,6 +3915,9 @@ def create_app(
                 await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            messaging_runtime = getattr(app.state, "messaging_runtime", None)
+            if messaging_runtime is not None:
+                await asyncio.to_thread(messaging_runtime.stop)
             if unregister_bot_hooks is not None:
                 unregister_bot_hooks()
             if unregister_bot_instructions is not None:
@@ -6345,6 +6350,25 @@ def create_app(
             ),
             prefix="/v1",
             tags=["bots"],
+        )
+    if (
+        bot_store is not None
+        and plugin_hub_store is not None
+        and host_store is not None
+        and host_registry is not None
+    ):
+        from omnigent.server.routes.plugin_hub import create_plugin_hub_router
+
+        app.include_router(
+            create_plugin_hub_router(
+                host_registry,
+                host_store,
+                bot_store,
+                plugin_hub_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["plugins"],
         )
     if comment_store is not None:
         app.include_router(

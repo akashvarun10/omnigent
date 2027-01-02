@@ -129,6 +129,30 @@ def discover_runtime_plugins(harness: str) -> list[dict[str, object]]:
                 name, _, market = key.partition("@")
                 if isinstance(config, dict) and isinstance(config.get("enabled"), bool):
                     add(name, config["enabled"], market)
+    elif harness == "pi":
+        import os
+
+        agent_dir = (
+            Path(os.environ["PI_CODING_AGENT_DIR"]).expanduser()
+            if os.environ.get("PI_CODING_AGENT_DIR")
+            else Path.home() / ".pi" / "agent"
+        )
+        settings = _read_json(agent_dir / "settings.json") or {}
+        packages = settings.get("packages")
+        for entry in packages if isinstance(packages, list) else []:
+            source = entry.get("source") if isinstance(entry, dict) else entry
+            if not isinstance(source, str) or not source:
+                continue
+            root = Path(source).expanduser()
+            if not root.is_absolute():
+                root = agent_dir / root
+            manifest = _read_json(root / "package.json") or {}
+            omnigent = manifest.get("omnigent")
+            plugin_id = omnigent.get("pluginId") if isinstance(omnigent, dict) else None
+            name = plugin_id if isinstance(plugin_id, str) and plugin_id else manifest.get("name")
+            if isinstance(name, str) and name.startswith("@") and "/" in name:
+                name = name.split("/", 1)[1]
+            add(name, True, "omnigent", manifest.get("version"))
     elif harness == "antigravity":
         root = Path.home() / ".gemini" / "config" / "plugins"
         for directory in sorted(root.iterdir()) if root.is_dir() else []:

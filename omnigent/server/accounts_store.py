@@ -49,6 +49,14 @@ from omnigent.db.enum_codecs import (
     encode_scheduled_task_state,
 )
 from omnigent.db.keyset import keyset_after
+from omnigent.db.messaging_models import (
+    SqlMessagingChannel,
+    SqlMessagingDelivery,
+    SqlMessagingEvent,
+    SqlMessagingPairing,
+    SqlMessagingPairingCode,
+    SqlMessagingThread,
+)
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
@@ -130,6 +138,20 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
             SqlConnection.user_id == user_id,
         )
     )
+    for model in (
+        SqlMessagingDelivery,
+        SqlMessagingEvent,
+        SqlMessagingThread,
+        SqlMessagingPairing,
+        SqlMessagingPairingCode,
+        SqlMessagingChannel,
+    ):
+        session.execute(
+            delete(model).where(
+                model.workspace_id == workspace_id,
+                model.owner_user_id == user_id,
+            )
+        )
     project_ids = select(SqlProject.id).where(
         SqlProject.workspace_id == workspace_id,
         SqlProject.user_id == user_id,
