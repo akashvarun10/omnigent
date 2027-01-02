@@ -9,6 +9,7 @@ exchange history.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -25,6 +26,8 @@ from omnigent.entities import Conversation, ConversationItem, MessageData
 from omnigent.entities.scheduled_task import MAX_SCHEDULED_TASK_POLICIES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.messaging.contracts import VerifiedInboundEvent
+from omnigent.messaging.store import ChannelRecord, MessagingStore, PairingRecord
 from omnigent.planes.session_harness import resolve_continuation_harness
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
@@ -56,6 +59,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
 )
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
+from omnigent.server.routes.messaging import create_messaging_router
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.session_policies import require_registered_policy_handler
 from omnigent.server.schemas import (
@@ -2858,5 +2862,77 @@ def create_bots_router(
             }
 
         return await asyncio.to_thread(_collect_metrics)
+
+    # ── Universal messaging channels, pairing and delivery ledger ───────────
+
+    async def _messaging_create_session(
+        request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        event: VerifiedInboundEvent,
+        channel: ChannelRecord,
+        pairing: PairingRecord,
+    ) -> str:
+        del channel, pairing
+        resolver = getattr(request.app.state, "messaging_session_resolver", None)
+        if resolver is not None:
+            result = resolver(request, user_id, bot, event)
+            if inspect.isawaitable(result):
+                result = await result
+            return str(result)
+        session_resp, _resolved_agent = await _create_bot_session(
+            request,
+            user_id,
+            bot,
+            thread_kind="topic",
+            title=f"{bot.name} · {event.provider.value} channel",
+        )
+        await asyncio.to_thread(
+            bot_store.update_bot,
+            user_id,
+            bot.id,
+            thread_session_ids=_append_thread_id(bot.thread_session_ids, session_resp.id),
+        )
+        return str(session_resp.id)
+
+    async def _messaging_dispatch(
+        request: Request,
+        user_id: str | None,
+        session_id: str,
+        envelope: str,
+        event: VerifiedInboundEvent,
+        channel: ChannelRecord,
+        pairing: PairingRecord,
+    ) -> bool:
+        del channel, pairing
+        override = getattr(request.app.state, "messaging_dispatcher", None)
+        if override is not None:
+            result = override(request, user_id, session_id, envelope, event)
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
+        delivered, _failure = await _dispatch_bot_envelope(
+            request,
+            user_id,
+            session_id,
+            envelope,
+            exchange_id=f"msg_{uuid.uuid4().hex}",
+        )
+        return delivered
+
+    messaging_location = getattr(conversation_store, "storage_location", None)
+    if isinstance(messaging_location, str) and messaging_location:
+        messaging_store = MessagingStore(messaging_location)
+        router.include_router(
+            create_messaging_router(
+                messaging_store,
+                bot_store=bot_store,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                session_bridge=_messaging_create_session,
+                dispatch_bridge=_messaging_dispatch,
+            )
+        )
 
     return router
