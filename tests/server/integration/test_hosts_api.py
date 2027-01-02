@@ -102,6 +102,8 @@ def _make_hello(
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
     workspace_file_mentions: dict[str, bool] | None = None,
+    platform: str | None = None,
+    machine_label: str | None = None,
 ) -> str:
     """Encode a HostHelloFrame for tests.
 
@@ -124,6 +126,8 @@ def _make_hello(
             harness_accounts=harness_accounts,
             capabilities=capabilities or [],
             workspace_file_mentions=workspace_file_mentions,
+            platform=platform,
+            machine_label=machine_label,
         )
     )
 
@@ -207,6 +211,8 @@ async def _connect_host(
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
     workspace_file_mentions: dict[str, bool] | None = None,
+    platform: str | None = None,
+    machine_label: str | None = None,
 ) -> ApplicationCommunicator:
     """Connect a mock host via WebSocket tunnel.
 
@@ -236,6 +242,8 @@ async def _connect_host(
                 harness_accounts,
                 capabilities,
                 workspace_file_mentions,
+                platform,
+                machine_label,
             ),
         },
     )

@@ -121,6 +121,17 @@ const BotsPage = withPageView(
   "bots",
   withPaneLoading(lazy(() => import("@/pages/BotsPage").then((m) => ({ default: m.BotsPage })))),
 );
+const MachinesPage = withPaneLoading(
+  lazy(() => import("@/pages/MachinesPage").then((m) => ({ default: m.MachinesPage }))),
+);
+const MissionControlPage = withPageView(
+  "mission_control",
+  withPaneLoading(
+    lazy(() =>
+      import("@/pages/MissionControlPage").then((m) => ({ default: m.MissionControlPage })),
+    ),
+  ),
+);
 const TaskDetailPage = withPageView(
   "tasks.detail",
   withPaneLoading(
@@ -340,6 +351,18 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route
+            path={`${prefix}/mission-control`}
+            element={
+              info === "loading" ? (
+                <PaneLoading />
+              ) : info.bots !== true ? (
+                <NotFoundPage />
+              ) : (
+                <MissionControlPage />
+              )
+            }
+          />
+          <Route
             path={`${prefix}/bots`}
             element={
               info === "loading" ? (
@@ -363,6 +386,7 @@ function AppRoutes({ basename }: AppProps) {
               )
             }
           />
+          <Route path={`${prefix}/machines`} element={<MachinesPage />} />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
           <Route
             path={`${prefix}/projects/:projectId/:ticketRef`}

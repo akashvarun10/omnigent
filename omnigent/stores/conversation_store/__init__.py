@@ -1060,6 +1060,19 @@ class ConversationStore(ABC):
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
 
+    def host_session_counts(
+        self, host_ids: Sequence[str], *, accessible_by: str | None = None
+    ) -> dict[str, dict[str, int]]:
+        """Count sessions bound to each host, grouped by live status.
+
+        When *accessible_by* is set, only sessions the caller has a grant on
+        are counted; ``None`` keeps the legacy unfiltered count for servers
+        without session ACLs. Returns an empty mapping by default so stores
+        that do not track host bindings degrade to no counts.
+        """
+        del host_ids, accessible_by
+        return {}
+
     def list_host_startup_work_page(
         self,
         host_id: str,
