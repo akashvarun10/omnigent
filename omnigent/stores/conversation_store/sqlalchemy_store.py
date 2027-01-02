@@ -5434,6 +5434,68 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    def host_session_counts(
+        self, host_ids: Sequence[str], *, accessible_by: str | None = None
+    ) -> dict[str, dict[str, int]]:
+        """Count sessions bound to each host in one grouped read.
+
+        The query uses the ``(workspace_id, host_id, id)`` index. When
+        *accessible_by* is set, a correlated permission probe scopes the count
+        to sessions the caller can see so a host owner cannot infer another
+        user's private session count on a shared host.
+        """
+        unique_ids = list(dict.fromkeys(host_ids))
+        if not unique_ids:
+            return {}
+        query = select(
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.live_status,
+            func.count(),
+        ).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.host_id.in_(unique_ids),
+        )
+        if accessible_by is not None:
+            query = query.where(
+                select(SqlSessionPermission.conversation_id)
+                .where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.conversation_id == SqlConversationMetadata.id,
+                    SqlSessionPermission.user_id == accessible_by,
+                )
+                .exists()
+            )
+        query = query.group_by(
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.live_status,
+        )
+        counts = {
+            host_id: {"total": 0, "active": 0, "running": 0, "waiting": 0, "idle": 0, "failed": 0}
+            for host_id in unique_ids
+        }
+        with self._session("count_host_sessions") as session:
+            rows = session.execute(query).all()
+        for host_id, live_status, count in rows:
+            if host_id is None:
+                continue
+            bucket = counts.setdefault(
+                host_id,
+                {"total": 0, "active": 0, "running": 0, "waiting": 0, "idle": 0, "failed": 0},
+            )
+            bucket["total"] += count
+            status = decode_session_live_status(live_status) if live_status is not None else "idle"
+            if status == "running":
+                bucket["running"] += count
+                bucket["active"] += count
+            elif status == "waiting":
+                bucket["waiting"] += count
+                bucket["active"] += count
+            elif status == "failed":
+                bucket["failed"] += count
+            else:
+                bucket["idle"] += count
+        return counts
+
     # The host listing list_host_startup_work_page filters; an override or a replacement
     # of the method no longer matches it.
     _startup_work_listing = list_host_conversation_ids
