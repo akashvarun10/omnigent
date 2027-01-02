@@ -9,7 +9,7 @@ from alembic import command
 
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
 
-_PARENT = "3fd1939f09ed"
+_PARENT = "38a1b2c3d4e5"
 _REVISION = "m40a1b2c3d4e"
 _TABLES = {
     "messaging_channels",
@@ -66,6 +66,7 @@ def test_universal_messaging_tables_create_and_drop(tmp_path: Path) -> None:
         _downgrade(uri, engine, _PARENT)
         remaining = set(sa.inspect(engine).get_table_names())
         assert not (_TABLES & remaining)
+        assert {"monitors", "monitor_observations", "monitor_events"} <= remaining
     finally:
         engine.dispose()
         clear_engine_cache()

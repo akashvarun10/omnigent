@@ -10,7 +10,7 @@ OMNIGENT_FEATURES=universal_messaging omnigent server
 
 While the flag is off, every `/v1/bots/{bot_id}/channels*`,
 `/v1/messaging/*` route answers 404 and no messaging table is read or written.
-The schema migration `m40a1b2c3d4e` (parent `3fd1939f09ed`) is additive and can
+The schema migration `m40a1b2c3d4e` (parent `38a1b2c3d4e5`) is additive and can
 deploy before the flag is turned on. Older servers ignore the tables.
 
 ## Pilot scope

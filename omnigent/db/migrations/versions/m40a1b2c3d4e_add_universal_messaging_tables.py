@@ -1,7 +1,7 @@
 """Add the universal messaging tables.
 
 Revision ID: m40a1b2c3d4e
-Revises: 3fd1939f09ed
+Revises: 38a1b2c3d4e5
 Create Date: 2026-12-01 00:00:00.000000
 
 Adds server-side storage for messaging channel settings, explicit account
@@ -14,7 +14,7 @@ servers and mixed fleets can run beside it. An older server started after this
 revision refuses the revision it does not know.
 
 Rollback: turn off ``universal_messaging`` on every server, downgrade to
-``3fd1939f09ed`` with a build that knows it, then start the older release. The
+``38a1b2c3d4e5`` with a build that knows it, then start the older release. The
 downgrade drops all six tables and their stored channels, pairings, mappings,
 event dedupe records and delivery receipts. Channel state can be re-created by
 pairing again; unsent deliveries are lost, which is accepted for the pilot.
@@ -26,7 +26,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "m40a1b2c3d4e"
-down_revision: str | None = "3fd1939f09ed"
+down_revision: str | None = "38a1b2c3d4e5"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 
