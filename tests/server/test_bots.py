@@ -1258,3 +1258,237 @@ async def test_bot_policies_are_validated_and_applied_to_new_threads(
     cleared = await client.patch(url, headers=_OWNER_HEADERS, json={"session_policies": []})
     assert cleared.status_code == 200
     assert [row.name for row in store.list_for_session(session_id)] == ["Ask"]
+
+
+async def test_mission_control_activity_batches_nested_tasks_approvals_and_unknown_cost(
+    bots_env: dict[str, Any],
+) -> None:
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    client: httpx.AsyncClient = bots_env["client"]
+    conv_store: SqlAlchemyConversationStore = bots_env["conv_store"]
+    perm_store: SqlAlchemyPermissionStore = bots_env["perm_store"]
+
+    agent = await create_test_agent(client, name="mission-agent", user=_OWNER)
+    specialist = (
+        await client.post(
+            "/v1/bots",
+            headers=_OWNER_HEADERS,
+            json={
+                "slug": "activity",
+                "name": "Release Manager",
+                "title": "Release Manager",
+                "default_agent_id": agent["id"],
+                "default_model": "fallback-model",
+            },
+        )
+    ).json()
+    jarvis_session = (
+        await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/ensure-session",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": agent["id"]},
+        )
+    ).json()["session_id"]
+    specialist_session = (
+        await client.post(
+            f"/v1/bots/{specialist['id']}/ensure-session",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": agent["id"]},
+        )
+    ).json()["session_id"]
+
+    # Jarvis runs a nested task with known progress steps but no recorded cost.
+    child = conv_store.create_conversation(
+        kind="sub_agent",
+        title="Audit release notes",
+        parent_conversation_id=jarvis_session,
+        agent_id=agent["id"],
+        sub_agent_name="auditor",
+        labels={BOT_ID_LABEL_KEY: PRIMARY_BOT_ID},
+    )
+    perm_store.ensure_user(_OWNER)
+    perm_store.grant(_OWNER, child.id, LEVEL_OWNER)
+    conv_store.set_task_summary(child.id, "Audit release notes")
+    conv_store.set_session_todos(
+        child.id,
+        [
+            {"content": "Read diff", "status": "completed", "activeForm": "Reading diff"},
+            {
+                "content": "Write findings",
+                "status": "in_progress",
+                "activeForm": "Writing findings",
+            },
+        ],
+    )
+    _session_status_cache[child.id] = "running"
+
+    # Specialist waits on a pending approval and reports an active model.
+    conv_store.update_conversation(specialist_session, model_override="reported-model-x")
+    elicitation_id = f"elicit_mission_{uuid.uuid4().hex[:8]}"
+    pending_elicitations.record_publish(
+        specialist_session,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {"message": "Approve the production deploy?"},
+        },
+    )
+
+    # A session owned only by a stranger must never leak into the owner's summary.
+    stranger_session = conv_store.create_conversation(
+        agent_id=agent["id"],
+        title="Private stranger session",
+        labels={BOT_ID_LABEL_KEY: PRIMARY_BOT_ID},
+    )
+    perm_store.ensure_user(_STRANGER)
+    perm_store.grant(_STRANGER, stranger_session.id, LEVEL_OWNER)
+
+    try:
+        response = await client.get("/v1/mission-control/activity", headers=_OWNER_HEADERS)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["has_more"] is False
+        assert data["approvals_available"] is False
+        assert data["task_spend_available"] is False
+        rows = {row["bot_id"]: row for row in data["items"]}
+        assert set(rows) == {PRIMARY_BOT_ID, specialist["id"]}
+        assert data["counts"]["working"] == 1
+        assert data["counts"]["needs_attention"] == 1
+
+        jarvis = rows[PRIMARY_BOT_ID]
+        assert jarvis["state"] == "working"
+        assert jarvis["role"] == "Chief of Staff"
+        assert jarvis["active_thread_id"] == child.id
+        assert jarvis["active_thread"]["is_nested"] is True
+        assert jarvis["active_thread"]["parent_thread_id"] == jarvis_session
+        assert jarvis["task"] == "Audit release notes"
+        assert jarvis["nested_task"]["id"] == child.id
+        assert jarvis["progress"] == {
+            "completed": 1,
+            "total": 2,
+            "in_progress": 1,
+            "pending": 0,
+        }
+        assert jarvis["links"]["thread"] == f"/c/{child.id}"
+        # No session_usage was recorded: unknown cost stays None, never $0.
+        assert jarvis["cost_usd"] is None
+        assert jarvis["total_cost_usd"] is None
+        assert jarvis["cost_known"] is False
+        assert jarvis["usage"]["cost_usd"] is None
+        visible_ids = {session["id"] for session in jarvis["sessions"]}
+        assert stranger_session.id not in visible_ids
+
+        waiting = rows[specialist["id"]]
+        assert waiting["state"] == "needs_attention"
+        assert waiting["role"] == "Release Manager"
+        assert waiting["active_model"] == "reported-model-x"
+        assert waiting["runtime"]["role"] == "Release Manager"
+        assert waiting["runtime"]["model"] == "reported-model-x"
+        assert waiting["pending_approval_count"] == 1
+        assert waiting["blocked_reason"] == "Approval required"
+        assert waiting["approval"]["elicitation_id"] == elicitation_id
+        assert waiting["approval_link"] == f"/approve/{specialist_session}/{elicitation_id}"
+        assert waiting["last_event"]["type"] == "response.elicitation_request"
+
+        # Pagination returns one bot per page and the next cursor completes the set.
+        first = await client.get(
+            "/v1/mission-control/activity",
+            headers=_OWNER_HEADERS,
+            params={"limit": 1},
+        )
+        assert first.status_code == 200
+        first_body = first.json()
+        assert len(first_body["items"]) == 1
+        assert first_body["has_more"] is True
+        assert first_body["next_cursor"]
+        second = await client.get(
+            "/v1/mission-control/activity",
+            headers=_OWNER_HEADERS,
+            params={"limit": 1, "after": first_body["next_cursor"]},
+        )
+        assert second.status_code == 200
+        second_body = second.json()
+        assert len(second_body["items"]) == 1
+        assert second_body["has_more"] is False
+        assert {first_body["items"][0]["bot_id"], second_body["items"][0]["bot_id"]} == {
+            PRIMARY_BOT_ID,
+            specialist["id"],
+        }
+
+        # Mission Control must not shadow a bot with the slug "activity".
+        detail = await client.get("/v1/bots/activity", headers=_OWNER_HEADERS)
+        assert detail.status_code == 200
+        assert detail.json()["bot"]["id"] == specialist["id"]
+    finally:
+        pending_elicitations.resolve(specialist_session, elicitation_id)
+        _session_status_cache.pop(child.id, None)
+
+
+async def test_mission_control_host_disconnect_and_reconnect_updates_state(
+    bots_env: dict[str, Any],
+) -> None:
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    client: httpx.AsyncClient = bots_env["client"]
+    conv_store: SqlAlchemyConversationStore = bots_env["conv_store"]
+    perm_store: SqlAlchemyPermissionStore = bots_env["perm_store"]
+    state = bots_env["app"].state
+
+    agent = await create_test_agent(client, name="ops-agent", user=_OWNER)
+    ops = (
+        await client.post(
+            "/v1/bots",
+            headers=_OWNER_HEADERS,
+            json={
+                "slug": "ops",
+                "name": "Ops",
+                "title": "Operations",
+                "default_agent_id": agent["id"],
+            },
+        )
+    ).json()
+    host_id = uuid.uuid4().hex
+    state.host_store.upsert_on_connect(host_id, "mission-host", _OWNER)
+    session = conv_store.create_conversation(
+        title="Deploy watch",
+        agent_id=agent["id"],
+        host_id=host_id,
+        workspace="/tmp/mission-host",
+        labels={BOT_ID_LABEL_KEY: ops["id"]},
+        model_override="host-model",
+    )
+    perm_store.ensure_user(_OWNER)
+    perm_store.grant(_OWNER, session.id, LEVEL_OWNER)
+    conv_store.set_session_todos(
+        session.id,
+        [{"content": "Check rollout", "status": "in_progress", "activeForm": "Checking rollout"}],
+    )
+    _session_status_cache[session.id] = "running"
+
+    try:
+        online = await client.get("/v1/mission-control/activity", headers=_OWNER_HEADERS)
+        assert online.status_code == 200
+        online_row = next(r for r in online.json()["items"] if r["bot_id"] == ops["id"])
+        assert online_row["state"] == "working"
+        assert online_row["host_online"] is True
+
+        state.host_store.set_offline(host_id)
+        offline = await client.get("/v1/mission-control/activity", headers=_OWNER_HEADERS)
+        assert offline.status_code == 200
+        offline_row = next(r for r in offline.json()["items"] if r["bot_id"] == ops["id"])
+        assert offline_row["state"] == "offline"
+        assert offline_row["host_online"] is False
+
+        # Reconnect restores liveness and clears the stale offline/working status.
+        state.host_store.upsert_on_connect(host_id, "mission-host", _OWNER)
+        _session_status_cache.pop(session.id, None)
+        conv_store.set_session_live_status(session.id, "idle")
+        reconnected = await client.get("/v1/mission-control/activity", headers=_OWNER_HEADERS)
+        assert reconnected.status_code == 200
+        reconnected_row = next(r for r in reconnected.json()["items"] if r["bot_id"] == ops["id"])
+        assert reconnected_row["state"] == "idle"
+        assert reconnected_row["host_online"] is True
+    finally:
+        _session_status_cache.pop(session.id, None)
