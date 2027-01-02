@@ -10,7 +10,7 @@ from alembic import command
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
 
 _REVISION = "4f7c2a9d1e6b"
-_PREVIOUS = "38a1b2c3d4e5"
+_PREVIOUS = "bb43a1b2c3d4"
 
 
 def _migrate(uri: str, engine: sa.Engine, revision: str, *, down: bool = False) -> None:
