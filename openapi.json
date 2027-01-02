@@ -1788,16 +1788,43 @@
         "title": "BotMessageRequest",
         "type": "object"
       },
-      "BotPlaybookReviewRequest": {
-        "description": "Body of `POST /v1/bots/{bot_id}/playbooks/review`.",
+      "BotPlaybookGenerateRequest": {
+        "description": "Body of `POST /v1/bots/{bot_id}/playbooks/generate`.",
         "properties": {
-          "decision": {
-            "enum": [
-              "approve",
-              "reject",
-              "restore"
+          "min_runs": {
+            "default": 2,
+            "format": "int64",
+            "maximum": 10.0,
+            "minimum": 2.0,
+            "title": "Min Runs",
+            "type": "integer"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
             ],
-            "title": "Decision",
+            "title": "Session Ids"
+          }
+        },
+        "title": "BotPlaybookGenerateRequest",
+        "type": "object"
+      },
+      "BotPlaybookOutcomeRequest": {
+        "description": "Body of `POST /v1/bots/{bot_id}/playbooks/outcomes`.",
+        "properties": {
+          "note": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Note",
             "type": "string"
           },
           "path": {
@@ -1805,6 +1832,112 @@
             "minLength": 1,
             "title": "Path",
             "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "success": {
+            "title": "Success",
+            "type": "boolean"
+          },
+          "tools_used": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Tools Used",
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "success"
+        ],
+        "title": "BotPlaybookOutcomeRequest",
+        "type": "object"
+      },
+      "BotPlaybookReviewRequest": {
+        "description": "Body of `POST /v1/bots/{bot_id}/playbooks/review`.",
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "maxLength": 16000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "decision": {
+            "enum": [
+              "approve",
+              "reject",
+              "dismiss",
+              "restore",
+              "edit",
+              "rollback",
+              "share"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "path": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "shared_with_bot_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 50,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shared With Bot Ids"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
           }
         },
         "required": [
@@ -1812,6 +1945,30 @@
           "decision"
         ],
         "title": "BotPlaybookReviewRequest",
+        "type": "object"
+      },
+      "BotPlaybookShareRequest": {
+        "description": "Body of `POST /v1/bots/{bot_id}/playbooks/share`.",
+        "properties": {
+          "path": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "shared_with_bot_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "title": "Shared With Bot Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "BotPlaybookShareRequest",
         "type": "object"
       },
       "BotRecallRequest": {
@@ -23751,6 +23908,165 @@
         ]
       }
     },
+    "/v1/bots/{bot_id}/playbooks": {
+      "get": {
+        "operationId": "list_bot_playbooks_v1_bots__bot_id__playbooks_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Bot Playbooks V1 Bots  Bot Id  Playbooks Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Bot Playbooks",
+        "tags": [
+          "bots"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/playbooks/generate": {
+      "post": {
+        "operationId": "generate_bot_playbooks_v1_bots__bot_id__playbooks_generate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BotPlaybookGenerateRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Generate Bot Playbooks V1 Bots  Bot Id  Playbooks Generate Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Generate Bot Playbooks",
+        "tags": [
+          "bots"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/playbooks/outcomes": {
+      "post": {
+        "operationId": "record_bot_playbook_outcome_v1_bots__bot_id__playbooks_outcomes_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPlaybookOutcomeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Record Bot Playbook Outcome V1 Bots  Bot Id  Playbooks Outcomes Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Record Bot Playbook Outcome",
+        "tags": [
+          "bots"
+        ]
+      }
+    },
     "/v1/bots/{bot_id}/playbooks/review": {
       "post": {
         "operationId": "review_bot_playbook_v1_bots__bot_id__playbooks_review_post",
@@ -23800,6 +24116,121 @@
           }
         },
         "summary": "Review Bot Playbook",
+        "tags": [
+          "bots"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/playbooks/share": {
+      "post": {
+        "operationId": "share_bot_playbook_v1_bots__bot_id__playbooks_share_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotPlaybookShareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Share Bot Playbook V1 Bots  Bot Id  Playbooks Share Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Share Bot Playbook",
+        "tags": [
+          "bots"
+        ]
+      }
+    },
+    "/v1/bots/{bot_id}/playbooks/suggest": {
+      "post": {
+        "operationId": "generate_bot_playbooks_v1_bots__bot_id__playbooks_suggest_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "bot_id",
+            "required": true,
+            "schema": {
+              "title": "Bot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BotPlaybookGenerateRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Generate Bot Playbooks V1 Bots  Bot Id  Playbooks Suggest Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Generate Bot Playbooks",
         "tags": [
           "bots"
         ]
