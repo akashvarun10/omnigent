@@ -616,12 +616,35 @@ class LLMRoutingClient:
         # Reason the most recent route() returned None; see RoutingClient.
         self.last_error: str | None = None
 
+    async def _judge(self, rubric: str, message: str) -> str:
+        response = await asyncio.wait_for(
+            self._llm.create(
+                instructions=rubric,
+                input=[
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": message[:4000]}],
+                    }
+                ],
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": "routing_verdict",
+                        "strict": True,
+                        "schema": _VERDICT_SCHEMA,
+                    }
+                },
+                timeout=ROUTING_REQUEST_TIMEOUT_S,
+            ),
+            timeout=ROUTING_REQUEST_TIMEOUT_S,
+        )
+        return str(response.output[0].content[0].text)
+
     async def route(
         self,
         message: str,
         available_models: dict[str, list[str]],
     ) -> RoutingResult | None:
-        import asyncio
 
         flat = _flatten_models(available_models)
         rubric = _build_rubric(available_models)
@@ -635,28 +658,7 @@ class LLMRoutingClient:
             # Both bounds are needed: ``timeout`` is the adapter's own per-call
             # HTTP budget, and ``wait_for`` covers everything it does not (a
             # fallback chain, a token refresh, a stalled stream read).
-            response = await asyncio.wait_for(
-                self._llm.create(
-                    instructions=rubric,
-                    input=[
-                        {
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": message[:4000]}],
-                        }
-                    ],
-                    text={
-                        "format": {
-                            "type": "json_schema",
-                            "name": "routing_verdict",
-                            "strict": True,
-                            "schema": _VERDICT_SCHEMA,
-                        }
-                    },
-                    timeout=ROUTING_REQUEST_TIMEOUT_S,
-                ),
-                timeout=ROUTING_REQUEST_TIMEOUT_S,
-            )
-            text = response.output[0].content[0].text
+            text = await self._judge(rubric, message)
             # The verdict can echo prompt text in its rationale, so keep it off
             # INFO; the chosen model is logged by the caller either way.
             _logger.debug("LLMRoutingClient: raw response: %s", text[:500])

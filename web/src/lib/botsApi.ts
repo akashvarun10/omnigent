@@ -395,6 +395,17 @@ export async function getBot(botId: string, signal?: AbortSignal): Promise<BotDe
   return readJsonOrThrow<BotDetail>(res);
 }
 
+export async function recommendBotRuntime(botId: string, hostId: string, task: string) {
+  const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}/recommend-runtime`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    retryRateLimited: true,
+    replaces: `bot:${botId}:recommend-runtime`,
+    body: JSON.stringify({ host_id: hostId, task }),
+  });
+  return readJsonOrThrow<{ harness: string; model: string; rationale: string }>(res);
+}
+
 export async function updateBot(botId: string, payload: UpdateBotPayload): Promise<BotSummary> {
   const res = await authenticatedFetch(`/v1/bots/${encodeURIComponent(botId)}`, {
     method: "PATCH",

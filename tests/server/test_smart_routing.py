@@ -3732,3 +3732,40 @@ async def test_a_runner_rebind_invalidates_the_routing_catalog() -> None:
     await fetch_runner_models("conv_overlay", client)
 
     assert client.get.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_native_provider_routes_only_ready_models_with_quota() -> None:
+    from omnigent.server.provider_routing import ProviderJudge, choose_native
+
+    judge = AsyncMock(spec=ProviderJudge)
+    judge._judge.return_value = json.dumps(
+        {"harness": "pi-native", "model": "fast", "rationale": "Fits a routine check."}
+    )
+    catalog = {"pi-native": ["fast"], "codex-native": ["blocked"], "hermes-native": []}
+    pick = await choose_native(
+        judge, "Check a price", catalog, {"codex-native"}, ("pi-native", "fast")
+    )
+    prompt = judge._judge.await_args.args[0]
+    assert '"preferred": ["pi-native", "fast"]' in prompt
+    assert "blocked" not in prompt
+    assert pick.model == "fast"
+    assert "codex-native" in pick.rationale
+    with pytest.raises(ValueError, match="No ready runtime"):
+        await choose_native(judge, "Check", catalog, {"codex-native", "pi-native"})
+    judge._judge.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["hermes-native", "antigravity-native", "pi-native"])
+async def test_native_provider_rejects_unknown_pair(harness: str) -> None:
+    from omnigent.server.provider_routing import ProviderJudge, choose_native
+
+    judge = AsyncMock(spec=ProviderJudge)
+    judge._judge.return_value = json.dumps(
+        {"harness": harness, "model": "available", "rationale": "Suitable for review."}
+    )
+    result = await choose_native(judge, "Review", {harness: ["available"]}, set())
+    assert result.harness == harness
+    with pytest.raises(ValueError, match="available runtime"):
+        await choose_native(judge, "Review", {harness: ["different"]}, set())

@@ -120,3 +120,26 @@ Enforced server-side in `omnigent/stores/bot_store.py` and `omnigent/server/bot_
 | `GET /v1/bots/{bot_id}/projects/{project_id}/context` | Return sanitized project digest for the bot |
 | `GET / PUT / DELETE /v1/bots/{bot_id}/memory` | Read, upsert, or delete a scoped memory entry |
 | `GET /v1/bots/{bot_id}/exchanges` | List recorded inter-bot delegation exchanges |
+
+## Local Smart Routing
+
+Set `smart_routing_provider: openai-gateway` in your server configuration, replacing
+`openai-gateway` with the name of an existing OpenAI-compatible chat provider in
+`providers`. It needs a base URL, a key or key reference, `wire_api: chat` and a
+default model that returns JSON. Restart the server and check that
+`GET /v1/info` reports `native_provider_routing: true`. Remove the setting and
+restart to disable the integration. Explicit routing opt-out takes precedence.
+
+Smart Routing sends up to 4,000 characters of the task, candidate model IDs and
+the applicable runtime preference to this provider. Inference charges can apply.
+Use a provider authorized to receive this information.
+
+- In a new local session, select Smart Routing and describe the task. The router
+  chooses from ready Claude Code, Codex, Pi, Antigravity and Hermes installations
+  with a host-reported model catalog. Manual selections stay manual.
+- For a bot, open **Switch runtime**, describe the task and select **Recommend**.
+  Review the reason, then choose **Use suggestion** to populate the form.
+  Only confirming the switch changes the session. Saved defaults are preferences.
+- The usage dashboard's rolling rate-limit status excludes affected harnesses.
+  Unknown quota, including Hermes, remains eligible. Cost is estimated by the
+  judge. This feature does not enforce a billing limit.

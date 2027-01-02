@@ -106,6 +106,7 @@ async def _native_wrappers(
     client: httpx.AsyncClient,
     db_uri: str,
     *,
+    include_pi: bool = False,
     executor: dict[str, Any] | None = None,  # type: ignore[explicit-any]
 ) -> dict[str, str]:
     """Register both native wrapper agents and return ``harness -> agent_id``.
@@ -117,15 +118,16 @@ async def _native_wrappers(
 
     :param client: Test HTTP client.
     :param db_uri: Database URI for a direct store handle.
+    :param include_pi: Register Pi for local routing tests.
     :param executor: Optional executor block for the shared bundle's spec.
     :returns: ``{"claude-native": id, "codex-native": id}``.
     """
     store = SqlAlchemyAgentStore(db_uri)
     wrappers: dict[str, str] = {}
-    for harness, agent_name in (
-        ("claude-native", "claude-native-ui"),
-        ("codex-native", "codex-native-ui"),
-    ):
+    names = [("claude-native", "claude-native-ui"), ("codex-native", "codex-native-ui")]
+    if include_pi:
+        names.append(("pi-native", "pi-native-ui"))
+    for harness, agent_name in names:
         source = await create_test_agent(
             client,
             name=f"{harness}-bundle-source",
@@ -2522,3 +2524,30 @@ def test_routed_spelling_types_a_managed_picker_row_verbatim() -> None:
         )
     finally:
         _orchestration._model_options_cache.pop("conv_managed", None)
+
+
+async def test_local_provider_auto_launch_uses_pi_catalog(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.server.provider_routing import ProviderJudge
+    from omnigent.server.routes._sessions import orchestration
+
+    wrappers = await _native_wrappers(client, db_uri, include_pi=True)
+    host = SimpleNamespace(configured_harnesses={"pi-native": True, "hermes-native": "needs-auth"})
+    judge = AsyncMock(spec=ProviderJudge)
+    judge._judge.return_value = json.dumps(
+        {"harness": "pi-native", "model": "economy", "rationale": "Routine lookup."}
+    )
+    with (
+        patch("omnigent.server.provider_routing.active_provider_judge", return_value=judge),
+        patch.object(orchestration, "_routing_host_for_create", return_value=host),
+        patch.object(
+            orchestration, "_pre_session_model_catalog", return_value={"pi-native": ["economy"]}
+        ) as catalog,
+    ):
+        created = await _create_smart_routing_session(client, wrappers, None)
+    assert created.status_code == 201, created.text
+    assert catalog.await_args is not None
+    assert catalog.await_args.args[-1] == ["pi-native"]
+    assert created.json()["agent_id"] == wrappers["pi-native"]
+    assert created.json()["model_override"] == "economy"

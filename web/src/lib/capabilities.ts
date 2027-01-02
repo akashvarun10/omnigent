@@ -254,6 +254,7 @@ export interface ServerInfo {
    * True when the server has a routing client configured — a server ``llm:``
    * block, or a ``routing.provider=external`` block.
    */
+  native_provider_routing?: boolean;
   smart_routing_enabled: boolean;
   /**
    * Which router backs Smart Routing on this server — the external Databricks
@@ -973,6 +974,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
         comment_sharing_enabled: data.comment_sharing_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
+        native_provider_routing: data.native_provider_routing === true,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
           data.smart_routing_sources,

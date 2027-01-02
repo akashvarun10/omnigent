@@ -210,6 +210,13 @@ class BotEnsureSessionRequest(BaseModel):
     create_topic_thread: bool = False
 
 
+class BotRouteRequest(BaseModel):
+    """Preview a task-specific runtime without modifying Home Chat."""
+
+    host_id: str = Field(min_length=1)
+    task: str = Field(min_length=1, max_length=4000)
+
+
 class BotSwitchRuntimeRequest(BaseModel):
     """Body of ``POST /v1/bots/{bot_id}/switch-runtime``."""
 
@@ -1644,6 +1651,31 @@ def create_bots_router(
             "session_id": session_resp.id,
             "created": True,
         }
+
+    @router.post("/bots/{bot_id}/recommend-runtime")
+    async def recommend_bot_runtime(
+        request: Request, bot_id: str, body: BotRouteRequest
+    ) -> dict[str, str]:
+        from omnigent.server.routes._host_launch import resolve_host_owner
+        from omnigent.server.routes._sessions.orchestration import recommend_native_runtime
+
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        if host_store is None:
+            raise OmnigentError("Connect a host first.", code=ErrorCode.INVALID_INPUT)
+        host = await asyncio.to_thread(
+            resolve_host_owner, user_id=user_id, host_id=body.host_id, host_store=host_store
+        )
+        preferred = await asyncio.to_thread(_resolve_agent_harness, bot.default_agent_id)
+        harness, model, reason = await recommend_native_runtime(
+            request,
+            host,
+            user_id,
+            conversation_store,
+            body.task,
+            (preferred or bot.default_harness, bot.default_model),
+        )
+        return {"harness": harness, "model": model, "rationale": reason}
 
     # ── 8. POST /bots/{bot_id}/switch-runtime ────────────────────
 
