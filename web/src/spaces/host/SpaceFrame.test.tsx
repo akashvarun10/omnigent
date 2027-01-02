@@ -57,6 +57,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import * as sessionsApi from "@/lib/sessionsApi";
+import * as approvalsApi from "@/lib/approvalsApi";
 import { ApiError } from "@/lib/apiError";
 import * as projectsApi from "@/lib/projectsApi";
 import type * as spaceTickets from "./spaceTickets";
@@ -92,7 +93,10 @@ vi.mock("../api/spaceApi", async (importActual) => ({
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
-  approve: vi.fn(),
+}));
+vi.mock("@/lib/approvalsApi", async (importActual) => ({
+  ...(await importActual<typeof approvalsApi>()),
+  decideApproval: vi.fn(),
 }));
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
@@ -1472,6 +1476,7 @@ describe("SpaceFrame", () => {
   describe("the viewer's sessions waiting for input", () => {
     const PROMPT = {
       elicitation_id: "eli_1",
+      approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
       params: { message: "Deploy to staging?", mode: "form", requested_schema: {} },
     };
     beforeEach(() => {
@@ -1483,9 +1488,9 @@ describe("SpaceFrame", () => {
       vi.mocked(sessionsApi.getSession).mockResolvedValue({
         pendingElicitations: [PROMPT],
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-      vi.mocked(sessionsApi.approve).mockReset();
-      vi.mocked(sessionsApi.approve).mockResolvedValue(
-        {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
+      vi.mocked(approvalsApi.decideApproval).mockReset();
+      vi.mocked(approvalsApi.decideApproval).mockResolvedValue(
+        {} as Awaited<ReturnType<typeof approvalsApi.decideApproval>>,
       );
     });
     afterEach(() => {
@@ -1841,8 +1846,8 @@ describe("SpaceFrame", () => {
         await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
       );
       // The answer goes to the session that owns the prompt, not the row that mirrors it.
-      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
-      expect(vi.mocked(sessionsApi.approve).mock.calls[0][0]).toBe("child");
+      await waitFor(() => expect(approvalsApi.decideApproval).toHaveBeenCalled());
+      expect(vi.mocked(approvalsApi.decideApproval).mock.calls[0][0]).toBe("child");
       // Once the parent no longer mirrors it, the child counts as answered.
       vi.mocked(sessionsApi.getSession).mockResolvedValue({
         pendingElicitations: [],
@@ -1881,7 +1886,7 @@ describe("SpaceFrame", () => {
 
     it("keeps a mirrored child's card while its answer is in flight, and back after it fails", async () => {
       let rejectAnswer: (error: Error) => void = () => undefined;
-      vi.mocked(sessionsApi.approve).mockReturnValue(
+      vi.mocked(approvalsApi.decideApproval).mockReturnValue(
         new Promise((_resolve, reject) => {
           rejectAnswer = reject;
         }),
@@ -1913,7 +1918,7 @@ describe("SpaceFrame", () => {
       fireEvent.click(
         await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
       );
-      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      await waitFor(() => expect(approvalsApi.decideApproval).toHaveBeenCalled());
       // The answer in flight drops the parent's local count; the server still counts it.
       setCounts({ local: { parent: 0 }, server: { parent: 1 } });
       await act(async () => {
@@ -2026,7 +2031,7 @@ describe("SpaceFrame", () => {
 
     it("keeps the card open until the server confirms, and brings it back when the answer fails", async () => {
       let rejectAnswer: (error: Error) => void = () => undefined;
-      vi.mocked(sessionsApi.approve).mockReturnValue(
+      vi.mocked(approvalsApi.decideApproval).mockReturnValue(
         new Promise((_resolve, reject) => {
           rejectAnswer = reject;
         }),
@@ -2048,7 +2053,7 @@ describe("SpaceFrame", () => {
       fireEvent.click(
         await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
       );
-      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      await waitFor(() => expect(approvalsApi.decideApproval).toHaveBeenCalled());
       // The answer in flight drops the local count; the server still counts it.
       setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
       await act(async () => {

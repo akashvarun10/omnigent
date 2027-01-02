@@ -7,19 +7,15 @@ import type { ApprovalAction } from "@/lib/approvalsApi";
 import type { Conversation } from "@/hooks/useConversations";
 import { collectInboxItems } from "@/lib/inbox";
 import * as approvalApi from "@/lib/approvalsApi";
-import * as sessionsApi from "@/lib/sessionsApi";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
 import { ApprovalCard } from "@/components/blocks/ApprovalCard";
+import { useChatStore } from "@/store/chatStore";
 import { ApprovalActionDetails } from "./ApprovalActionDetails";
 import { useApprovalVerdicts } from "./pendingApprovals";
 
 vi.mock("@/lib/approvalsApi", async (importActual) => ({
   ...(await importActual<typeof approvalApi>()),
   decideApproval: vi.fn(),
-}));
-vi.mock("@/lib/sessionsApi", async (importActual) => ({
-  ...(await importActual<typeof sessionsApi>()),
-  approve: vi.fn(),
 }));
 
 function action(overrides: Partial<ApprovalAction> = {}): ApprovalAction {
@@ -85,7 +81,7 @@ afterEach(() => {
   cleanup();
   resetLocalElicitationResolutionsForTests();
   vi.mocked(approvalApi.decideApproval).mockReset();
-  vi.mocked(sessionsApi.approve).mockReset();
+  useChatStore.setState({ conversationId: null, blocks: [] });
 });
 
 describe("ApprovalActionDetails", () => {
@@ -218,7 +214,6 @@ describe("useApprovalVerdicts decision API path", () => {
     const { result } = (await import("@testing-library/react")).renderHook(
       () =>
         useApprovalVerdicts(items, "1", {
-          useDecisionApi: true,
           actionFor: () => action(),
         }),
       { wrapper },
@@ -231,7 +226,39 @@ describe("useApprovalVerdicts decision API path", () => {
         expected_digest: "a".repeat(64),
       }),
     );
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+  });
+
+  it("uses the approval metadata stamped on a snapshot event when the queue is unavailable", async () => {
+    const items = collectInboxItems([
+      {
+        row: conversation(),
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_pay",
+            approval: { session_id: "sess_1", payload_digest: "c".repeat(64) },
+            params: { message: "Approve payment?", mode: "form" },
+          },
+        ],
+      },
+    ]);
+    vi.mocked(approvalApi.decideApproval).mockResolvedValue({
+      decision: null,
+      pending_count: 0,
+      expired_count: 0,
+      revision: "r1",
+      server_time: 1,
+    });
+    const { result } = (await import("@testing-library/react")).renderHook(
+      () => useApprovalVerdicts(items, "1"),
+      { wrapper },
+    );
+    result.current.makeSubmit(items[0]!)("eli_pay", "decline");
+    await waitFor(() =>
+      expect(approvalApi.decideApproval).toHaveBeenCalledWith("sess_1", "eli_pay", {
+        decision: "deny",
+        expected_digest: "c".repeat(64),
+      }),
+    );
   });
 
   it("sends request changes through the decision API with a comment", async () => {
@@ -253,7 +280,6 @@ describe("useApprovalVerdicts decision API path", () => {
     const { result } = (await import("@testing-library/react")).renderHook(
       () =>
         useApprovalVerdicts(items, "1", {
-          useDecisionApi: true,
           actionFor: () => action(),
         }),
       { wrapper },
@@ -267,6 +293,67 @@ describe("useApprovalVerdicts decision API path", () => {
         decision: "request_changes",
         comment: "Split this payment",
         expected_digest: "a".repeat(64),
+      }),
+    );
+  });
+});
+
+describe("ApprovalCard decision endpoint path", () => {
+  it("posts approve and request-changes through the digest-bound decision API", async () => {
+    useChatStore.setState({ conversationId: "sess_1", blocks: [] });
+    vi.mocked(approvalApi.decideApproval).mockResolvedValue({
+      decision: null,
+      pending_count: 0,
+      expired_count: 0,
+      revision: "r1",
+      server_time: 1,
+    });
+    const { unmount } = render(
+      <ApprovalCard
+        elicitationId="eli_pay"
+        message="Approve payment?"
+        phase="tool_call"
+        policyName="payments"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalBinding={{ session_id: "sess_1", payload_digest: "b".repeat(64) }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() =>
+      expect(approvalApi.decideApproval).toHaveBeenCalledWith("sess_1", "eli_pay", {
+        decision: "approve",
+        expected_digest: "b".repeat(64),
+      }),
+    );
+    unmount();
+
+    vi.mocked(approvalApi.decideApproval).mockClear();
+    render(
+      <ApprovalCard
+        elicitationId="eli_pay"
+        message="Approve payment?"
+        phase="tool_call"
+        policyName="payments"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalBinding={{ session_id: "sess_1", payload_digest: "b".repeat(64) }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Request changes" }));
+    fireEvent.change(screen.getByLabelText("Requested changes"), {
+      target: { value: "Choose another recipient" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send request" }));
+    await waitFor(() =>
+      expect(approvalApi.decideApproval).toHaveBeenCalledWith("sess_1", "eli_pay", {
+        decision: "request_changes",
+        comment: "Choose another recipient",
+        expected_digest: "b".repeat(64),
       }),
     );
   });

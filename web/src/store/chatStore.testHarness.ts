@@ -267,6 +267,15 @@ function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Resp
   if (url.match(/\/v1\/sessions\/[^/]+\/elicitations\/[^/]+\/resolve$/)) {
     return mockResponse({ queued: false });
   }
+  if (url.match(/\/v1\/approvals\/[^/]+\/[^/]+\/decision$/)) {
+    return mockResponse({
+      decision: null,
+      pending_count: 0,
+      expired_count: 0,
+      revision: "r1",
+      server_time: 1,
+    });
+  }
   if (url === "/v1/runners") {
     return mockResponse({
       data: [
@@ -568,6 +577,7 @@ function elicitationBlock(id: string): ElicitationBlock {
       itemId: null,
     },
     elicitationId: id,
+    approval: { session_id: "conv_abc", payload_digest: "a".repeat(64) },
     message: "Approve?",
     phase: "tool_call",
     policyName: "test_policy",

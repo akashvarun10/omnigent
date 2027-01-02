@@ -28,12 +28,13 @@
 //
 // Submit posts through `chatStore.submitApproval`, which:
 //   1. optimistically flips the block to "responded" (instant UI),
-//   2. calls `approve(targetSessionId, elicitationId, {action, content?})`
-//      on `POST /v1/sessions/{id}/elicitations/{eid}/resolve`,
+//   2. calls the digest-bound decision endpoint
+//      `POST /v1/approvals/{session_id}/{elicitation_id}/decision`,
 //   3. rolls back to "pending" on network error.
 
 import type { ApprovalSendFailure } from "@/lib/approvalSendFailure";
 import type { ApprovalAction } from "@/lib/approvalsApi";
+import type { ElicitationApprovalBinding } from "@/lib/events";
 import { ApprovalActionDetails } from "@/components/approvals/ApprovalActionDetails";
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
 import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
@@ -509,6 +510,8 @@ interface ApprovalCardProps {
   requester?: SubagentRequester | null;
   /** Normalized Approval Center action, when the server exposes the queue. */
   approvalAction?: ApprovalAction | null;
+  /** Server-stamped digest binding for the decision endpoint. */
+  approvalBinding?: ElicitationApprovalBinding | null;
   /** Extra classes for the card container, e.g. to drop its border when embedded. */
   className?: string;
 }
@@ -544,6 +547,7 @@ export function ApprovalCard({
   readOnly: structurallyReadOnly = false,
   requester,
   approvalAction = null,
+  approvalBinding = null,
   className,
 }: ApprovalCardProps) {
   // Only the prompt that ⌘↵ and Esc act on names them on its buttons.
@@ -574,13 +578,26 @@ export function ApprovalCard({
   const answerable = answerableProp ?? answerableFromContext;
   // A send the server refused as forbidden means the viewer can't answer either.
   const readOnly = structurallyReadOnly || !answerable || sendFailure?.reason === "forbidden";
+  const resolvedBinding =
+    approvalBinding ??
+    (approvalAction
+      ? { session_id: approvalAction.session_id, payload_digest: approvalAction.payload_digest }
+      : null);
+  const hasDecisionBinding = resolvedBinding !== null;
   const submitVerdict: SubmitApprovalFn =
     onSubmit ??
     ((id, action, content, meta) => {
       const store = useChatStore.getState();
-      // Keep the exact call shape for the main chat (no scope); pass the child
-      // id only when scoped so a side-chat verdict targets the child.
-      if (scopedConversationId) {
+      if (resolvedBinding) {
+        void store.submitApproval(
+          id,
+          action,
+          content,
+          meta,
+          scopedConversationId ?? undefined,
+          resolvedBinding,
+        );
+      } else if (scopedConversationId) {
         void store.submitApproval(id, action, content, meta, scopedConversationId);
       } else if (meta === undefined) {
         void store.submitApproval(id, action, content);
@@ -759,7 +776,7 @@ export function ApprovalCard({
       : `Won't ask again for any ${rememberScope.tool} call for the rest of this session`
     : undefined;
   const requestChangesControls =
-    approvalAction !== null && !approvalExpired ? (
+    hasDecisionBinding && !approvalExpired ? (
       <>
         <Button
           size="sm"
@@ -1390,7 +1407,7 @@ export function ApprovalCard({
                 )
               ))}
             {!approvalAction && cwd && <WorkingDirectory cwd={cwd} />}
-            {!approvalAction && fileEditDiff && fileEdit && (
+            {fileEditDiff && fileEdit && (
               <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
             )}
             {directoryScope}
@@ -1503,6 +1520,7 @@ export function ElicitationCard({
     <ApprovalCard
       inChat
       elicitationId={item.elicitationId}
+      approvalBinding={item.approval ?? null}
       nativeDelivery={item.nativeDelivery}
       message={item.message}
       phase={item.phase}

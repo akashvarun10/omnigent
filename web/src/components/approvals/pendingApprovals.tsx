@@ -13,7 +13,12 @@ import {
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
 import type { Conversation } from "@/hooks/useConversations";
 import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
-import { type ApprovalAction, decideApproval, listApprovals } from "@/lib/approvalsApi";
+import {
+  type ApprovalAction,
+  decideApproval,
+  decisionBodyFor,
+  listApprovals,
+} from "@/lib/approvalsApi";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import { collectInboxItems, type InboxItem, type InboxSource } from "@/lib/inbox";
 import {
@@ -23,7 +28,7 @@ import {
   cancelLocalElicitationResolution,
 } from "@/lib/localElicitationResolutions";
 import { isEditorLevel } from "@/lib/permissionsApi";
-import { approve, getSession } from "@/lib/sessionsApi";
+import { getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
 /**
@@ -143,7 +148,6 @@ export function useApprovalVerdicts(
   items: InboxItem[],
   snapshotVersionKey: string,
   options: {
-    useDecisionApi?: boolean;
     actionFor?: (item: InboxItem) => ApprovalAction | undefined;
   } = {},
 ) {
@@ -213,38 +217,6 @@ export function useApprovalVerdicts(
       : null;
   };
 
-  const decisionFor = (
-    item: InboxItem,
-    action: "accept" | "decline" | "cancel",
-    content?: Record<string, unknown>,
-  ): { decision: "approve" | "deny" | "request_changes"; comment?: string } | null => {
-    const approval = options.useDecisionApi ? options.actionFor?.(item) : undefined;
-    if (!approval || approval.status === "expired" || approval.expires_at * 1000 <= Date.now()) {
-      return null;
-    }
-    if (action === "accept" && content === undefined) {
-      return { decision: "approve" };
-    }
-    if (action === "decline" && content === undefined) {
-      return { decision: "deny" };
-    }
-    if (action === "decline" && content) {
-      const keys = Object.keys(content);
-      if (content.request_changes === true) {
-        return {
-          decision: "request_changes",
-          ...(typeof content.feedback === "string" && content.feedback.trim()
-            ? { comment: content.feedback.trim() }
-            : {}),
-        };
-      }
-      if (keys.length === 1 && keys[0] === "feedback" && typeof content.feedback === "string") {
-        return { decision: "deny", comment: content.feedback };
-      }
-    }
-    return null;
-  };
-
   const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
     return (elicitationId, action, content, meta) => {
       const attempt = item.elicitation.nativeDelivery?.attempt;
@@ -269,19 +241,18 @@ export function useApprovalVerdicts(
         ),
         { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
       );
-      const approval = options.useDecisionApi ? options.actionFor?.(item) : undefined;
-      const decision = decisionFor(item, action, content);
-      const submitPromise =
-        approval && decision
-          ? decideApproval(approval.session_id, approval.elicitation_id, {
-              ...decision,
-              expected_digest: approval.payload_digest,
-            })
-          : approve(item.resolveSessionId, elicitationId, {
-              action,
-              ...(content === undefined ? {} : { content }),
-              ...(meta === undefined ? {} : { _meta: meta }),
-            });
+      const approval = options.actionFor?.(item);
+      const binding =
+        item.elicitation.approval ??
+        (approval
+          ? { session_id: approval.session_id, payload_digest: approval.payload_digest }
+          : null);
+      const submitPromise = (async () =>
+        decideApproval(
+          item.resolveSessionId,
+          elicitationId,
+          decisionBodyFor(action, binding?.payload_digest ?? "", content, meta),
+        ))();
       void submitPromise.then(
         () => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
@@ -414,6 +385,7 @@ export function PendingApprovalCard({
       codexPersistModes={item.elicitation.codexPersistModes}
       agyPermission={item.elicitation.agyPermission}
       approvalAction={approvalAction}
+      approvalBinding={item.elicitation.approval ?? null}
       onSubmit={onSubmit}
       requester={
         item.resolveSessionId !== item.row.id

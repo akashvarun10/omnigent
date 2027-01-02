@@ -948,6 +948,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
             ? ctx(state, null, `${ELICITATION_RESPONSE_PREFIX}${event.elicitationId}`)
             : ctx(state),
         elicitationId: event.elicitationId,
+        ...(event.approval ? { approval: event.approval } : {}),
         ...(event.nativeDelivery ? { nativeDelivery: event.nativeDelivery } : {}),
         ...(event.isBlocking === false ? { isBlocking: false as const } : {}),
         targetSessionId: event.targetSessionId,

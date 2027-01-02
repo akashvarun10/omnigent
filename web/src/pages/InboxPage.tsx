@@ -14,7 +14,7 @@
  *   pushed over the socket refetches exactly that session.
  * - Cards are the same `ApprovalCard` the chat renders, with a local
  *   submit handler (the chat store is single-conversation, so the
- *   inbox posts the verdict itself via `approve()` — same endpoint).
+ *   inbox posts the verdict itself via the digest-bound decision endpoint).
  *
  * Alongside approvals the inbox lists unseen file comments — draft
  * comments other users left on session files (`useCommentInbox`),
@@ -511,7 +511,6 @@ export function InboxPage() {
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey, {
-    useDecisionApi: approvalCenterEnabled,
     actionFor: (item) => approvalActionFor(item.resolveSessionId, item.elicitation.elicitationId),
   });
 

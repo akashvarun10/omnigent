@@ -2309,6 +2309,7 @@ def _publish_elicitation_request_to_ancestors(
             if current is None:
                 return []
             event = current[1]
+        event = pending_elicitations.with_approval_metadata(session_id, event)
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestor_ids:
             session_stream.publish(ancestor_id, mirrored)
@@ -2375,7 +2376,10 @@ def _pending_elicitation_snapshot_for_session(
     :returns: Pending elicitation event dicts suitable for
         :class:`SessionResponse.pending_elicitations`.
     """
-    events = pending_elicitations.snapshot_for(conv.id)
+    events = [
+        pending_elicitations.with_approval_metadata(conv.id, event)
+        for event in pending_elicitations.snapshot_for(conv.id)
+    ]
     other_pending = [
         session_id
         for session_id in pending_elicitations.pending_session_ids()
@@ -2403,7 +2407,8 @@ def _pending_elicitation_snapshot_for_session(
                 continue
             if isinstance(elicitation_id, str):
                 seen.add(elicitation_id)
-            events.append(_targeted_elicitation_event(event, target_session_id=child_id))
+            bound_event = pending_elicitations.with_approval_metadata(child_id, event)
+            events.append(_targeted_elicitation_event(bound_event, target_session_id=child_id))
     return events
 
 

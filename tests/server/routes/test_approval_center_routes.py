@@ -601,3 +601,216 @@ async def test_legacy_resolve_also_refuses_an_expired_action(
     assert response.status_code == 409, response.text
     assert response.json()["error"]["details"]["reason"] == "expired"
     assert stores.decisions.get_latest(session_id, eid) is None
+
+
+async def test_changed_payment_cannot_be_approved_through_legacy_resolve(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+    )
+
+    session_id = _session(stores)
+    eid = _park(
+        session_id,
+        extra_params={
+            "proposed_action": {
+                "kind": "payment",
+                "amount": 10,
+                "currency": "USD",
+                "recipient": "alice@example.com",
+            }
+        },
+    )
+    old_digest = _digest(session_id, eid, _event_params(session_id, eid))
+    _park(
+        session_id,
+        eid,
+        extra_params={
+            "proposed_action": {
+                "kind": "payment",
+                "amount": 100,
+                "currency": "USD",
+                "recipient": "mallory@example.com",
+            }
+        },
+    )
+    new_digest = _digest(session_id, eid, _event_params(session_id, eid))
+    assert new_digest != old_digest
+
+    # A legacy resolve without the current digest fails closed for sensitive actions.
+    no_digest = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+        json={"action": "accept"},
+    )
+    assert no_digest.status_code == 409, no_digest.text
+    assert no_digest.json()["error"]["details"]["reason"] == "digest_required"
+    assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
+
+    # The old digest is stale: the mutated amount/recipient needs a new decision.
+    stale = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+        json={"action": "accept", "expected_digest": old_digest},
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["details"]["reason"] == "payload_changed"
+    assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
+
+    # Supplying the current digest allows the legacy client to proceed bound to the new payload.
+    current = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+        json={"action": "accept", "expected_digest": new_digest},
+    )
+    assert current.status_code == 202, current.text
+    assert stores.decisions.get_for_payload(session_id, eid, new_digest) is not None
+
+    # An agent/bot caller cannot decide its own payment through either path.
+    other_eid = _park(
+        session_id,
+        extra_params={
+            "proposed_action": {
+                "kind": "payment",
+                "amount": 5,
+                "currency": "USD",
+                "recipient": "vendor@example.com",
+            }
+        },
+    )
+    other_digest = _digest(session_id, other_eid, _event_params(session_id, other_eid))
+    agent_headers = {
+        ORCHESTRATION_SOURCE_HEADER: session_id,
+        RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN,
+    }
+    bot_decision = await _decide(
+        client, session_id, other_eid, other_digest, headers=agent_headers
+    )
+    assert bot_decision.status_code == 403, bot_decision.text
+    bot_legacy = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{other_eid}/resolve",
+        json={"action": "accept", "expected_digest": other_digest},
+        headers=agent_headers,
+    )
+    assert bot_legacy.status_code == 403, bot_legacy.text
+    assert pending_elicitations.lookup(other_eid, conversation_id=session_id) is not None
+
+
+async def test_decision_preserves_content_and_meta_for_inline_options(
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnigent.server.routes._sessions.orchestration as orchestration_module
+
+    session_id = _session(stores)
+    eid = _park(session_id)
+    digest = _digest(session_id, eid, _event_params(session_id, eid))
+    captured: list[dict[str, Any]] = []
+    original = orchestration_module._resolve_elicitation
+
+    async def capture_resolve(*args: Any, **kwargs: Any) -> Any:
+        captured.append(dict(args[1]))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(orchestration_module, "_resolve_elicitation", capture_resolve)
+    response = await client.post(
+        f"/v1/approvals/{session_id}/{eid}/decision",
+        json={
+            "decision": "approve",
+            "expected_digest": digest,
+            "content": {"allow_all_edits": True},
+            "_meta": {"persist": "session"},
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured == [
+        {
+            "elicitation_id": eid,
+            "action": "accept",
+            "content": {"allow_all_edits": True},
+            "_meta": {"persist": "session"},
+        }
+    ]
+
+
+async def test_session_snapshot_stamps_approval_binding_on_pending_events(
+    stores: SimpleNamespace,
+) -> None:
+    from omnigent.server.routes._sessions.helpers import _pending_elicitation_snapshot_for_session
+
+    session_id = _session(stores)
+    eid = _park(session_id)
+    expected_digest = _digest(session_id, eid, _event_params(session_id, eid))
+    conversation = stores.conversations.get_conversation(session_id)
+    assert conversation is not None
+
+    pending = _pending_elicitation_snapshot_for_session(stores.conversations, conversation)
+    [event] = [entry for entry in pending if entry.get("elicitation_id") == eid]
+    assert event["approval"] == {
+        "session_id": session_id,
+        "payload_digest": expected_digest,
+    }
+
+
+async def test_mutated_payment_cannot_be_approved_through_approval_event(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session_id = _session(stores)
+    eid = _park(
+        session_id,
+        extra_params={
+            "proposed_action": {
+                "kind": "payment",
+                "amount": 10,
+                "currency": "USD",
+                "recipient": "alice@example.com",
+            }
+        },
+    )
+    old_digest = _digest(session_id, eid, _event_params(session_id, eid))
+    _park(
+        session_id,
+        eid,
+        extra_params={
+            "proposed_action": {
+                "kind": "payment",
+                "amount": 100,
+                "currency": "USD",
+                "recipient": "mallory@example.com",
+            }
+        },
+    )
+    new_digest = _digest(session_id, eid, _event_params(session_id, eid))
+
+    no_digest = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "approval", "data": {"elicitation_id": eid, "action": "accept"}},
+    )
+    assert no_digest.status_code == 409, no_digest.text
+    assert no_digest.json()["error"]["details"]["reason"] == "digest_required"
+
+    stale = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "approval",
+            "data": {
+                "elicitation_id": eid,
+                "action": "accept",
+                "expected_digest": old_digest,
+            },
+        },
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["details"]["reason"] == "payload_changed"
+
+    current = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "approval",
+            "data": {
+                "elicitation_id": eid,
+                "action": "accept",
+                "expected_digest": new_digest,
+            },
+        },
+    )
+    assert current.status_code == 202, current.text
+    assert stores.decisions.get_for_payload(session_id, eid, new_digest) is not None

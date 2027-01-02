@@ -156,6 +156,7 @@ export type RenderItem =
       nativeDelivery?: NativePermissionDelivery;
       itemId: string | null;
       elicitationId: string;
+      approval?: { session_id: string; payload_digest: string } | null;
       targetSessionId?: string | null;
       message: string;
       phase: string;
@@ -1919,6 +1920,7 @@ function buildAssistantItems(
         ...(b.nativeDelivery ? { nativeDelivery: b.nativeDelivery } : {}),
         itemId: b.ctx.itemId,
         elicitationId: b.elicitationId,
+        ...(b.approval ? { approval: b.approval } : {}),
         targetSessionId: b.targetSessionId,
         message: b.message,
         phase: b.phase,

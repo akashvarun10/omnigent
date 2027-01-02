@@ -12,10 +12,17 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.approval_center import (
     collect_pending_actions,
+    decision_resolve_data,
     get_pending_action,
     resolve_approval,
 )
-from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+    request_is_machine_principal,
+)
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import (
     attribution_user,
     require_access_and_level,
@@ -45,27 +52,31 @@ def approval_store_for_request(
 class ApprovalDecisionRequest(BaseModel):
     """Body for ``POST /v1/approvals/{session_id}/{elicitation_id}/decision``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    decision: Literal["approve", "deny", "request_changes"]
+    decision: Literal["approve", "deny", "request_changes", "cancel"]
     expected_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     comment: str | None = Field(default=None, max_length=MAX_COMMENT_CHARS)
+    content: dict[str, str | int | float | bool | list[str] | None] | None = None
+    meta: dict[str, Any] | None = Field(default=None, alias="_meta")
 
 
-def _resolve_data_for_decision(
-    elicitation_id: str, decision: str, comment: str | None
-) -> dict[str, Any]:
-    if decision == "approve":
-        return {"elicitation_id": elicitation_id, "action": "accept"}
-    content: dict[str, Any] = {}
-    if isinstance(comment, str) and comment.strip():
-        content["feedback"] = comment.strip()
-    if decision == "request_changes":
-        content["request_changes"] = True
-    payload: dict[str, Any] = {"elicitation_id": elicitation_id, "action": "decline"}
-    if content:
-        payload["content"] = content
-    return payload
+def human_decision_caller(request: object) -> bool:
+    """Whether *request* is a human surface, not an agent or machine caller."""
+    return (
+        isinstance(request, Request)
+        and not is_agent_connection(request)
+        and not (request_is_machine_principal(request))
+    )
+
+
+def require_human_decider(request: object) -> None:
+    """Refuse agent/runner or machine callers on Approval Center routes."""
+    if not human_decision_caller(request):
+        raise OmnigentError(
+            "Only a human can decide approval requests; agents cannot approve their own actions.",
+            code=ErrorCode.FORBIDDEN,
+        )
 
 
 def register_approval_center_routes(
@@ -85,6 +96,7 @@ def register_approval_center_routes(
     @router.get("/approvals")
     async def list_approvals(request: Request) -> dict[str, Any]:
         """List every pending approval the caller may decide."""
+        require_human_decider(request)
         user_id = await _user(request)
         return await asyncio.to_thread(
             collect_pending_actions,
@@ -97,6 +109,7 @@ def register_approval_center_routes(
     @router.get("/approvals/count")
     async def count_approvals(request: Request) -> dict[str, Any]:
         """Return the caller's live pending count and queue revision."""
+        require_human_decider(request)
         user_id = await _user(request)
         queue = await asyncio.to_thread(
             collect_pending_actions,
@@ -117,6 +130,7 @@ def register_approval_center_routes(
         request: Request, session_id: str, elicitation_id: str
     ) -> dict[str, Any]:
         """Return one normalized pending action the caller may decide."""
+        require_human_decider(request)
         user_id = await _user(request)
         action = await asyncio.to_thread(
             get_pending_action,
@@ -146,6 +160,7 @@ def register_approval_center_routes(
         body: ApprovalDecisionRequest,
     ) -> dict[str, Any]:
         """Atomically decide one frozen pending payload."""
+        require_human_decider(request)
         user_id = await _user(request)
         access = await require_access_and_level(
             user_id,
@@ -160,13 +175,22 @@ def register_approval_center_routes(
             if conv is None:
                 raise session_not_found()
         approval_store = approval_store_for_request(request)
+        resolve_data = decision_resolve_data(
+            elicitation_id,
+            body.decision,
+            body.comment,
+            body.content,
+            body.meta,
+        )
         record, _handled = await resolve_approval(
             session_id=session_id,
             elicitation_id=elicitation_id,
-            data=_resolve_data_for_decision(elicitation_id, body.decision, body.comment),
+            data=resolve_data,
             decision=body.decision,
             expected_digest=body.expected_digest,
             comment=body.comment,
+            content=body.content,
+            meta=body.meta,
             actor=attribution_user(user_id) or RESERVED_USER_LOCAL,
             user_id=user_id,
             conversation_store=conversation_store,
@@ -182,7 +206,7 @@ def register_approval_center_routes(
             conv,
             conversation_store,
             agent_store,
-            _resolve_data_for_decision(elicitation_id, body.decision, body.comment),
+            resolve_data,
         )
         queue = await asyncio.to_thread(
             collect_pending_actions,

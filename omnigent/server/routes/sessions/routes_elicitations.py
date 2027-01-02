@@ -11,6 +11,7 @@ from fastapi import (
     HTTPException,
     Request,
 )
+from pydantic import Field
 
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
@@ -32,8 +33,10 @@ from omnigent.server.approval_center import (
 from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
+    request_is_machine_principal,
 )
 from omnigent.server.preference_requests import read_preference_payload
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -73,6 +76,14 @@ ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
 CHILD_QUESTION_ANSWER_MAX_BYTES = 32 * 1024
 
 
+class ResolveElicitationRequest(ElicitationResult):
+    """Legacy resolve body, optionally carrying the Approval Center digest."""
+
+    expected_digest: str | None = Field(
+        default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"
+    )
+
+
 def register_elicitations_routes(
     router: APIRouter,
     *,
@@ -97,7 +108,7 @@ def register_elicitations_routes(
         request: Request,
         session_id: str,
         elicitation_id: str,
-        body: ElicitationResult,
+        body: ResolveElicitationRequest,
     ) -> dict[str, bool]:
         """
         Resolve an outstanding elicitation by its URL (URL-based
@@ -145,12 +156,13 @@ def register_elicitations_routes(
             if conv is None:
                 raise _session_not_found()
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
+        supplied_digest = _resolve_data.pop("expected_digest", None)
         _record, handled = await resolve_approval(
             session_id=session_id,
             elicitation_id=elicitation_id,
             data=_resolve_data,
             decision=None,
-            expected_digest=None,
+            expected_digest=supplied_digest,
             comment=None,
             actor=_attribution_user(user_id),
             user_id=user_id,
@@ -160,6 +172,8 @@ def register_elicitations_routes(
             runner_router=runner_router,
             agent_store=agent_store,
             require_pending=False,
+            human_caller=not is_agent_connection(request)
+            and not request_is_machine_principal(request),
         )
         if not handled:
             await _resolve_elicitation(

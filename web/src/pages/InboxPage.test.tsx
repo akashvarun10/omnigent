@@ -43,6 +43,7 @@ import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessi
 import * as commentInboxHook from "@/hooks/useCommentInbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
 import * as sessionsApi from "@/lib/sessionsApi";
+import * as approvalsApi from "@/lib/approvalsApi";
 import {
   type AskUserQuestionDraft,
   askUserQuestionSignature,
@@ -162,9 +163,12 @@ vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
   getSessionSlim: vi.fn(),
-  approve: vi.fn(),
   fetchSessionItemsPage: vi.fn(),
   postEvent: vi.fn(),
+}));
+vi.mock("@/lib/approvalsApi", async (importActual) => ({
+  ...(await importActual<typeof approvalsApi>()),
+  decideApproval: vi.fn(),
 }));
 
 function conversation(overrides: Partial<Conversation> = {}): Conversation {
@@ -195,6 +199,7 @@ const unsentDraft: AskUserQuestionDraft = {
 function rawElicitation(id: string, message: string, extra: Record<string, unknown> = {}) {
   return {
     elicitation_id: id,
+    approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
     params: { message, mode: "form", ...extra },
   };
 }
@@ -317,8 +322,8 @@ beforeEach(() => {
   vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
     labels: {},
   } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
-  vi.mocked(sessionsApi.approve).mockResolvedValue(
-    {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
+  vi.mocked(approvalsApi.decideApproval).mockResolvedValue(
+    {} as Awaited<ReturnType<typeof approvalsApi.decideApproval>>,
   );
   vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
@@ -584,12 +589,37 @@ describe("InboxPage approval items", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
 
     await waitFor(() =>
-      expect(sessionsApi.approve).toHaveBeenCalledWith("sess_1", "eli_1", { action: "accept" }),
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith("sess_1", "eli_1", {
+        decision: "approve",
+        expected_digest: "a".repeat(64),
+      }),
     );
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded"),
     );
     expect(getAskUserQuestionDraft("eli_1", draftSignature)).toBeUndefined();
+  });
+
+  it("posts request changes through the digest-bound decision endpoint", async () => {
+    const row = conversation({ id: "sess_1" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?", { cwd: "/work/project" })],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    fireEvent.change(screen.getByLabelText("Requested changes"), {
+      target: { value: "Split the change" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send request" }));
+    await waitFor(() =>
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith("sess_1", "eli_1", {
+        decision: "request_changes",
+        comment: "Split the change",
+        expected_digest: "a".repeat(64),
+      }),
+    );
   });
 
   it("offers auto mode from a snapshot and sends the choice to the owning session", async () => {
@@ -610,8 +640,9 @@ describe("InboxPage approval items", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Auto Mode" }));
     await waitFor(() =>
-      expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_auto", {
-        action: "accept",
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith("child", "eli_auto", {
+        decision: "approve",
+        expected_digest: "a".repeat(64),
         content: { allow_auto_mode: true },
       }),
     );
@@ -639,8 +670,9 @@ describe("InboxPage approval items", () => {
     }
     fireEvent.click(button);
     await waitFor(() =>
-      expect(sessionsApi.approve).toHaveBeenCalledWith("sess_directory", "eli_directory", {
-        action: "accept",
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith("sess_directory", "eli_directory", {
+        decision: "approve",
+        expected_digest: "a".repeat(64),
         content: { allow_directories: true },
       }),
     );
@@ -655,7 +687,7 @@ describe("InboxPage approval items", () => {
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-    vi.mocked(sessionsApi.approve).mockRejectedValue(new Error("nope"));
+    vi.mocked(approvalsApi.decideApproval).mockRejectedValue(new Error("nope"));
     saveAskUserQuestionDraft("eli_1", draftSignature, unsentDraft);
     renderPage();
 
@@ -833,7 +865,10 @@ describe("InboxPage approval items", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
     await waitFor(() =>
-      expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_child", { action: "accept" }),
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith("child", "eli_child", {
+        decision: "approve",
+        expected_digest: "a".repeat(64),
+      }),
     );
     // The card names the child, since the row it surfaced under is the parent.
     expect(screen.getByTestId("approval-card-requester")).toHaveTextContent("child under parent");
@@ -869,7 +904,7 @@ describe("InboxPage approval items", () => {
     const card = await screen.findByTestId("approval-card");
     await waitFor(() => expect(card).toHaveAttribute("data-read-only", "true"));
     fireEvent.click(screen.getByRole("button", { name: "Stub Accept" }));
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
     expect(card).toHaveAttribute("data-status", "pending");
   });
 
@@ -1125,10 +1160,10 @@ it.each(
         }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>,
     );
     const submissions: {
-      resolve: (value: Awaited<ReturnType<typeof sessionsApi.approve>>) => void;
+      resolve: (value: Awaited<ReturnType<typeof approvalsApi.decideApproval>>) => void;
       reject: (error: Error) => void;
     }[] = [];
-    vi.mocked(sessionsApi.approve).mockImplementation(
+    vi.mocked(approvalsApi.decideApproval).mockImplementation(
       () =>
         new Promise((resolve, reject) => {
           submissions.push({ resolve, reject });
@@ -1151,15 +1186,16 @@ it.each(
     if (retryFirst) fireEvent.click(retry);
     await act(async () => {
       if (outcome === "failure") submissions[0]!.reject(new Error("offline"));
-      else submissions[0]!.resolve({} as Awaited<ReturnType<typeof sessionsApi.approve>>);
+      else submissions[0]!.resolve({} as Awaited<ReturnType<typeof approvalsApi.decideApproval>>);
     });
     if (!retryFirst)
       fireEvent.click(screen.getByRole("button", { name: "Retry sending approval" }));
     await poll();
     expect(screen.getByText("Waiting for Kiro to confirm")).toBeInTheDocument();
     expect(submissions).toHaveLength(2);
-    expect(sessionsApi.approve).toHaveBeenLastCalledWith("sess_1", "eli_1", {
-      action: "accept",
+    expect(approvalsApi.decideApproval).toHaveBeenLastCalledWith("sess_1", "eli_1", {
+      decision: "approve",
+      expected_digest: "a".repeat(64),
       _meta: { native_delivery_attempt: "second" },
     });
     await act(async () => {
@@ -1209,7 +1245,7 @@ it("recovers a native request after an empty snapshot without reloading", async 
     pendingElicitations = pending;
     await poll();
     expect(screen.getByRole("button", { name: "Retry sending approval" })).toBeVisible();
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
   } finally {
     cleanup();
     queryClient.clear();

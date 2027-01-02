@@ -184,10 +184,18 @@ export interface PolicyDenied {
   phase: string;
 }
 
+/** Server-stamped binding a human decision must echo back. */
+export interface ElicitationApprovalBinding {
+  session_id: string;
+  payload_digest: string;
+}
+
 export interface ElicitationRequest {
   nativeDelivery?: NativePermissionDelivery;
   type: "elicitation_request";
   elicitationId: string;
+  /** Digest binding for the Approval Center decision endpoint. */
+  approval?: ElicitationApprovalBinding | null;
   /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
   isBlocking?: false;
   /**

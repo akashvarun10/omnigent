@@ -30,6 +30,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.process_logging import redact_log_text
 from omnigent.runtime import pending_elicitations
+from omnigent.runtime.pending_elicitations import canonical_payload_digest
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -64,22 +65,6 @@ _DESTRUCTIVE_COMMAND_RE = re.compile(
     r"\bcurl\b[^\n]*\|\s*(?:sh|bash)\b|\bdelete\s+from\b|\btruncate\s+table\b)"
 )
 _COMMAND_FIELD_RE = re.compile(r'"command"\s*:\s*"((?:[^"\\]|\\[\s\S])*)("?)')
-
-
-def canonical_payload_digest(
-    session_id: str, elicitation_id: str, event: Mapping[str, Any]
-) -> str:
-    """Hash the exact pending payload that a decision authorizes."""
-    params = event.get("params")
-    payload = {
-        "session_id": session_id,
-        "elicitation_id": elicitation_id,
-        "params": params if isinstance(params, dict) else {},
-    }
-    canonical = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _decode_json_string(raw: str) -> str:
@@ -771,27 +756,39 @@ def get_pending_action(
     )
 
 
-def _decision_data(elicitation_id: str, decision: str, comment: str | None) -> dict[str, Any]:
+def decision_resolve_data(
+    elicitation_id: str,
+    decision: str,
+    comment: str | None,
+    content: Mapping[str, Any] | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the shared resolver payload for a human decision."""
     trimmed = comment.strip() if isinstance(comment, str) else ""
+    result_content: dict[str, Any] = dict(content) if isinstance(content, Mapping) else {}
     if decision == DECISION_APPROVE:
-        return {"elicitation_id": elicitation_id, "action": "accept"}
-    if decision == DECISION_REQUEST_CHANGES:
-        return {
-            "elicitation_id": elicitation_id,
-            "action": "decline",
-            "content": {
-                "feedback": trimmed or "Please revise this request and ask again.",
-                "request_changes": True,
-            },
-        }
-    if decision == DECISION_DENY:
-        payload: dict[str, Any] = {"elicitation_id": elicitation_id, "action": "decline"}
-        if trimmed:
-            payload["content"] = {"feedback": trimmed}
-        return payload
-    if decision == DECISION_CANCEL:
-        return {"elicitation_id": elicitation_id, "action": "cancel"}
-    raise OmnigentError("Unknown approval decision.", code=ErrorCode.INVALID_INPUT)
+        payload: dict[str, Any] = {"elicitation_id": elicitation_id, "action": "accept"}
+    elif decision == DECISION_CANCEL:
+        payload = {"elicitation_id": elicitation_id, "action": "cancel"}
+    elif decision == DECISION_REQUEST_CHANGES:
+        payload = {"elicitation_id": elicitation_id, "action": "decline"}
+        result_content["request_changes"] = True
+        feedback = trimmed or result_content.get("feedback")
+        if isinstance(feedback, str) and feedback.strip():
+            result_content["feedback"] = feedback.strip()
+        elif trimmed:
+            result_content["feedback"] = trimmed
+    elif decision == DECISION_DENY:
+        payload = {"elicitation_id": elicitation_id, "action": "decline"}
+        if trimmed and not isinstance(result_content.get("feedback"), str):
+            result_content["feedback"] = trimmed
+    else:
+        raise OmnigentError("Unknown approval decision.", code=ErrorCode.INVALID_INPUT)
+    if result_content:
+        payload["content"] = result_content
+    if meta:
+        payload["_meta"] = dict(meta)
+    return payload
 
 
 def _decision_from_legacy_data(data: Mapping[str, Any]) -> str:
@@ -867,6 +864,8 @@ async def resolve_approval(
     decision: str | None,
     expected_digest: str | None,
     comment: str | None,
+    content: Mapping[str, Any] | None = None,
+    meta: Mapping[str, Any] | None = None,
     actor: str | None,
     user_id: str | None,
     conversation_store: Any,
@@ -875,6 +874,7 @@ async def resolve_approval(
     runner_router: Any,
     agent_store: Any = None,
     require_pending: bool = False,
+    human_caller: bool = True,
 ) -> tuple[ApprovalDecisionRecord | None, bool]:
     """Validate, claim and execute one approval decision atomically.
 
@@ -932,6 +932,22 @@ async def resolve_approval(
             details={"reason": "expired", "expires_at": action["expires_at"]},
         )
 
+    sensitive = action["risk"] == "critical" or action["required_approver"] == "owner"
+    if sensitive and not human_caller:
+        raise OmnigentError(
+            "Only a human can decide payment, deletion, or production actions.",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if decision is None and sensitive and expected_digest is None:
+        raise OmnigentError(
+            "This action requires a fresh digest-bound decision through the Approval Center.",
+            code=ErrorCode.CONFLICT,
+            details={
+                "reason": "digest_required",
+                "current_digest": action["payload_digest"],
+            },
+        )
+
     if expected_digest is not None and expected_digest != action["payload_digest"]:
         raise OmnigentError(
             "This approval request changed. Review the updated details before deciding.",
@@ -947,7 +963,7 @@ async def resolve_approval(
     resolve_data = (
         dict(data)
         if decision is None
-        else _decision_data(elicitation_id, resolved_decision, comment)
+        else decision_resolve_data(elicitation_id, resolved_decision, comment, content, meta)
     )
     trimmed_comment = comment.strip() if isinstance(comment, str) and comment.strip() else None
     if len(trimmed_comment or "") > MAX_COMMENT_CHARS:

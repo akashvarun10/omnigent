@@ -5987,6 +5987,8 @@ class ElicitationRequestEvent(_SSEEventBase):
 
     type: Literal["response.elicitation_request"]
     elicitation_id: str
+    # Server-stamped binding a human decision must echo (session + payload digest).
+    approval: dict[str, Any] | None = None
     # MCP method constant — kept as Literal so the discriminator
     # accepts only the MCP-standard value; harnesses that emit a
     # different method literal will fail validation loudly.

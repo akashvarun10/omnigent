@@ -21,14 +21,18 @@ import {
   resetLocalElicitationResolutionsForTests,
   useLocalElicitationResolutions,
 } from "@/lib/localElicitationResolutions";
-import * as sessionsApi from "@/lib/sessionsApi";
+import type * as sessionsApi from "@/lib/sessionsApi";
+import * as approvalsApi from "@/lib/approvalsApi";
 import { useChatStore } from "@/store/chatStore";
 
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
-  approve: vi.fn(),
+}));
+vi.mock("@/lib/approvalsApi", async (importActual) => ({
+  ...(await importActual<typeof approvalsApi>()),
+  decideApproval: vi.fn(),
 }));
 vi.mock("@/hooks/useIsMobileViewport", async (importActual) => ({
   ...(await importActual<typeof viewport>()),
@@ -55,6 +59,7 @@ function items(row: Conversation, ...messages: [string, string][]): InboxItem[] 
       row,
       pendingElicitations: messages.map(([id, message]) => ({
         elicitation_id: id,
+        approval: { session_id: row.id, payload_digest: "a".repeat(64) },
         params: { message, mode: "form", requested_schema: {} },
       })),
     },
@@ -151,6 +156,7 @@ function questionItems(elicitationId: string): InboxItem[] {
       pendingElicitations: [
         {
           elicitation_id: elicitationId,
+          approval: { session_id: "sess_1", payload_digest: "a".repeat(64) },
           params: {
             message: "Pick two",
             mode: "form",
@@ -175,9 +181,9 @@ function questionItems(elicitationId: string): InboxItem[] {
 }
 
 beforeEach(() => {
-  vi.mocked(sessionsApi.approve).mockReset();
-  vi.mocked(sessionsApi.approve).mockResolvedValue(
-    {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
+  vi.mocked(approvalsApi.decideApproval).mockReset();
+  vi.mocked(approvalsApi.decideApproval).mockResolvedValue(
+    {} as Awaited<ReturnType<typeof approvalsApi.decideApproval>>,
   );
 });
 
@@ -206,16 +212,16 @@ describe("SpacePendingInputPopover", () => {
 
     // The space placed it: a follow-up press the viewer meant for the space answers nothing.
     press(approveButton);
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
 
     await waitUntilArmed();
     press(approveButton);
 
     await waitFor(() =>
-      expect(sessionsApi.approve).toHaveBeenCalledWith(
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith(
         "sess_1",
         "eli_1",
-        expect.objectContaining({ action: "accept" }),
+        expect.objectContaining({ decision: "approve", expected_digest: "a".repeat(64) }),
       ),
     );
     // The local overlay holds the answer, so the sidebar, the Inbox and the space drop it now.
@@ -241,7 +247,7 @@ describe("SpacePendingInputPopover", () => {
       fireEvent.keyDown(approveButton, { key: "Enter", ctrlKey: true });
 
       expect(submitApproval).not.toHaveBeenCalled();
-      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
     } finally {
       useChatStore.setState(previous, true);
     }
@@ -258,16 +264,16 @@ describe("SpacePendingInputPopover", () => {
         press(approveButton);
         act(() => vi.advanceTimersByTime(200));
       }
-      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
 
       // Once the viewer has paused past the wait, a press answers.
       act(() => vi.advanceTimersByTime(100));
       expect(armed()).toBe(true);
       press(approveButton);
-      expect(sessionsApi.approve).toHaveBeenCalledWith(
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith(
         "sess_1",
         "eli_1",
-        expect.objectContaining({ action: "accept" }),
+        expect.objectContaining({ decision: "approve", expected_digest: "a".repeat(64) }),
       );
     } finally {
       vi.useRealTimers();
@@ -281,13 +287,13 @@ describe("SpacePendingInputPopover", () => {
       const approveButton = screen.getByRole("button", { name: /^(Accept|Approve|Allow)/ });
 
       press(approveButton);
-      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
       act(() => vi.advanceTimersByTime(300));
       press(approveButton);
-      expect(sessionsApi.approve).toHaveBeenCalledWith(
+      expect(approvalsApi.decideApproval).toHaveBeenCalledWith(
         "sess_1",
         "eli_1",
-        expect.objectContaining({ action: "accept" }),
+        expect.objectContaining({ decision: "approve", expected_digest: "a".repeat(64) }),
       );
     } finally {
       vi.useRealTimers();
@@ -395,7 +401,7 @@ describe("SpacePendingInputPopover", () => {
     fireEvent.pointerUp(approveButton);
     fireEvent.click(approveButton, { detail: 1 });
 
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
   });
 
   it("re-arms on any change inside it: Next turning into Submit, a late card, a resize", async () => {
@@ -429,33 +435,33 @@ describe("SpacePendingInputPopover", () => {
       press(screen.getByTestId("ask-user-question-next"));
       await waitFor(() => expect(screen.getByTestId("ask-user-question-submit")).toBeEnabled());
       press(screen.getByTestId("ask-user-question-submit"));
-      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
 
       // A resize re-arms too.
       await waitUntilArmed();
       act(() => resized.forEach((callback) => callback()));
       expect(armed()).toBe(false);
       press(screen.getByTestId("ask-user-question-submit"));
-      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
 
       // Down on one control and up on another counts for neither.
       await waitUntilArmed();
       fireEvent.pointerDown(screen.getByTestId("ask-user-question-submit"));
       fireEvent.pointerUp(screen.getByTestId("ask-user-question-prev"));
       fireEvent.click(screen.getByTestId("ask-user-question-submit"), { detail: 1 });
-      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
 
       // Only the guard held those presses: a quiet press on Submit answers.
       await waitUntilArmed();
       press(screen.getByTestId("ask-user-question-submit"));
-      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(approvalsApi.decideApproval).toHaveBeenCalledTimes(1));
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
   it("says an answer wasn't sent when the viewer is offline, and resends it on Retry", async () => {
-    vi.mocked(sessionsApi.approve).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    vi.mocked(approvalsApi.decideApproval).mockRejectedValueOnce(new TypeError("Failed to fetch"));
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
     await waitUntilArmed();
@@ -468,11 +474,11 @@ describe("SpacePendingInputPopover", () => {
     // The notice changes the popover, so Retry is pressed once it has armed again.
     await waitUntilArmed();
     press(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(sessionsApi.approve).mock.calls[1]).toEqual([
+    await waitFor(() => expect(approvalsApi.decideApproval).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(approvalsApi.decideApproval).mock.calls[1]).toEqual([
       "sess_1",
       "eli_1",
-      expect.objectContaining({ action: "accept" }),
+      expect.objectContaining({ decision: "approve", expected_digest: "a".repeat(64) }),
     ]);
   });
 
@@ -480,14 +486,14 @@ describe("SpacePendingInputPopover", () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     // It takes focus itself, outside the cards: Enter there answers nothing.
     fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(approvalsApi.decideApproval).not.toHaveBeenCalled();
 
     // A keyboard click on a control the viewer moved focus to (no pointer detail) counts.
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
     act(() => approveButton.focus());
     expect(document.activeElement).toBe(approveButton);
     fireEvent.click(approveButton, { detail: 0 });
-    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(approvalsApi.decideApproval).toHaveBeenCalledTimes(1));
   });
 
   it("closes when focus goes back into the space's frame", async () => {
