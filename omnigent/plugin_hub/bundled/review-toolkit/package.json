@@ -1,0 +1,7 @@
+{
+  "name": "@omnigent/review-toolkit",
+  "version": "1.0.0",
+  "description": "Adds a structured review checklist skill and command.",
+  "omnigent": {"pluginId": "review-toolkit"},
+  "pi": {"skills": ["./skills"]}
+}

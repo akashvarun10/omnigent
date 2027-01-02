@@ -180,6 +180,7 @@ from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, Prefe
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
+from omnigent.server.routes.bot_budgets import create_bot_budgets_router
 from omnigent.server.routes.bots import create_bots_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.checkpoints import create_checkpoints_router
@@ -275,6 +276,7 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.memory_store import MemoryStore
 from omnigent.stores.monitor_store import MonitorStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.plugin_hub_store import open_plugin_hub_store
 from omnigent.stores.policy_store import PolicyStore
 from omnigent.stores.preference_store import PreferenceStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
@@ -3242,6 +3244,7 @@ def create_app(
     )
     user_settings_store = open_user_settings_store(conversation_store)
     bot_store = open_bot_store(conversation_store)
+    plugin_hub_store = open_plugin_hub_store(conversation_store)
     swarm_store = open_swarm_store(conversation_store)
     from omnigent.server.swarm_orchestration import SwarmOrchestrationService
 
@@ -3919,6 +3922,9 @@ def create_app(
                 await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
+            messaging_runtime = getattr(app.state, "messaging_runtime", None)
+            if messaging_runtime is not None:
+                await asyncio.to_thread(messaging_runtime.stop)
             if unregister_bot_hooks is not None:
                 unregister_bot_hooks()
             if unregister_bot_instructions is not None:
@@ -6100,6 +6106,7 @@ def create_app(
         create_harness_usage_router(
             conversation_store,
             auth_provider=auth_provider,
+            bot_store=bot_store,
         ),
         prefix="/v1",
         tags=["usage"],
@@ -6346,6 +6353,34 @@ def create_app(
             ),
             prefix="/v1",
             tags=["bots"],
+        )
+        app.include_router(
+            create_bot_budgets_router(
+                bot_store,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["bot_budgets"],
+        )
+    if (
+        bot_store is not None
+        and plugin_hub_store is not None
+        and host_store is not None
+        and host_registry is not None
+    ):
+        from omnigent.server.routes.plugin_hub import create_plugin_hub_router
+
+        app.include_router(
+            create_plugin_hub_router(
+                host_registry,
+                host_store,
+                bot_store,
+                plugin_hub_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["plugins"],
         )
     if comment_store is not None:
         app.include_router(

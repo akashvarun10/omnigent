@@ -359,6 +359,98 @@ describe("HarnessUsageDashboard", () => {
     expect(screen.getByTestId("quota-autocontinue-schedule-claude")).toBeInTheDocument();
   });
 
+  it("renders bot budget totals, task breakdown, reset, warnings, and overrides", async () => {
+    vi.setSystemTime(new Date(1_780_000_000 * 1000));
+    mockFetchHarnessUsage.mockResolvedValueOnce({
+      ...SAMPLE_RESPONSE,
+      bot_budgets: [
+        {
+          bot_id: "bot_jarvis",
+          name: "Jarvis",
+          slug: "jarvis",
+          config: {
+            daily_cost_limit_usd: 5,
+            daily_token_limit: 100_000,
+            reset_timezone: "UTC",
+            warning_thresholds_pct: [80],
+            mode: "enforce",
+            fallback: { action: "suggest_cheaper", allowed_models: ["claude-haiku"] },
+          },
+          effective_mode: "enforce",
+          effective_daily_cost_limit_usd: 5,
+          effective_daily_token_limit: 100_000,
+          active_override_id: "ovr_1",
+          period_day: "2026-05-28",
+          reset_timezone: "UTC",
+          resets_at: 1_780_027_200,
+          daily_cost_usd: 4.25,
+          daily_tokens: 82_000,
+          reserved_cost_usd: 0.1,
+          reserved_tokens: 100,
+          value_totals: {
+            billed_cost_usd: 3,
+            estimated_cost_usd: 1.25,
+            unknown_cost_count: 1,
+            billed_tokens: 60_000,
+            estimated_tokens: 22_000,
+            unknown_tokens: 0,
+            unknown_token_count: 1,
+            entry_count: 4,
+          },
+          cost_utilization_pct: 85,
+          token_utilization_pct: 82,
+          would_block: false,
+          task_breakdown: [
+            {
+              task_id: "task_nightly",
+              cost_usd: 3.5,
+              tokens: 70_000,
+              billed_cost_usd: 3,
+              estimated_cost_usd: 0.5,
+              unknown_cost_count: 0,
+              entry_count: 3,
+            },
+          ],
+          warning_history: [
+            {
+              id: "warn_1",
+              bot_id: "bot_jarvis",
+              task_id: "task_nightly",
+              day_key: "2026-05-28",
+              metric: "cost",
+              threshold_value: 4,
+              observed_value: 4.25,
+              resets_at: 1_780_027_200,
+              created_at: 1_780_000_000,
+            },
+          ],
+          overrides: [
+            {
+              id: "ovr_1",
+              bot_id: "bot_jarvis",
+              task_id: "task_nightly",
+              daily_cost_limit_usd: 7,
+              daily_token_limit: null,
+              reason: "launch day",
+              created_at: 1_779_999_000,
+              expires_at: null,
+            },
+          ],
+        },
+      ],
+    });
+    render(<HarnessUsageDashboard />);
+
+    const card = await screen.findByTestId("bot-budget-card-bot_jarvis");
+    expect(within(card).getByText("Jarvis")).toBeInTheDocument();
+    expect(within(card).getByText(/Daily spend/)).toBeInTheDocument();
+    expect(screen.getByTestId("bot-budget-task-bot_jarvis-task_nightly")).toHaveTextContent(
+      "task_nightly",
+    );
+    expect(screen.getByTestId("bot-budget-warning-bot_jarvis")).toHaveTextContent(/crossed/);
+    expect(screen.getByTestId("bot-budget-override-bot_jarvis")).toHaveTextContent("launch day");
+  });
+
   it("falls back to +1h when window_5h reset timestamp is absent", async () => {
     vi.setSystemTime(new Date(1_780_000_000 * 1000));
     mockFetchHarnessUsage.mockResolvedValueOnce({
