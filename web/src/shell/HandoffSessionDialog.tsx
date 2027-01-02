@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { OnDemandExecutionPicker } from "@/components/composer/OnDemandExecutionPicker";
 import { BotAvatar } from "@/components/bots/BotAvatar";
+import { BotHandoffTransferPanel } from "@/components/bots/BotHandoffTransferPanel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -80,8 +81,9 @@ import {
   SANDBOX_WORKSPACE_LENGTH_MESSAGE,
   splitSandboxWorkspace,
 } from "@/lib/sandboxRepositories";
-import { saveBotDraft } from "@/lib/botDelivery";
+import { launchBotRunner, saveBotDraft } from "@/lib/botDelivery";
 import { setSessionDraft } from "@/lib/sessionDrafts";
+import type { BotHandoffTransferResult, HandoffBotSessionResult } from "@/lib/botsApi";
 import { conversationRowFromSession, insertCreatedRowIntoCaches } from "@/lib/sessionListCache";
 import {
   fetchSessionRepositoryBranches,
@@ -261,6 +263,12 @@ function HandoffSessionForm({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [handoffTransferResult, setHandoffTransferResult] =
+    useState<HandoffBotSessionResult | null>(null);
+
+  useEffect(() => {
+    if (!visible) setHandoffTransferResult(null);
+  }, [visible]);
   const [showErrors, setShowErrors] = useState(false);
   const [focusField, setFocusField] = useState<HandoffField | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -837,6 +845,19 @@ function HandoffSessionForm({
           send_immediately: sendImmediately,
         },
       });
+      if (result.transfer && result.transfer.status !== "promoted") {
+        setHandoffTransferResult(result);
+        if (result.transfer.status === "failed") {
+          toast.error("Handoff is pending. Context delivery failed.", {
+            description: result.transfer.error ?? result.message,
+          });
+        } else {
+          toast.info("Handoff is pending verification.", {
+            description: "Check the receiver summary before the target is promoted.",
+          });
+        }
+        return;
+      }
       if (result.status === "runner_unavailable" || result.status === "queued") {
         saveBotDraft(result.session_id, result.handoff_prompt);
         if (result.status === "runner_unavailable") {
@@ -1669,6 +1690,51 @@ function HandoffSessionForm({
           </div>
         )}
       </div>
+
+      {handoffTransferResult?.transfer && selectedBot && (
+        <BotHandoffTransferPanel
+          botId={selectedBot.id}
+          transfer={handoffTransferResult.transfer}
+          testIdPrefix="handoff-session"
+          onBeforeRetry={async () => {
+            const target = handoffTransferResult.session;
+            if (target?.host_id && !target.runner_id && target.workspace) {
+              await launchBotRunner(handoffTransferResult.session_id, {
+                host_id: target.host_id,
+                runner_id: target.runner_id,
+                workspace: target.workspace,
+              });
+            }
+          }}
+          onClose={() => {
+            setHandoffTransferResult(null);
+            onClose();
+            navigate(`/bots/${encodeURIComponent(selectedBot.slug)}`);
+          }}
+          onResult={(updated: BotHandoffTransferResult) => {
+            setHandoffTransferResult((previous) => {
+              if (!previous) return previous;
+              return {
+                ...previous,
+                ...updated,
+                bot: updated.bot ?? previous.bot,
+                session: updated.session ?? previous.session,
+                session_id: updated.session_id ?? previous.session_id,
+                handoff_prompt: updated.handoff_prompt ?? previous.handoff_prompt,
+                exchange: updated.exchange ?? previous.exchange,
+                transfer: updated.transfer,
+                transfer_id: updated.transfer_id,
+                transfer_status: updated.transfer_status,
+              };
+            });
+            if (updated.transfer_status === "promoted") {
+              toast.success("Handoff verified and promoted.");
+            } else if (updated.transfer_status === "returned") {
+              toast.info("Returned to the original source session.");
+            }
+          }}
+        />
+      )}
 
       {error !== null && (
         <p role="alert" data-testid="handoff-session-error" className="text-sm text-destructive">

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -516,3 +517,287 @@ def build_handoff_prompt(
         source_harness=source_harness,
         scanned_truncated=scanned_truncated,
     )
+
+
+# ── Verified transfer helpers ──────────────────────────────────────
+
+
+_MAX_STRUCTURED_FIELD_CHARS = 1_500
+_MAX_REQUIRED_FACT_CHARS = 400
+_MAX_REQUIRED_ARTIFACTS = 5
+_CONSTRAINT_MARKERS = (
+    "must",
+    "don't",
+    "do not",
+    "should",
+    "constraint",
+    "keep ",
+    "avoid ",
+    "never ",
+    "only ",
+    "required",
+    "requirement",
+)
+_ATTACHMENT_LINE_RE = re.compile(r"^\[Attachment: .+\]$", re.MULTILINE)
+_FACT_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_FACT_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "with",
+    }
+)
+
+
+@dataclass(frozen=True)
+class StructuredTransfer:
+    """Structured context captured from a source session for a transfer."""
+
+    goal: str
+    constraints: str
+    artifacts: list[str]
+    next_step: str
+    required_facts: list[str]
+    no_memory: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "goal": self.goal,
+            "constraints": self.constraints,
+            "artifacts": list(self.artifacts),
+            "next_step": self.next_step,
+            "required_facts": list(self.required_facts),
+            "no_memory": self.no_memory,
+        }
+
+
+def _visible_message_items(items: Sequence[ConversationItem]) -> list[ConversationItem]:
+    return [
+        item
+        for item in items
+        if isinstance(item.data, MessageData)
+        and not item.data.is_meta
+        and item.data.role in ("user", "assistant", "system", "developer")
+        and extract_item_text(item.data.content)
+    ]
+
+
+def _fact_tokens(text: str) -> list[str]:
+    return [
+        token
+        for token in _FACT_TOKEN_RE.findall(text.casefold())
+        if len(token) >= 2 and token not in _FACT_STOPWORDS
+    ]
+
+
+def _dedupe_facts(facts: Sequence[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for fact in facts:
+        cleaned = _collapse_one_line(fact)
+        if not cleaned or cleaned.casefold() in seen:
+            continue
+        seen.add(cleaned.casefold())
+        result.append(cleaned)
+    return result
+
+
+def extract_structured_transfer(
+    source: Conversation,
+    items: Sequence[ConversationItem],
+    *,
+    no_memory: bool = False,
+) -> StructuredTransfer:
+    """Capture goal, constraints, artifacts, next step and required facts."""
+    visible = _visible_message_items(items)
+    user_messages = [
+        extract_item_text(item.data.content).strip()
+        for item in visible
+        if isinstance(item.data, MessageData) and item.data.role == "user"
+    ]
+    user_messages = [text for text in user_messages if text]
+    if user_messages:
+        goal_text, _ = _truncate_chars(
+            _defang_fences(user_messages[0]), _MAX_STRUCTURED_FIELD_CHARS
+        )
+        next_text, _ = _truncate_chars(
+            _defang_fences(user_messages[-1]), _MAX_STRUCTURED_FIELD_CHARS
+        )
+    else:
+        fallback_title = _defang_fences(_collapse_one_line(source.title)) if source.title else ""
+        goal_text = fallback_title or "No user messages recorded in the source session."
+        next_text = "No prior user requests recorded."
+
+    constraint_segments: list[str] = []
+    for item in visible:
+        if not isinstance(item.data, MessageData):
+            continue
+        text = _defang_fences(extract_item_text(item.data.content).strip())
+        if not text:
+            continue
+        if item.data.role in ("system", "developer"):
+            constraint_segments.append(text)
+            continue
+        if item.data.role != "user":
+            continue
+        for line in text.splitlines():
+            lowered = line.casefold()
+            if any(marker in lowered for marker in _CONSTRAINT_MARKERS):
+                constraint_segments.append(line.strip())
+    constraints_text, _ = _truncate_chars(
+        "\n".join(_dedupe_facts(constraint_segments)), _MAX_STRUCTURED_FIELD_CHARS
+    )
+
+    artifacts: list[str] = []
+    seen_artifacts: set[str] = set()
+    for hint in _extract_tool_hints(list(items)):
+        if hint not in seen_artifacts:
+            seen_artifacts.add(hint)
+            artifacts.append(hint)
+    for item in visible:
+        if not isinstance(item.data, MessageData):
+            continue
+        text = extract_item_text(item.data.content)
+        for match in _ATTACHMENT_LINE_RE.findall(text):
+            if match not in seen_artifacts:
+                seen_artifacts.add(match)
+                artifacts.append(match)
+    artifacts = artifacts[:20]
+
+    required = _dedupe_facts([goal_text])
+    if next_text and next_text.casefold() != goal_text.casefold():
+        required.append(next_text)
+    if constraints_text:
+        constraint_fact, _ = _truncate_chars(constraints_text, _MAX_REQUIRED_FACT_CHARS)
+        if constraint_fact:
+            required.append(constraint_fact)
+    for artifact in artifacts[:_MAX_REQUIRED_ARTIFACTS]:
+        target_value = artifact.split(": ", 1)[-1] if ": " in artifact else artifact
+        artifact_fact, _ = _truncate_chars(target_value, _MAX_REQUIRED_FACT_CHARS)
+        if artifact_fact:
+            required.append(artifact_fact)
+    required = _dedupe_facts(required)[:10]
+
+    return StructuredTransfer(
+        goal=goal_text,
+        constraints=constraints_text,
+        artifacts=artifacts,
+        next_step=next_text,
+        required_facts=required,
+        no_memory=no_memory,
+    )
+
+
+def compute_source_revision(
+    source: Conversation,
+    items: Sequence[ConversationItem],
+) -> str:
+    """Fingerprint the source transcript so promotion can reject stale captures."""
+    digest = hashlib.sha256()
+    digest.update(f"{source.id}:{source.updated_at}:{len(items)}".encode())
+    if items:
+        last = items[-1]
+        digest.update(f":{last.id}:{last.created_at}:{getattr(last, 'stable_id', None)}".encode())
+    for item in items:
+        digest.update(f"|{item.id}:{item.created_at}:{item.type}".encode())
+    return digest.hexdigest()
+
+
+def _fact_present_in_summary(fact: str, summary: str) -> bool:
+    fact_tokens = _fact_tokens(fact)
+    if not fact_tokens:
+        return True
+    summary_tokens = set(_fact_tokens(summary))
+    if not summary_tokens:
+        return False
+    normalized_fact = " ".join(fact_tokens)
+    normalized_summary = " ".join(_fact_tokens(summary))
+    if normalized_fact in normalized_summary:
+        return True
+    unique = list(dict.fromkeys(fact_tokens))
+    present = sum(1 for token in unique if token in summary_tokens)
+    if len(unique) <= 4:
+        return present == len(unique)
+    return present / len(unique) >= 0.7
+
+
+def compare_receiver_summary(summary: str, required_facts: Sequence[str]) -> list[str]:
+    """Return required facts missing from the receiver's tool-free summary."""
+    if not summary.strip():
+        return list(required_facts)
+    return [fact for fact in required_facts if not _fact_present_in_summary(fact, summary)]
+
+
+def render_verified_transfer_prompt(
+    base_prompt: str,
+    structured: StructuredTransfer,
+    *,
+    mode: Literal["status", "transcript"],
+) -> str:
+    """Append structured facts and a tool-free verification request to *base_prompt*."""
+    artifacts_text = (
+        "\n".join(f"- {artifact}" for artifact in structured.artifacts)
+        if structured.artifacts
+        else "- None observed."
+    )
+    constraints_text = structured.constraints or "None explicitly recorded."
+    structured_block = (
+        "## Structured transfer\n"
+        f"### Goal\n{structured.goal}\n\n"
+        f"### Constraints\n{constraints_text}\n\n"
+        f"### Relevant artifacts\n{artifacts_text}\n\n"
+        f"### Next step\n{structured.next_step}\n"
+    )
+    verification = (
+        "## Receiver verification (tool-free)\n"
+        "Do not call tools and do not carry out the transferred instructions during this "
+        "verification turn. Using only the context above, reply with a concise summary that "
+        "states the goal, constraints, relevant artifacts, and next step. "
+        f"Context mode: {mode}."
+    )
+    return f"{base_prompt}\n\n{structured_block}\n{verification}"
+
+
+def extract_receiver_summary(
+    items: Sequence[ConversationItem],
+    *,
+    after_item_id: str | None = None,
+    baseline_count: int = 0,
+) -> str | None:
+    """Return the newest non-meta assistant message text after a dispatch boundary."""
+    scoped = list(items)
+    if after_item_id is not None:
+        for index, item in enumerate(scoped):
+            if item.id == after_item_id:
+                scoped = scoped[index + 1 :]
+                break
+    elif baseline_count > 0:
+        scoped = scoped[baseline_count:]
+    for item in reversed(scoped):
+        if not isinstance(item.data, MessageData):
+            continue
+        if item.data.role != "assistant" or item.data.is_meta:
+            continue
+        text = extract_item_text(item.data.content).strip()
+        if text:
+            return text
+    return None

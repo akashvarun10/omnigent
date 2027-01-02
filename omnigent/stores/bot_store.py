@@ -49,6 +49,7 @@ MAX_BOTS_PER_USER = 50
 MAX_MEMORY_ENTRIES_PER_BOT = 100
 MAX_MEMORY_CONTENT_BYTES = 16_000
 MAX_EXCHANGES_PER_USER = 200
+MAX_HANDOFF_TRANSFERS_PER_USER = 50
 MAX_THREAD_SESSION_IDS = 100
 MAX_LINKED_PROJECT_IDS = 50
 
@@ -64,6 +65,7 @@ _BOT_CORE_KEY_PREFIX = "bots.v1.core."
 _BOT_SNAPSHOT_KEY_PREFIX = "bots.v1.snapshot."
 _BOT_DREAM_RUNS_KEY_PREFIX = "bots.v1.dream_runs."
 _BOT_EXCHANGES_KEY = "bots.v1.exchanges"
+_BOT_HANDOFFS_KEY = "bots.v1.handoffs"
 
 _MAX_DREAM_RUNS_PER_BOT = 30
 _MAX_ROSTER_DECODED_BYTES = 64 * 1024
@@ -73,6 +75,7 @@ _MAX_CURATED_DECODED_BYTES = 64 * 1024
 _MAX_SNAPSHOT_DECODED_BYTES = 128 * 1024
 _MAX_DREAM_RUNS_DECODED_BYTES = 512 * 1024
 _MAX_EXCHANGES_DECODED_BYTES = 8 * 1024 * 1024
+_MAX_HANDOFFS_DECODED_BYTES = 8 * 1024 * 1024
 _MAX_BOT_NAME_CHARS = 120
 _MAX_BOT_TITLE_CHARS = 200
 _MAX_BOT_INSTRUCTIONS_CHARS = 32_000
@@ -291,6 +294,56 @@ class BotExchangeRecord(BaseModel):
     ]
     refusal_reason: str | None = None
     response_summary: str | None = None
+    created_at: int
+    updated_at: int
+
+
+class BotHandoffTransferRecord(BaseModel):
+    """Verified handoff transfer between a source session and a pending target."""
+
+    id: str
+    bot_id: str
+    kind: Literal["runtime_switch", "session_to_bot", "bot_to_session"]
+    status: Literal[
+        "pending",
+        "delivered",
+        "verified",
+        "mismatch",
+        "timeout",
+        "stale_source",
+        "promoted",
+        "returned",
+        "failed",
+    ]
+    delivery_status: Literal["pending", "accepted", "duplicate", "failed", "unavailable"] = (
+        "pending"
+    )
+    delivery_receipt_id: str | None = None
+    verification_status: Literal["pending", "matched", "mismatch", "timeout"] = "pending"
+    idempotency_key: str | None = None
+    last_action_key: str | None = None
+    attempt: int = 1
+    source_session_id: str | None = None
+    target_session_id: str | None = None
+    source_revision: str = ""
+    context_mode: Literal["status", "transcript"] = "status"
+    structured_transfer: dict[str, Any] = Field(default_factory=dict)
+    required_facts: list[str] = Field(default_factory=list)
+    transfer_prompt: str = ""
+    follow_up_prompt: str | None = None
+    receiver_summary: str | None = None
+    missing_facts: list[str] = Field(default_factory=list)
+    confirmed_incomplete: bool = False
+    dispatched_item_id: str | None = None
+    baseline_item_count: int = 0
+    dispatched_at: int | None = None
+    verified_at: int | None = None
+    promoted_at: int | None = None
+    error: str | None = None
+    exchange_id: str | None = None
+    bot_updates: dict[str, Any] = Field(default_factory=dict)
+    target_action: Literal["home", "topic", "existing", "none"] = "none"
+    pre_flushed: bool = False
     created_at: int
     updated_at: int
 
@@ -601,6 +654,23 @@ def _decode_exchanges(raw: bytes | str | memoryview | None) -> list[BotExchangeR
         except ValidationError:
             continue
     return exchanges
+
+
+def _decode_handoff_transfers(
+    raw: bytes | str | memoryview | None,
+) -> list[BotHandoffTransferRecord]:
+    parsed = _decode_json(raw, max_decoded_bytes=_MAX_HANDOFFS_DECODED_BYTES)
+    if not isinstance(parsed, list):
+        return []
+    transfers: list[BotHandoffTransferRecord] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        try:
+            transfers.append(BotHandoffTransferRecord.model_validate(item))
+        except ValidationError:
+            continue
+    return transfers
 
 
 def _decode_curated_memory(raw: bytes | str | memoryview | None) -> BotCuratedMemory:
@@ -1931,6 +2001,73 @@ class BotStore:
                 if ex.source_bot_id == target_id or ex.target_bot_id == target_id
             ]
         return list(reversed(exchanges))[:clamped_limit]
+
+    def put_handoff_transfer(
+        self, user_id: str | None, transfer: BotHandoffTransferRecord
+    ) -> BotHandoffTransferRecord:
+        """Insert or update one verified handoff transfer in the bounded ring buffer."""
+        pref_uid = _pref_user_id(user_id)
+        bounded = transfer.model_copy(
+            update={
+                "transfer_prompt": _cap_text(transfer.transfer_prompt, 64_000) or "",
+                "follow_up_prompt": _cap_text(transfer.follow_up_prompt, 16_000),
+                "receiver_summary": _cap_text(transfer.receiver_summary, 8_000),
+                "error": _cap_text(transfer.error, _MAX_EXCHANGE_DETAIL_CHARS),
+            }
+        )
+
+        def write(session: Session) -> BotHandoffTransferRecord:
+            _lock_user(session, user_id, pref_uid)
+            transfers = _decode_handoff_transfers(
+                _read_raw(session, pref_uid, _BOT_HANDOFFS_KEY, for_update=True)
+            )
+            replaced = False
+            for idx, existing in enumerate(transfers):
+                if existing.id == bounded.id:
+                    transfers[idx] = bounded
+                    replaced = True
+                    break
+            if not replaced:
+                transfers.append(bounded)
+            trimmed = transfers[-MAX_HANDOFF_TRANSFERS_PER_USER:]
+            upsert_preference_row(
+                session,
+                user_id=pref_uid,
+                key=_BOT_HANDOFFS_KEY,
+                value=json.dumps(
+                    [item.model_dump() for item in trimmed],
+                    separators=(",", ":"),
+                ),
+            )
+            return bounded
+
+        return run_write_transaction(self._session_immediate, "put_bot_handoff_transfer", write)
+
+    def get_handoff_transfer_readonly(
+        self, user_id: str | None, transfer_id: str
+    ) -> BotHandoffTransferRecord | None:
+        """Read one transfer without writing."""
+        pref_uid = _pref_user_id(user_id)
+        with self._session("get_bot_handoff_transfer_readonly") as session:
+            transfers = _decode_handoff_transfers(_read_raw(session, pref_uid, _BOT_HANDOFFS_KEY))
+        for transfer in reversed(transfers):
+            if transfer.id == transfer_id:
+                return transfer
+        return None
+
+    def list_handoff_transfers(
+        self, user_id: str | None, *, bot_id: str | None = None, limit: int = 20
+    ) -> list[BotHandoffTransferRecord]:
+        """Return recent transfers newest-first, optionally filtered to one bot."""
+        clamped = max(0, min(limit, MAX_HANDOFF_TRANSFERS_PER_USER))
+        if clamped == 0:
+            return []
+        pref_uid = _pref_user_id(user_id)
+        with self._session("list_bot_handoff_transfers_readonly") as session:
+            transfers = _decode_handoff_transfers(_read_raw(session, pref_uid, _BOT_HANDOFFS_KEY))
+        if bot_id is not None:
+            transfers = [t for t in transfers if t.bot_id == bot_id]
+        return list(reversed(transfers))[:clamped]
 
     def list_dream_runs(
         self,

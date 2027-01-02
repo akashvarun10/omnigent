@@ -336,3 +336,79 @@ def test_render_transcript_entry_preserves_role_labels() -> None:
     assert _render_transcript_entry(dev_item) == "Developer: Follow style."
     assert _render_transcript_entry(usr_item) == "User: Hello."
     assert _render_transcript_entry(ast_item) == "Assistant: Hi!"
+
+
+def test_extract_structured_transfer_captures_goal_constraints_artifacts_and_next_step() -> None:
+    from omnigent.server.session_handoff import (
+        compare_receiver_summary,
+        compute_source_revision,
+        extract_structured_transfer,
+        render_verified_transfer_prompt,
+    )
+
+    source = _conversation(title="Deploy")
+    items = [
+        _msg("hidden", "user", [{"type": "input_text", "text": "Secret meta"}], is_meta=True),
+        _msg(
+            "u1",
+            "user",
+            [{"type": "input_text", "text": "Ship release codename ORCHID-742"}],
+        ),
+        _msg(
+            "u_constraint",
+            "user",
+            [{"type": "input_text", "text": "You must not skip verification."}],
+        ),
+        _tool_call("t1", "read_file", json.dumps({"file_path": "src/release.py"})),
+        _msg(
+            "u2",
+            "user",
+            [{"type": "input_text", "text": "Next update the rollback plan."}],
+        ),
+    ]
+    structured = extract_structured_transfer(source, items)
+
+    assert "ORCHID-742" in structured.goal
+    assert "must not skip verification" in structured.constraints
+    assert any("src/release.py" in artifact for artifact in structured.artifacts)
+    assert "rollback plan" in structured.next_step
+    assert "Secret meta" not in structured.goal
+    assert any("ORCHID-742" in fact for fact in structured.required_facts)
+    assert any("rollback plan" in fact for fact in structured.required_facts)
+
+    prompt = render_verified_transfer_prompt("base prompt", structured, mode="status")
+    assert "## Structured transfer" in prompt
+    assert "ORCHID-742" in prompt
+    assert "src/release.py" in prompt
+    assert "## Receiver verification (tool-free)" in prompt
+    assert "Do not call tools" in prompt
+
+    assert (
+        compare_receiver_summary(
+            "Goal: Ship release codename ORCHID-742; constraints: must not skip verification; "
+            "artifact src/release.py; next: update the rollback plan.",
+            structured.required_facts,
+        )
+        == []
+    )
+    missing = compare_receiver_summary(
+        "I received the transcript and will continue.", structured.required_facts
+    )
+    assert missing
+
+    revision = compute_source_revision(source, items)
+    assert revision == compute_source_revision(source, items)
+    assert revision != compute_source_revision(
+        source, [*items, _msg("u3", "user", [{"type": "input_text", "text": "New"}])]
+    )
+
+
+def test_extract_structured_transfer_respects_no_memory_flag() -> None:
+    from omnigent.server.session_handoff import extract_structured_transfer
+
+    source = _conversation()
+    items = [_msg("u1", "user", [{"type": "input_text", "text": "Fix the test."}])]
+    structured = extract_structured_transfer(source, items, no_memory=True)
+    assert structured.no_memory is True
+    assert structured.as_dict()["no_memory"] is True
+    assert structured.goal == "Fix the test."

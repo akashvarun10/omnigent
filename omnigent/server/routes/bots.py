@@ -13,6 +13,7 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import replace as dataclass_replace
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -72,8 +73,14 @@ from omnigent.server.schemas import (
 from omnigent.server.session_handoff import (
     HANDOFF_PAGE_SIZE,
     MAX_HANDOFF_SCANNED_ITEMS,
+    StructuredTransfer,
     build_handoff_prompt,
+    compare_receiver_summary,
+    compute_source_revision,
     extract_item_text,
+    extract_receiver_summary,
+    extract_structured_transfer,
+    render_verified_transfer_prompt,
 )
 from omnigent.server.session_orchestration import require_private_bound_source
 from omnigent.server.startup_inputs import StartupInputContext
@@ -86,6 +93,7 @@ from omnigent.stores.bot_store import (
     PRIMARY_BOT_ID,
     BotCuratedMemory,
     BotExchangeRecord,
+    BotHandoffTransferRecord,
     BotMemoryEntry,
     BotRecord,
     BotStore,
@@ -99,6 +107,8 @@ from omnigent.stores.conversation_store import (
     HANDOFF_MODE_LABEL_KEY,
     HANDOFF_SOURCE_HARNESS_LABEL_KEY,
     HANDOFF_SOURCE_LABEL_KEY,
+    HANDOFF_STATUS_LABEL_KEY,
+    HANDOFF_TRANSFER_LABEL_KEY,
     STUCK_LABEL_KEY,
 )
 from omnigent.stores.host_store import host_is_live
@@ -115,6 +125,8 @@ _MAX_MEMORY_DESC_INPUT_CHARS = 512
 _MAX_MEMORY_DESC_STORE_CHARS = 500
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _HUMAN_SCAN_LIMIT = 200
+_DEFAULT_HANDOFF_VERIFY_TIMEOUT_S = 120.0
+_MAX_TRANSFER_TARGET_ITEMS = 2_000
 
 
 class BotCreateRequest(BaseModel):
@@ -232,6 +244,16 @@ class BotSwitchRuntimeRequest(BaseModel):
     workspace: str | None = None
     execution_mode: Literal["local", "auto", "cloud"] | None = None
     send_immediately: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class BotHandoffTransferActionRequest(BaseModel):
+    """Body of transfer retry / return / confirm actions."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    confirm_incomplete: bool = False
 
 
 class BotMessageRequest(BaseModel):
@@ -272,6 +294,7 @@ class BotHandoffSessionRequest(BaseModel):
     host_id: str | None = None
     workspace: str | None = None
     send_immediately: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class BotMemoryWriteRequest(BaseModel):
@@ -990,6 +1013,9 @@ def create_bots_router(
         handoff_source_id: str | None = None,
         handoff_mode: str | None = None,
         handoff_source_harness: str | None = None,
+        handoff_transfer_id: str | None = None,
+        handoff_status: str | None = None,
+        additional_labels: dict[str, str] | None = None,
         fallback_agent_id: str | None = None,
     ) -> tuple[Any, str]:
         session_create = getattr(request.app.state, "session_create", None)
@@ -1051,6 +1077,12 @@ def create_bots_router(
             extra_labels[HANDOFF_MODE_LABEL_KEY] = handoff_mode
         if handoff_source_harness:
             extra_labels[HANDOFF_SOURCE_HARNESS_LABEL_KEY] = handoff_source_harness
+        if handoff_transfer_id:
+            extra_labels[HANDOFF_TRANSFER_LABEL_KEY] = handoff_transfer_id
+        if handoff_status:
+            extra_labels[HANDOFF_STATUS_LABEL_KEY] = handoff_status
+        if additional_labels:
+            extra_labels.update(additional_labels)
 
         session_resp = await session_create(
             request,
@@ -1149,6 +1181,575 @@ def create_bots_router(
                 return False, str(exc)
             raise
         return True, None
+
+    def _capture_transfer_context(
+        source_conv: Conversation,
+        *,
+        mode: Literal["status", "transcript"],
+        task_text: str | None = None,
+    ) -> tuple[str, StructuredTransfer, str, str | None]:
+        source_harness = resolve_continuation_harness(
+            source_conv, agent_store=agent_store, agent_cache=agent_cache
+        )
+        items, scanned_truncated = _scan_handoff_source_items(conversation_store, source_conv.id)
+        base_result = build_handoff_prompt(
+            source_conv,
+            items,
+            mode=mode,
+            source_harness=source_harness,
+            scanned_truncated=scanned_truncated,
+        )
+        no_memory = (source_conv.labels or {}).get(BOT_NO_MEMORY_LABEL_KEY) == "1"
+        structured = extract_structured_transfer(source_conv, items, no_memory=no_memory)
+        if task_text:
+            structured = dataclass_replace(
+                structured,
+                required_facts=[*structured.required_facts, task_text],
+            )
+        prompt = render_verified_transfer_prompt(base_result.prompt, structured, mode=mode)
+        if task_text:
+            task_block = f"## Requested handoff task\n{task_text}\n\n"
+            marker = "## Receiver verification (tool-free)"
+            if marker in prompt:
+                prompt = prompt.replace(marker, task_block + marker, 1)
+        revision = compute_source_revision(source_conv, items)
+        return revision, structured, prompt, source_harness
+
+    def _transfer_input_stable_id(transfer_id: str, attempt: int, suffix: str = "") -> str:
+        return uuid.uuid5(
+            uuid.NAMESPACE_URL, f"omnigent-handoff:{transfer_id}:{attempt}:{suffix}"
+        ).hex
+
+    def _target_items_sync(target_session_id: str) -> list[ConversationItem]:
+        page = conversation_store.list_items(
+            target_session_id, limit=_MAX_TRANSFER_TARGET_ITEMS, order="asc"
+        )
+        return list(page.data)
+
+    def _find_transfer_by_idempotency(
+        user_id: str | None, bot_id: str, idempotency_key: str | None
+    ) -> BotHandoffTransferRecord | None:
+        if not idempotency_key:
+            return None
+        for existing in bot_store.list_handoff_transfers(user_id, bot_id=bot_id, limit=20):
+            if existing.idempotency_key == idempotency_key and existing.status != "returned":
+                return existing
+        return None
+
+    def _transfer_exchange(
+        transfer: BotHandoffTransferRecord,
+        *,
+        target_bot: BotRecord | None,
+        status: Literal[
+            "delivered", "queued", "completed", "failed", "refused", "runner_unavailable"
+        ],
+        now_ts: int,
+        response_summary: str | None = None,
+        refusal_reason: str | None = None,
+    ) -> BotExchangeRecord:
+        structured = transfer.structured_transfer or {}
+        return _exchange_record(
+            exchange_id=transfer.exchange_id or f"bex_{uuid.uuid4().hex}",
+            kind=transfer.kind,
+            initiator_kind="person",
+            status=status,
+            now_ts=now_ts,
+            source_session_id=transfer.source_session_id,
+            target_bot=target_bot,
+            target_session_id=transfer.target_session_id,
+            task=str(structured.get("goal") or ""),
+            constraints=str(structured.get("constraints") or ""),
+            expected_output=str(structured.get("next_step") or ""),
+            context_mode=transfer.context_mode,
+            refusal_reason=refusal_reason,
+            response_summary=response_summary,
+        )
+
+    async def _dispatch_transfer_prompt(
+        request: Request,
+        user_id: str | None,
+        target_session_id: str,
+        prompt: str,
+        *,
+        transfer_id: str,
+        attempt: int,
+        suffix: str = "",
+        tool_free: bool = True,
+    ) -> dict[str, Any]:
+        stable_id = _transfer_input_stable_id(transfer_id, attempt, suffix)
+        existing = await asyncio.to_thread(
+            conversation_store.get_item, target_session_id, stable_id
+        )
+        if existing is not None:
+            return {
+                "delivery_status": "duplicate",
+                "receipt_id": stable_id,
+                "item_id": existing.id,
+                "baseline_count": 0,
+                "error": None,
+            }
+        baseline_count = len(await asyncio.to_thread(_target_items_sync, target_session_id))
+        dispatch = getattr(request.app.state, "session_event_dispatch", None)
+        if dispatch is None:
+            return {
+                "delivery_status": "unavailable",
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": "No session event dispatcher is available on this server.",
+            }
+        ctx = StartupInputContext(
+            app=request.app,
+            headers=Headers({}),
+            user_id=user_id,
+            input_id=stable_id,
+            user_authored=False,
+        )
+        event_data = {
+            "role": "user",
+            "content": [{"type": "input_text", "text": prompt}],
+            "stable_id": stable_id,
+        }
+        if tool_free:
+            event_body = SessionEventInput(type="message", data=event_data, tools=[])
+        else:
+            event_body = SessionEventInput(type="message", data=event_data)
+        try:
+            result = await dispatch(ctx, target_session_id, event_body)
+            if isinstance(result, dict) and (result.get("rejected") or result.get("denied")):
+                return {
+                    "delivery_status": "failed",
+                    "receipt_id": None,
+                    "item_id": result.get("item_id")
+                    if isinstance(result.get("item_id"), str)
+                    else None,
+                    "baseline_count": baseline_count,
+                    "error": str(result.get("reason") or "The runner declined the transfer."),
+                }
+            item_id = result.get("item_id") if isinstance(result, dict) else None
+            pending_id = result.get("pending_id") if isinstance(result, dict) else None
+            return {
+                "delivery_status": "accepted",
+                "receipt_id": str(pending_id or item_id or stable_id),
+                "item_id": str(item_id) if isinstance(item_id, str) else None,
+                "baseline_count": baseline_count,
+                "error": None,
+            }
+        except OmnigentError as exc:
+            delivery_status = (
+                "unavailable" if exc.code == ErrorCode.RUNNER_UNAVAILABLE else "failed"
+            )
+            return {
+                "delivery_status": delivery_status,
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": str(exc),
+            }
+        except Exception as exc:
+            _logger.warning("Handoff transfer dispatch failed for %s", transfer_id, exc_info=True)
+            return {
+                "delivery_status": "failed",
+                "receipt_id": None,
+                "item_id": None,
+                "baseline_count": baseline_count,
+                "error": str(exc),
+            }
+
+    def _apply_transfer_delivery(
+        transfer: BotHandoffTransferRecord,
+        delivery: dict[str, Any],
+        *,
+        now_ts: int,
+    ) -> BotHandoffTransferRecord:
+        delivery_status = delivery["delivery_status"]
+        status: Literal[
+            "pending",
+            "delivered",
+            "verified",
+            "mismatch",
+            "timeout",
+            "stale_source",
+            "promoted",
+            "returned",
+            "failed",
+        ]
+        if delivery_status in ("accepted", "duplicate"):
+            status = "delivered"
+        else:
+            status = "failed"
+        return transfer.model_copy(
+            update={
+                "status": status,
+                "delivery_status": delivery_status,
+                "delivery_receipt_id": delivery.get("receipt_id"),
+                "dispatched_item_id": delivery.get("item_id"),
+                "baseline_item_count": delivery.get("baseline_count", 0),
+                "dispatched_at": now_ts,
+                "verification_status": "pending",
+                "receiver_summary": None,
+                "missing_facts": [],
+                "error": delivery.get("error"),
+                "updated_at": now_ts,
+            }
+        )
+
+    async def _source_revision_matches(transfer: BotHandoffTransferRecord) -> bool:
+        if not transfer.source_session_id:
+            return True
+        source = await asyncio.to_thread(
+            conversation_store.get_conversation, transfer.source_session_id
+        )
+        if source is None or source.archived:
+            return False
+        items, _ = await asyncio.to_thread(
+            _scan_handoff_source_items, conversation_store, source.id
+        )
+        return compute_source_revision(source, items) == transfer.source_revision
+
+    async def _promote_transfer(
+        request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        transfer: BotHandoffTransferRecord,
+        *,
+        now_ts: int,
+    ) -> tuple[BotRecord, BotHandoffTransferRecord]:
+        fresh_bot = await asyncio.to_thread(bot_store.get_bot, user_id, bot.id)
+        if fresh_bot is None:
+            raise OmnigentError(f"Bot {bot.id!r} not found", code=ErrorCode.NOT_FOUND)
+        if transfer.status == "promoted":
+            return fresh_bot, transfer
+        if (
+            transfer.target_action == "home"
+            and transfer.source_session_id
+            and fresh_bot.home_session_id not in (None, transfer.source_session_id)
+        ):
+            stale = transfer.model_copy(
+                update={
+                    "status": "stale_source",
+                    "error": "Home Chat changed before this transfer could be promoted.",
+                    "updated_at": now_ts,
+                }
+            )
+            await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, stale)
+            return fresh_bot, stale
+        if not await _source_revision_matches(transfer):
+            stale = transfer.model_copy(
+                update={
+                    "status": "stale_source",
+                    "missing_facts": [],
+                    "error": "The source session changed after this transfer was captured.",
+                    "updated_at": now_ts,
+                }
+            )
+            await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, stale)
+            return fresh_bot, stale
+
+        bot_updates = dict(transfer.bot_updates)
+        if transfer.target_action == "home" and transfer.target_session_id:
+            bot_updates["home_session_id"] = transfer.target_session_id
+            if transfer.source_session_id:
+                bot_updates["thread_session_ids"] = _append_thread_id(
+                    fresh_bot.thread_session_ids, transfer.source_session_id
+                )
+        elif transfer.target_action == "topic" and transfer.target_session_id:
+            bot_updates["thread_session_ids"] = _append_thread_id(
+                fresh_bot.thread_session_ids, transfer.target_session_id
+            )
+        updated_bot = await asyncio.to_thread(
+            bot_store.update_bot, user_id, fresh_bot.id, **bot_updates
+        )
+        if transfer.target_session_id:
+            await asyncio.to_thread(
+                build_and_freeze_bot_snapshot,
+                bot_store=bot_store,
+                owner_id=user_id,
+                bot=updated_bot,
+                session_id=transfer.target_session_id,
+                project_store=project_store,
+                persist=True,
+            )
+            await asyncio.to_thread(
+                conversation_store.update_conversation_with_changes,
+                transfer.target_session_id,
+                label_updates={
+                    HANDOFF_TRANSFER_LABEL_KEY: transfer.id,
+                    HANDOFF_STATUS_LABEL_KEY: "promoted",
+                },
+            )
+        promoted = transfer.model_copy(
+            update={
+                "status": "promoted",
+                "promoted_at": now_ts,
+                "updated_at": now_ts,
+                "error": None,
+            }
+        )
+        await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, promoted)
+        summary = (
+            "Promoted verified transfer"
+            if promoted.verification_status == "matched" and not promoted.confirmed_incomplete
+            else f"Promoted transfer ({promoted.verification_status})"
+        )
+        exchange = _transfer_exchange(
+            promoted,
+            target_bot=updated_bot,
+            status="completed",
+            now_ts=now_ts,
+            response_summary=summary,
+            refusal_reason=None,
+        )
+        await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+        if promoted.follow_up_prompt and promoted.target_session_id:
+            await _dispatch_transfer_prompt(
+                request,
+                user_id,
+                promoted.target_session_id,
+                promoted.follow_up_prompt,
+                transfer_id=promoted.id,
+                attempt=promoted.attempt,
+                suffix="followup",
+                tool_free=False,
+            )
+        return updated_bot, promoted
+
+    async def _verify_transfer(
+        request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        transfer: BotHandoffTransferRecord,
+        *,
+        force_incomplete: bool = False,
+    ) -> tuple[BotRecord, BotHandoffTransferRecord, BotExchangeRecord | None]:
+        now_ts = int(time.time())
+        if transfer.status in ("promoted", "returned"):
+            fresh_bot = await asyncio.to_thread(bot_store.get_bot, user_id, bot.id)
+            return fresh_bot or bot, transfer, None
+        if transfer.status == "failed" or not transfer.target_session_id:
+            return bot, transfer, None
+
+        target_items = await asyncio.to_thread(_target_items_sync, transfer.target_session_id)
+        summary = extract_receiver_summary(
+            target_items,
+            after_item_id=transfer.dispatched_item_id,
+            baseline_count=transfer.baseline_item_count,
+        )
+        updated_ts = now_ts
+        if summary is not None:
+            missing = compare_receiver_summary(summary, transfer.required_facts)
+            if missing and not force_incomplete:
+                mismatch = transfer.model_copy(
+                    update={
+                        "status": "mismatch",
+                        "verification_status": "mismatch",
+                        "receiver_summary": summary,
+                        "missing_facts": missing,
+                        "error": "The receiver summary did not match the transferred facts.",
+                        "updated_at": updated_ts,
+                    }
+                )
+                await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, mismatch)
+                return bot, mismatch, None
+            base = transfer.model_copy(
+                update={
+                    "status": "verified",
+                    "verification_status": "mismatch" if missing else "matched",
+                    "receiver_summary": summary,
+                    "missing_facts": missing,
+                    "confirmed_incomplete": transfer.confirmed_incomplete or bool(missing),
+                    "verified_at": updated_ts,
+                    "updated_at": updated_ts,
+                }
+            )
+        else:
+            timeout_s = float(
+                getattr(
+                    request.app.state,
+                    "handoff_verification_timeout_s",
+                    _DEFAULT_HANDOFF_VERIFY_TIMEOUT_S,
+                )
+            )
+            started = transfer.dispatched_at or transfer.created_at
+            if now_ts - started < timeout_s:
+                waiting = transfer.model_copy(
+                    update={
+                        "status": "delivered",
+                        "verification_status": "pending",
+                        "receiver_summary": None,
+                        "missing_facts": [],
+                        "updated_at": updated_ts,
+                    }
+                )
+                await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, waiting)
+                return bot, waiting, None
+            if not force_incomplete:
+                timed_out = transfer.model_copy(
+                    update={
+                        "status": "timeout",
+                        "verification_status": "timeout",
+                        "receiver_summary": None,
+                        "missing_facts": list(transfer.required_facts),
+                        "error": "The receiver did not return a summary before the timeout.",
+                        "updated_at": updated_ts,
+                    }
+                )
+                await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, timed_out)
+                return bot, timed_out, None
+            base = transfer.model_copy(
+                update={
+                    "status": "verified",
+                    "verification_status": "timeout",
+                    "receiver_summary": None,
+                    "missing_facts": list(transfer.required_facts),
+                    "confirmed_incomplete": True,
+                    "updated_at": updated_ts,
+                }
+            )
+
+        updated_bot, promoted = await _promote_transfer(
+            request, user_id, bot, base, now_ts=updated_ts
+        )
+        if promoted.status != "promoted":
+            return updated_bot, promoted, None
+        exchange = _transfer_exchange(
+            promoted,
+            target_bot=updated_bot,
+            status="completed",
+            now_ts=updated_ts,
+            response_summary=(
+                "Promoted verified transfer"
+                if not promoted.confirmed_incomplete
+                else "Promoted transfer with incomplete context"
+            ),
+            refusal_reason=None,
+        )
+        return updated_bot, promoted, exchange
+
+    async def _transfer_response(
+        _request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        transfer: BotHandoffTransferRecord,
+        *,
+        session_payload: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        home_conv, active_sessions = await asyncio.to_thread(_collect_bot_sessions, user_id, bot)
+        target_conv = (
+            await asyncio.to_thread(
+                conversation_store.get_conversation, transfer.target_session_id
+            )
+            if transfer.target_session_id
+            else None
+        )
+        payload: dict[str, Any] = {
+            "bot": _serialize_bot_summary(bot, home_conv, active_sessions),
+            "session": session_payload
+            if session_payload is not None
+            else (_serialize_session_summary(target_conv, bot) if target_conv else None),
+            "session_id": transfer.target_session_id
+            or (target_conv.id if target_conv is not None else None),
+            "handoff_prompt": transfer.transfer_prompt,
+            "transfer": transfer.model_dump(),
+            "transfer_id": transfer.id,
+            "transfer_status": transfer.status,
+            "home_session_id": bot.home_session_id,
+        }
+        if extra:
+            payload.update(extra)
+        return payload
+
+    async def _retry_transfer(
+        request: Request,
+        user_id: str | None,
+        bot: BotRecord,
+        transfer: BotHandoffTransferRecord,
+        *,
+        idempotency_key: str | None = None,
+    ) -> BotHandoffTransferRecord:
+        now_ts = int(time.time())
+        if idempotency_key and transfer.last_action_key == idempotency_key:
+            return transfer
+        if transfer.status in ("promoted", "returned"):
+            return transfer
+        target_session_id = transfer.target_session_id
+        if not target_session_id:
+            return transfer
+        # A pending accepted delivery already has a live turn; retry only verifies
+        # instead of duplicating the receiver input.
+        if transfer.status == "delivered":
+            _, checked, _ = await _verify_transfer(request, user_id, bot, transfer)
+            transfer = checked
+            if transfer.status in ("delivered", "promoted", "returned"):
+                return transfer
+        source_conv: Conversation | None = None
+        if transfer.source_session_id:
+            source_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, transfer.source_session_id
+            )
+            if source_conv is None:
+                return transfer.model_copy(
+                    update={
+                        "status": "stale_source",
+                        "error": "Source session no longer exists.",
+                        "updated_at": now_ts,
+                    }
+                )
+            current_items, _ = await asyncio.to_thread(
+                _scan_handoff_source_items, conversation_store, source_conv.id
+            )
+            current_revision = compute_source_revision(source_conv, current_items)
+            if transfer.status == "stale_source" or current_revision != transfer.source_revision:
+                task_text = (
+                    transfer.follow_up_prompt if transfer.kind == "session_to_bot" else None
+                )
+                revision, structured, prompt, _ = await asyncio.to_thread(
+                    _capture_transfer_context,
+                    source_conv,
+                    mode=transfer.context_mode,
+                    task_text=task_text,
+                )
+                transfer = transfer.model_copy(
+                    update={
+                        "source_revision": revision,
+                        "structured_transfer": structured.as_dict(),
+                        "required_facts": list(structured.required_facts),
+                        "transfer_prompt": prompt,
+                        "updated_at": now_ts,
+                    }
+                )
+        attempt = transfer.attempt + 1
+        delivery = await _dispatch_transfer_prompt(
+            request,
+            user_id,
+            target_session_id,
+            transfer.transfer_prompt,
+            transfer_id=transfer.id,
+            attempt=attempt,
+        )
+        updated = _apply_transfer_delivery(
+            transfer.model_copy(update={"attempt": attempt}), delivery, now_ts=now_ts
+        ).model_copy(
+            update={
+                "last_action_key": idempotency_key or transfer.last_action_key,
+                "attempt": attempt,
+            }
+        )
+        await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, updated)
+        if updated.status == "failed":
+            exchange = _transfer_exchange(
+                updated.model_copy(update={"attempt": attempt}),
+                target_bot=bot,
+                status="runner_unavailable"
+                if updated.delivery_status == "unavailable"
+                else "failed",
+                now_ts=now_ts,
+                response_summary=None,
+                refusal_reason=updated.error,
+            )
+            await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+        return updated
 
     # ── 1. GET /bots ─────────────────────────────────────────────
 
@@ -1797,64 +2398,140 @@ def create_bots_router(
                 "exchange": exchange.model_dump(),
             }
 
+        if body.idempotency_key:
+            existing_transfer = await asyncio.to_thread(
+                _find_transfer_by_idempotency, user_id, bot.id, body.idempotency_key
+            )
+            if existing_transfer is not None and existing_transfer.kind == "runtime_switch":
+                response = await _transfer_response(request, user_id, bot, existing_transfer)
+                response.update(
+                    {
+                        "switched_in_place": False,
+                        "pre_flushed": existing_transfer.pre_flushed,
+                        "exchange": _transfer_exchange(
+                            existing_transfer,
+                            target_bot=bot,
+                            status="delivered"
+                            if existing_transfer.status in ("delivered", "verified", "promoted")
+                            else "failed",
+                            now_ts=now_ts,
+                        ).model_dump(),
+                    }
+                )
+                return response
+
         handoff_prompt: str | None = None
         pre_flushed = False
-        if open_home is not None:
-            handoff_prompt, _, _ = await asyncio.to_thread(
-                _build_handoff_context, open_home, mode=body.context_mode
+        if open_home is None:
+            session_resp, _ = await _create_bot_session(
+                request,
+                user_id,
+                bot,
+                thread_kind="home",
+                agent_id=target_agent_id,
+                model_override=next_model,
+                reasoning_effort=next_effort,
+                host_type=effective_host_type,
+                sandbox_provider=body.sandbox_provider,
+                host_id=body.host_id,
+                workspace=body.workspace,
+                title=bot.name,
             )
-            if (open_home.labels or {}).get(BOT_NO_MEMORY_LABEL_KEY) != "1":
-
-                def _pre_flush_runtime_memory() -> bool:
-                    items = conversation_store.list_items(
-                        open_home.id, limit=MAX_HANDOFF_SCANNED_ITEMS
-                    )
-                    lines: list[str] = []
-                    for item in items.data:
-                        if item.type != "message":
-                            continue
-                        text = extract_item_text(getattr(item.data, "content", None)).strip()
-                        if not text:
-                            continue
-                        role = getattr(item.data, "role", None) or "message"
-                        snippet = text.replace("\n", " ")[:320]
-                        lines.append(f"- **{role}**: {snippet}")
-                    if not lines:
-                        return False
-                    tail = lines[-6:]
-                    header = (
-                        f"Pre-flush before runtime switch from "
-                        f"{current_harness or 'previous'} to "
-                        f"{target_harness or target_agent_id} "
-                        f"(source session: {open_home.id})."
-                    )
-                    body_text = "\n".join([header, "", *tail])[:2_400]
-                    try:
-                        bot_store.put_memory(
-                            user_id,
-                            bot.id,
-                            "topics/runtime-handoff-latest.md",
-                            body_text,
-                            "Auto pre-flush captured before cross-harness runtime switch",
-                        )
-                        return True
-                    except OmnigentError:
-                        # Never block a runtime switch if transcript text tripped the write guard.
-                        return False
-
-                pre_flushed = await asyncio.to_thread(_pre_flush_runtime_memory)
-
-        initial_input = (
-            SessionStartupInput(
-                type="message",
-                data={
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": handoff_prompt}],
-                },
+            desired_updates: dict[str, Any] = {
+                "home_session_id": session_resp.id,
+                "default_host_type": effective_host_type,
+            }
+            desired_updates.update(bot_updates)
+            if body.sandbox_provider is not None:
+                desired_updates["default_sandbox_provider"] = body.sandbox_provider
+            if body.host_id is not None:
+                desired_updates["default_host_id"] = body.host_id
+            if body.workspace is not None:
+                desired_updates["default_workspace"] = body.workspace
+            updated_bot = await asyncio.to_thread(
+                bot_store.update_bot, user_id, bot.id, **desired_updates
             )
-            if effective_host_type == "managed" and body.send_immediately and handoff_prompt
-            else None
+            await asyncio.to_thread(
+                build_and_freeze_bot_snapshot,
+                bot_store=bot_store,
+                owner_id=user_id,
+                bot=updated_bot,
+                session_id=session_resp.id,
+                project_store=project_store,
+                persist=True,
+            )
+            exchange = _exchange_record(
+                kind="runtime_switch",
+                initiator_kind="person",
+                status="completed",
+                now_ts=now_ts,
+                target_bot=updated_bot,
+                target_session_id=session_resp.id,
+                context_mode=body.context_mode,
+                response_summary=f"Switched runtime to {target_harness or target_agent_id}",
+            )
+            await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+            new_home_conv, active_sessions = await asyncio.to_thread(
+                _collect_bot_sessions, user_id, updated_bot
+            )
+            return {
+                "bot": _serialize_bot_summary(updated_bot, new_home_conv, active_sessions),
+                "session": session_resp.model_dump(),
+                "session_id": session_resp.id,
+                "handoff_prompt": None,
+                "switched_in_place": False,
+                "pre_flushed": False,
+                "exchange": exchange.model_dump(),
+            }
+
+        source_revision, structured, handoff_prompt, captured_harness = await asyncio.to_thread(
+            _capture_transfer_context, open_home, mode=body.context_mode
         )
+        if captured_harness is not None:
+            current_harness = captured_harness
+        if (open_home.labels or {}).get(BOT_NO_MEMORY_LABEL_KEY) != "1":
+
+            def _pre_flush_runtime_memory() -> bool:
+                items = conversation_store.list_items(
+                    open_home.id, limit=MAX_HANDOFF_SCANNED_ITEMS
+                )
+                lines: list[str] = []
+                for item in items.data:
+                    if item.type != "message":
+                        continue
+                    text = extract_item_text(getattr(item.data, "content", None)).strip()
+                    if not text:
+                        continue
+                    role = getattr(item.data, "role", None) or "message"
+                    snippet = text.replace("\n", " ")[:320]
+                    lines.append(f"- **{role}**: {snippet}")
+                if not lines:
+                    return False
+                tail = lines[-6:]
+                header = (
+                    f"Pre-flush before runtime switch from "
+                    f"{current_harness or 'previous'} to "
+                    f"{target_harness or target_agent_id} "
+                    f"(source session: {open_home.id})."
+                )
+                body_text = "\n".join([header, "", *tail])[:2_400]
+                try:
+                    bot_store.put_memory(
+                        user_id,
+                        bot.id,
+                        "topics/runtime-handoff-latest.md",
+                        body_text,
+                        "Auto pre-flush captured before cross-harness runtime switch",
+                    )
+                    return True
+                except OmnigentError:
+                    # Never block a runtime switch if transcript text tripped the write guard.
+                    return False
+
+            pre_flushed = await asyncio.to_thread(_pre_flush_runtime_memory)
+
+        transfer_id = f"htr_{uuid.uuid4().hex}"
+        exchange_id = f"bex_{uuid.uuid4().hex}"
         session_resp, _ = await _create_bot_session(
             request,
             user_id,
@@ -1868,58 +2545,86 @@ def create_bots_router(
             host_id=body.host_id,
             workspace=body.workspace,
             title=bot.name,
-            initial_input=initial_input,
-            handoff_source_id=open_home.id if open_home is not None else None,
-            handoff_mode=body.context_mode if open_home is not None else None,
+            handoff_source_id=open_home.id,
+            handoff_mode=body.context_mode,
             handoff_source_harness=current_harness,
+            handoff_transfer_id=transfer_id,
+            handoff_status="pending",
         )
-        bot_updates["home_session_id"] = session_resp.id
-        bot_updates["default_host_type"] = effective_host_type
-        if open_home is not None:
-            bot_updates["thread_session_ids"] = _append_thread_id(
-                bot.thread_session_ids, open_home.id
-            )
+        desired_updates = dict(bot_updates)
+        desired_updates["default_host_type"] = effective_host_type
         if body.sandbox_provider is not None:
-            bot_updates["default_sandbox_provider"] = body.sandbox_provider
+            desired_updates["default_sandbox_provider"] = body.sandbox_provider
         if body.host_id is not None:
-            bot_updates["default_host_id"] = body.host_id
+            desired_updates["default_host_id"] = body.host_id
         if body.workspace is not None:
-            bot_updates["default_workspace"] = body.workspace
-
-        updated_bot = await asyncio.to_thread(bot_store.update_bot, user_id, bot.id, **bot_updates)
-        await asyncio.to_thread(
-            build_and_freeze_bot_snapshot,
-            bot_store=bot_store,
-            owner_id=user_id,
-            bot=updated_bot,
-            session_id=session_resp.id,
-            project_store=project_store,
-            persist=True,
-        )
-        exchange = _exchange_record(
+            desired_updates["default_workspace"] = body.workspace
+        transfer = BotHandoffTransferRecord(
+            id=transfer_id,
+            bot_id=bot.id,
             kind="runtime_switch",
-            initiator_kind="person",
-            status="completed",
-            now_ts=now_ts,
-            source_session_id=open_home.id if open_home is not None else None,
-            target_bot=updated_bot,
+            status="pending",
+            idempotency_key=body.idempotency_key,
+            source_session_id=open_home.id,
             target_session_id=session_resp.id,
+            source_revision=source_revision,
             context_mode=body.context_mode,
-            response_summary=f"Switched runtime to {target_harness or target_agent_id}",
+            structured_transfer=structured.as_dict(),
+            required_facts=list(structured.required_facts),
+            transfer_prompt=handoff_prompt,
+            exchange_id=exchange_id,
+            bot_updates=desired_updates,
+            target_action="home",
+            pre_flushed=pre_flushed,
+            created_at=now_ts,
+            updated_at=now_ts,
+        )
+        delivery = await _dispatch_transfer_prompt(
+            request,
+            user_id,
+            session_resp.id,
+            handoff_prompt,
+            transfer_id=transfer_id,
+            attempt=1,
+        )
+        transfer = _apply_transfer_delivery(transfer, delivery, now_ts=now_ts)
+        await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, transfer)
+        exchange_status: Literal[
+            "delivered", "queued", "completed", "failed", "refused", "runner_unavailable"
+        ] = (
+            "queued"
+            if transfer.delivery_status in ("accepted", "duplicate")
+            else "runner_unavailable"
+            if transfer.delivery_status == "unavailable"
+            else "failed"
+        )
+        exchange = _transfer_exchange(
+            transfer,
+            target_bot=bot,
+            status=exchange_status,
+            now_ts=now_ts,
+            response_summary=None,
+            refusal_reason=transfer.error,
         )
         await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
-        new_home_conv, active_sessions = await asyncio.to_thread(
-            _collect_bot_sessions, user_id, updated_bot
+        response = await _transfer_response(
+            request,
+            user_id,
+            bot,
+            transfer,
+            session_payload=session_resp.model_dump(),
+            extra={
+                "switched_in_place": False,
+                "pre_flushed": pre_flushed,
+                "exchange": exchange.model_dump(),
+                "delivered": transfer.delivery_status in ("accepted", "duplicate"),
+            },
         )
-        return {
-            "bot": _serialize_bot_summary(updated_bot, new_home_conv, active_sessions),
-            "session": session_resp.model_dump(),
-            "session_id": session_resp.id,
-            "handoff_prompt": handoff_prompt,
-            "switched_in_place": False,
-            "pre_flushed": pre_flushed,
-            "exchange": exchange.model_dump(),
-        }
+        if transfer.status == "failed":
+            response["message"] = (
+                transfer.error or "Connect a host to deliver the handoff context."
+            )
+        return response
 
     # ── 9. POST /bots/{bot_id}/message ───────────────────────────
 
@@ -2132,47 +2837,140 @@ def create_bots_router(
                         f"Session {body.source_session_id!r} not found",
                         code=ErrorCode.NOT_FOUND,
                     )
-            handoff_context, _, _ = await asyncio.to_thread(
-                _build_handoff_context, source_conv, mode=body.context_mode
-            )
+            if body.idempotency_key:
+                existing_transfer = await asyncio.to_thread(
+                    _find_transfer_by_idempotency, user_id, bot.id, body.idempotency_key
+                )
+                if existing_transfer is not None and existing_transfer.kind == "session_to_bot":
+                    send_existing = (
+                        "send_immediately" not in body.model_fields_set or body.send_immediately
+                    )
+                    status_existing: Literal["queued", "delivered", "runner_unavailable"] = (
+                        "queued"
+                        if not send_existing
+                        else "delivered"
+                        if existing_transfer.delivery_status in ("accepted", "duplicate")
+                        else "runner_unavailable"
+                    )
+                    exchange_existing = _transfer_exchange(
+                        existing_transfer,
+                        target_bot=bot,
+                        status=status_existing,
+                        now_ts=now_ts,
+                        refusal_reason=existing_transfer.error,
+                    )
+                    response_existing = await _transfer_response(
+                        request, user_id, bot, existing_transfer
+                    )
+                    response_existing.update(
+                        {
+                            "delivered": status_existing == "delivered",
+                            "status": status_existing,
+                            "exchange": exchange_existing.model_dump(),
+                        }
+                    )
+                    if status_existing == "runner_unavailable":
+                        response_existing["message"] = (
+                            existing_transfer.error or "Connect a host to deliver the message."
+                        )
+                    return response_existing
+
             task_text = (
                 body.task.strip()
                 if body.task and body.task.strip()
                 else f"Continue work handed off from session {source_conv.title or source_conv.id}"
             )
-            updated_bot, target_session_id, _ = await _ensure_target_session(
-                request,
-                user_id,
-                bot,
-                create_topic_thread=body.create_topic_thread,
-                title=body.title
-                or (
-                    f"Handoff: {source_conv.title or source_conv.id}"
-                    if body.create_topic_thread
-                    else bot.name
-                ),
-                fallback_agent_id=source_conv.agent_id,
+            source_revision, structured, transfer_prompt, source_harness = await asyncio.to_thread(
+                _capture_transfer_context,
+                source_conv,
+                mode=body.context_mode,
+                task_text=task_text,
             )
-            exchange_id = f"bex_{uuid.uuid4().hex}"
-            envelope = build_bot_delegation_envelope(
-                exchange_id=exchange_id,
-                correlation_id=exchange_id,
-                from_bot_name="Session",
-                from_bot_slug="session",
-                to_bot_name=updated_bot.name,
-                initiator_kind="person",
-                hop_depth=0,
-                max_hop_depth=min(updated_bot.max_hop_depth, MAX_BOT_HOP_DEPTH),
-                task=task_text,
-                handoff_context=handoff_context,
-            )
-            # Existing API clients omit the flag and expect immediate dispatch.
             send = "send_immediately" not in body.model_fields_set or body.send_immediately
-            delivered, failure_reason = False, None
-            if send:
-                delivered, failure_reason = await _dispatch_bot_envelope(
-                    request, user_id, target_session_id, envelope, exchange_id=exchange_id
+            transfer_id = f"htr_{uuid.uuid4().hex}"
+            exchange_id = f"bex_{uuid.uuid4().hex}"
+
+            existing_home: Conversation | None = None
+            if not body.create_topic_thread and bot.home_session_id:
+                maybe_home = await asyncio.to_thread(
+                    conversation_store.get_conversation, bot.home_session_id
                 )
+                if maybe_home is not None and not maybe_home.archived:
+                    existing_home = maybe_home
+            session_payload: dict[str, Any] | None = None
+            if existing_home is not None:
+                target_session_id = existing_home.id
+                target_action: Literal["home", "topic", "existing", "none"] = "existing"
+                desired_updates: dict[str, Any] = {}
+                updated_bot = bot
+                session_payload = _serialize_session_summary(existing_home, bot)
+            else:
+                thread_kind: Literal["home", "topic"] = (
+                    "topic" if body.create_topic_thread else "home"
+                )
+                session_resp, resolved_agent_id = await _create_bot_session(
+                    request,
+                    user_id,
+                    bot,
+                    thread_kind=thread_kind,
+                    model_override=bot.default_model,
+                    reasoning_effort=bot.default_reasoning_effort,
+                    title=body.title
+                    or (
+                        f"Handoff: {source_conv.title or source_conv.id}"
+                        if body.create_topic_thread
+                        else bot.name
+                    ),
+                    handoff_source_id=source_conv.id,
+                    handoff_mode=body.context_mode,
+                    handoff_source_harness=source_harness,
+                    handoff_transfer_id=transfer_id,
+                    handoff_status="pending",
+                    fallback_agent_id=source_conv.agent_id,
+                )
+                target_session_id = session_resp.id
+                target_action = "topic" if body.create_topic_thread else "home"
+                desired_updates = {}
+                if not body.create_topic_thread and not bot.default_agent_id:
+                    desired_updates["default_agent_id"] = resolved_agent_id
+                updated_bot = bot
+                session_payload = session_resp.model_dump()
+
+            transfer = BotHandoffTransferRecord(
+                id=transfer_id,
+                bot_id=bot.id,
+                kind="session_to_bot",
+                status="pending",
+                idempotency_key=body.idempotency_key,
+                source_session_id=source_conv.id,
+                target_session_id=target_session_id,
+                source_revision=source_revision,
+                context_mode=body.context_mode,
+                structured_transfer=structured.as_dict(),
+                required_facts=list(structured.required_facts),
+                transfer_prompt=transfer_prompt,
+                follow_up_prompt=task_text if send else None,
+                exchange_id=exchange_id,
+                bot_updates=desired_updates,
+                target_action=target_action,
+                created_at=now_ts,
+                updated_at=now_ts,
+            )
+            delivered = False
+            failure_reason: str | None = None
+            if send:
+                delivery = await _dispatch_transfer_prompt(
+                    request,
+                    user_id,
+                    target_session_id,
+                    transfer_prompt,
+                    transfer_id=transfer_id,
+                    attempt=1,
+                )
+                transfer = _apply_transfer_delivery(transfer, delivery, now_ts=now_ts)
+                delivered = transfer.delivery_status in ("accepted", "duplicate")
+                failure_reason = transfer.error
+            await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, transfer)
             status: Literal["queued", "delivered", "runner_unavailable"] = (
                 "queued" if not send else "delivered" if delivered else "runner_unavailable"
             )
@@ -2194,20 +2992,21 @@ def create_bots_router(
                 refusal_reason=failure_reason,
             )
             saved_exchange = await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
-            home_conv, active_sessions = await asyncio.to_thread(
-                _collect_bot_sessions, user_id, updated_bot
+            response = await _transfer_response(
+                request,
+                user_id,
+                updated_bot,
+                transfer,
+                session_payload=session_payload,
+                extra={
+                    "delivered": delivered,
+                    "status": status,
+                    "exchange": saved_exchange.model_dump(),
+                },
             )
-            result: dict[str, Any] = {
-                "bot": _serialize_bot_summary(updated_bot, home_conv, active_sessions),
-                "session_id": target_session_id,
-                "delivered": delivered,
-                "status": status,
-                "handoff_prompt": envelope,
-                "exchange": saved_exchange.model_dump(),
-            }
             if send and not delivered:
-                result["message"] = failure_reason or "Connect a host to deliver the message."
-            return result
+                response["message"] = failure_reason or "Connect a host to deliver the message."
+            return response
 
         # direction == "bot_to_session"
         project_id: str | None = None
@@ -2328,6 +3127,162 @@ def create_bots_router(
             "handoff_prompt": handoff_prompt,
             "exchange": saved_exchange.model_dump(),
         }
+
+    # ── 10b. Verified handoff transfer endpoints ─────────────────
+
+    def _require_transfer(user_id: str | None, bot: BotRecord, transfer_id: str):
+        transfer = bot_store.get_handoff_transfer_readonly(user_id, transfer_id)
+        if transfer is None or transfer.bot_id != bot.id:
+            raise OmnigentError(
+                f"Handoff transfer {transfer_id!r} not found", code=ErrorCode.NOT_FOUND
+            )
+        return transfer
+
+    @router.get("/bots/{bot_id}/handoffs/{transfer_id}")
+    async def get_bot_handoff_transfer(
+        request: Request, bot_id: str, transfer_id: str
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        transfer = await asyncio.to_thread(_require_transfer, user_id, bot, transfer_id)
+        return await _transfer_response(request, user_id, bot, transfer)
+
+    @router.post("/bots/{bot_id}/handoffs/{transfer_id}/verify")
+    async def verify_bot_handoff_transfer(
+        request: Request, bot_id: str, transfer_id: str
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        transfer = await asyncio.to_thread(_require_transfer, user_id, bot, transfer_id)
+        updated_bot, updated_transfer, exchange = await _verify_transfer(
+            request, user_id, bot, transfer
+        )
+        response = await _transfer_response(request, user_id, updated_bot, updated_transfer)
+        response["verified"] = updated_transfer.status == "promoted"
+        response["missing_facts"] = list(updated_transfer.missing_facts)
+        if exchange is not None:
+            response["exchange"] = exchange.model_dump()
+        return response
+
+    @router.post("/bots/{bot_id}/handoffs/{transfer_id}/retry")
+    async def retry_bot_handoff_transfer(
+        request: Request,
+        bot_id: str,
+        transfer_id: str,
+        body: BotHandoffTransferActionRequest | None = None,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        transfer = await asyncio.to_thread(_require_transfer, user_id, bot, transfer_id)
+        action = body or BotHandoffTransferActionRequest()
+        updated = await _retry_transfer(
+            request, user_id, bot, transfer, idempotency_key=action.idempotency_key
+        )
+        return await _transfer_response(request, user_id, bot, updated)
+
+    @router.post("/bots/{bot_id}/handoffs/{transfer_id}/return-to-source")
+    async def return_bot_handoff_transfer_to_source(
+        request: Request,
+        bot_id: str,
+        transfer_id: str,
+        body: BotHandoffTransferActionRequest | None = None,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        transfer = await asyncio.to_thread(_require_transfer, user_id, bot, transfer_id)
+        action = body or BotHandoffTransferActionRequest()
+        now_ts = int(time.time())
+        if transfer.status == "returned":
+            return await _transfer_response(request, user_id, bot, transfer)
+        fresh_bot = await asyncio.to_thread(bot_store.get_bot, user_id, bot.id) or bot
+        source_id = transfer.source_session_id
+        source = (
+            await asyncio.to_thread(conversation_store.get_conversation, source_id)
+            if source_id
+            else None
+        )
+        if transfer.status == "promoted":
+            if source is None or source.archived:
+                raise OmnigentError(
+                    "The original source session is no longer available to return to.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            updates: dict[str, Any] = {"home_session_id": source.id}
+            if transfer.target_action == "home" and transfer.target_session_id:
+                threads = [sid for sid in fresh_bot.thread_session_ids if sid != source.id]
+                updates["thread_session_ids"] = _append_thread_id(
+                    threads, transfer.target_session_id
+                )
+            fresh_bot = await asyncio.to_thread(
+                bot_store.update_bot, user_id, fresh_bot.id, **updates
+            )
+        if transfer.target_session_id:
+            await asyncio.to_thread(
+                conversation_store.update_conversation_with_changes,
+                transfer.target_session_id,
+                label_updates={
+                    HANDOFF_TRANSFER_LABEL_KEY: transfer.id,
+                    HANDOFF_STATUS_LABEL_KEY: "returned",
+                },
+            )
+        returned = transfer.model_copy(
+            update={
+                "status": "returned",
+                "last_action_key": action.idempotency_key or transfer.last_action_key,
+                "updated_at": now_ts,
+            }
+        )
+        await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, returned)
+        exchange = _transfer_exchange(
+            returned,
+            target_bot=fresh_bot,
+            status="failed",
+            now_ts=now_ts,
+            response_summary=f"Returned to source session {source_id}",
+        )
+        await asyncio.to_thread(bot_store.record_exchange, user_id, exchange)
+        response = await _transfer_response(request, user_id, fresh_bot, returned)
+        response["exchange"] = exchange.model_dump()
+        return response
+
+    @router.post("/bots/{bot_id}/handoffs/{transfer_id}/confirm")
+    async def confirm_bot_handoff_transfer(
+        request: Request,
+        bot_id: str,
+        transfer_id: str,
+        body: BotHandoffTransferActionRequest,
+    ) -> dict[str, Any]:
+        user_id, _ = await asyncio.to_thread(_resolve_caller, request)
+        bot = await asyncio.to_thread(_require_bot, user_id, bot_id)
+        transfer = await asyncio.to_thread(_require_transfer, user_id, bot, transfer_id)
+        if not body.confirm_incomplete:
+            raise OmnigentError(
+                "Explicit confirmation is required to continue with incomplete context.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if body.idempotency_key and transfer.last_action_key == body.idempotency_key:
+            return await _transfer_response(request, user_id, bot, transfer)
+        if transfer.status not in ("mismatch", "timeout"):
+            raise OmnigentError(
+                "Only a mismatched or timed-out transfer can be confirmed as incomplete.",
+                code=ErrorCode.CONFLICT,
+            )
+        updated_bot, updated_transfer, exchange = await _verify_transfer(
+            request, user_id, bot, transfer, force_incomplete=True
+        )
+        updated_transfer = updated_transfer.model_copy(
+            update={
+                "last_action_key": body.idempotency_key or transfer.last_action_key,
+                "updated_at": updated_transfer.updated_at,
+            }
+        )
+        await asyncio.to_thread(bot_store.put_handoff_transfer, user_id, updated_transfer)
+        response = await _transfer_response(request, user_id, updated_bot, updated_transfer)
+        response["verified"] = updated_transfer.status == "promoted"
+        response["missing_facts"] = list(updated_transfer.missing_facts)
+        if exchange is not None:
+            response["exchange"] = exchange.model_dump()
+        return response
 
     # ── 11. GET /bots/{bot_id}/projects/{project_id}/context ─────
 
