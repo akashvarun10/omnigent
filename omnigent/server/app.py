@@ -196,6 +196,7 @@ from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.main_session import create_main_session_router
 from omnigent.server.routes.memory import create_memory_router
+from omnigent.server.routes.mission_control import create_mission_control_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -6225,6 +6226,21 @@ def create_app(
         tags=["checkpoints"],
     )
     if bot_store is not None:
+        app.include_router(
+            create_mission_control_router(
+                bot_store,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                host_store=host_store,
+                host_registry=host_registry,
+                liveness_lookup=_bulk_session_liveness,
+            ),
+            prefix="/v1",
+            tags=["bots"],
+        )
         app.include_router(
             create_bots_router(
                 bot_store,
