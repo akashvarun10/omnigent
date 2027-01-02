@@ -783,12 +783,12 @@ def compute_source_revision(
 
 
 def _summary_segments(summary: str) -> list[str]:
-    return [segment for segment in re.split(r"(?<=[.!?])\s+|\n+", summary) if segment]
+    return [
+        segment for segment in re.split(r"(?<=[.!?;])\s+|\n+|;\s*|,\s+|:\s+", summary) if segment
+    ]
 
 
-def _fact_present_in_summary(
-    fact: str, summary: str, *, allowed_polarity: frozenset[str] = frozenset()
-) -> bool:
+def _fact_present_in_summary(fact: str, summary: str) -> bool:
     """Fail-closed check: every fact token, number, identifier and polarity must match."""
     if not _fact_is_checkable(fact):
         return False
@@ -805,8 +805,7 @@ def _fact_present_in_summary(
         segment_tokens = set(_fact_tokens(segment))
         if not (segment_tokens & fact_set):
             continue
-        extra_polarity = (segment_tokens & _NEGATION_TOKENS) - fact_polarity
-        if extra_polarity - allowed_polarity:
+        if (segment_tokens & _NEGATION_TOKENS) - fact_polarity:
             return False
     return True
 
@@ -821,17 +820,9 @@ def compare_receiver_summary(summary: str, required_facts: Sequence[str]) -> lis
             fact if isinstance(fact, str) and fact.strip() else _UNCHECKABLE_MISSING_FACT
             for fact in facts
         ]
-    allowed_polarity = frozenset(
-        token
-        for fact in facts
-        if isinstance(fact, str)
-        for token in (set(_fact_tokens(fact)) & _NEGATION_TOKENS)
-    )
     missing: list[str] = []
     for fact in facts:
-        if not _fact_is_checkable(fact) or not _fact_present_in_summary(
-            fact, summary, allowed_polarity=allowed_polarity
-        ):
+        if not _fact_is_checkable(fact) or not _fact_present_in_summary(fact, summary):
             missing.append(
                 fact if isinstance(fact, str) and fact.strip() else _UNCHECKABLE_MISSING_FACT
             )

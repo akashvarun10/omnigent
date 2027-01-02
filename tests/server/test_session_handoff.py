@@ -519,3 +519,23 @@ def test_extract_receiver_summary_rejects_overlapping_turns_and_tool_activity() 
     assert receipt_lookup.error == (
         "The delivery receipt for this transfer attempt is not complete."
     )
+
+
+def test_compare_receiver_summary_checks_polarity_per_fact() -> None:
+    from omnigent.server.session_handoff import compare_receiver_summary
+
+    required = [
+        "Ship the release codename ORCHID-742",
+        "Do not deploy build 1234",
+    ]
+    summary = "Do not ship the release codename ORCHID-742. Do not deploy build 1234."
+    missing = compare_receiver_summary(summary, required)
+    assert missing == ["Ship the release codename ORCHID-742"]
+    # The correctly polarized summary still passes.
+    assert (
+        compare_receiver_summary(
+            "Ship the release codename ORCHID-742. Do not deploy build 1234.",
+            required,
+        )
+        == []
+    )

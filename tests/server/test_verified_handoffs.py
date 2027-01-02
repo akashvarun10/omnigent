@@ -1250,3 +1250,53 @@ async def test_real_dispatch_manual_session_handoff_uses_verified_boundary(
     assert verified.status_code == 200, verified.text
     assert verified.json()["transfer_status"] == "promoted"
     assert conv_store.get_conversation(target_id).labels[HANDOFF_TOOL_FREE_LABEL_KEY] == "0"
+
+
+async def test_borrowed_negation_from_second_fact_does_not_promote(
+    verified_env: dict[str, Any],
+) -> None:
+    env = verified_env
+    app: FastAPI = env["app"]
+    client: httpx.AsyncClient = env["client"]
+    conv_store: SqlAlchemyConversationStore = env["conv_store"]
+    setup = await _setup_bot(
+        env,
+        source_harness="pi-native",
+        target_harness="claude-native",
+        fact="Ship the release codename ORCHID-742",
+    )
+    home_id = setup["home_id"]
+    _append_message(conv_store, home_id, "user", "Do not deploy build 1234")
+    receiver = FakeReceiver(
+        lambda _record: "Do not ship the release codename ORCHID-742. Do not deploy build 1234."
+    )
+    receiver.conv_store = conv_store
+    original_dispatch = app.state.session_event_dispatch
+    app.state.session_event_dispatch = receiver.dispatch
+    try:
+        started = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/switch-runtime",
+            headers=_OWNER_HEADERS,
+            json={"agent_id": setup["target_agent"]["id"], "host_type": "external"},
+        )
+        assert started.status_code == 201, started.text
+        body = started.json()
+        assert body["transfer_status"] == "delivered"
+        assert "Do not deploy build 1234" in body["transfer"]["required_facts"]
+        assert "Ship the release codename ORCHID-742" in body["transfer"]["required_facts"]
+        verified = await client.post(
+            f"/v1/bots/{PRIMARY_BOT_ID}/handoffs/{body['transfer_id']}/verify",
+            headers=_OWNER_HEADERS,
+        )
+        assert verified.status_code == 200, verified.text
+        vbody = verified.json()
+        assert vbody["transfer_status"] == "mismatch"
+        assert vbody["verified"] is False
+        assert "Ship the release codename ORCHID-742" in vbody["missing_facts"]
+        bot = (await client.get(f"/v1/bots/{PRIMARY_BOT_ID}", headers=_OWNER_HEADERS)).json()[
+            "bot"
+        ]
+        assert bot["home_session_id"] == home_id
+        assert bot["home_session_id"] != body["session_id"]
+    finally:
+        app.state.session_event_dispatch = original_dispatch
