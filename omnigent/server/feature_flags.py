@@ -131,6 +131,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    BOT_BUDGETS = "bot_budgets"
     UNIVERSAL_MESSAGING = "universal_messaging"
 
 
@@ -1003,6 +1004,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.BOT_BUDGETS,
+        description=(
+            "Record bot/task usage in the bot budget ledger and enforce configured "
+            "daily bot ceilings; off stops all ledger writes and dispatch holds"
+        ),
+        owner="server",
+        review_by_release="0.35.0",
+        frontend_visible=False,
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.UNIVERSAL_MESSAGING,

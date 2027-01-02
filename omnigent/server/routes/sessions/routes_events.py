@@ -4066,6 +4066,17 @@ def register_events_routes(
                     owner_id=user_id,
                     before_position=conv.next_position,
                 )
+                from omnigent.server.bot_budgets import (
+                    complete_budget_reservations_for_session,
+                )
+
+                await asyncio.to_thread(
+                    complete_budget_reservations_for_session,
+                    conversation_store,
+                    session_id,
+                    conv=conv,
+                    failed=status == "failed",
+                )
                 _tel_emit(
                     _TelTurnEndEvent(
                         installation_id=_get_installation_id(),

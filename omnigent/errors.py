@@ -289,6 +289,7 @@ class ErrorCode:
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
     RATE_LIMITED = "rate_limited"
+    BUDGET_EXCEEDED = "budget_exceeded"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -367,6 +368,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.STALE_CURSOR: 400,
     # 429, so the caller's rate-limit handling waits and retries.
     ErrorCode.RATE_LIMITED: 429,
+    # 402: a spend/token budget ceiling, distinct from transport rate limits.
+    ErrorCode.BUDGET_EXCEEDED: 402,
 }
 
 
@@ -424,6 +427,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.STALE_CURSOR: ErrorCategory.USER,
     # The caller's traffic went over its limit; the limit is working as designed.
     ErrorCode.RATE_LIMITED: ErrorCategory.USER,
+    # The bot's spend/token budget is exhausted; a business-rule limit.
+    ErrorCode.BUDGET_EXCEEDED: ErrorCategory.USER,
 }
 
 
@@ -466,6 +471,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
     ErrorCode.RATE_LIMITED: ErrorImpact.TRANSIENT,
+    # A hard stop until reset/override or an allowed cheaper model is chosen.
+    ErrorCode.BUDGET_EXCEEDED: ErrorImpact.BLOCKING,
     # A single rejected request; the session stays healthy and usable.
     ErrorCode.FORBIDDEN: ErrorImpact.BENIGN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorImpact.BENIGN,
@@ -531,6 +538,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
     # Context-driven: work at any stage can be rate limited.
     ErrorCode.RATE_LIMITED: ErrorPhase.UNKNOWN,
+    ErrorCode.BUDGET_EXCEEDED: ErrorPhase.REQUEST,
 }
 
 

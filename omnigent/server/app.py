@@ -180,6 +180,7 @@ from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, Prefe
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
+from omnigent.server.routes.bot_budgets import create_bot_budgets_router
 from omnigent.server.routes.bots import create_bots_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.checkpoints import create_checkpoints_router
@@ -6090,6 +6091,7 @@ def create_app(
         create_harness_usage_router(
             conversation_store,
             auth_provider=auth_provider,
+            bot_store=bot_store,
         ),
         prefix="/v1",
         tags=["usage"],
@@ -6336,6 +6338,15 @@ def create_app(
             ),
             prefix="/v1",
             tags=["bots"],
+        )
+        app.include_router(
+            create_bot_budgets_router(
+                bot_store,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["bot_budgets"],
         )
     if (
         bot_store is not None

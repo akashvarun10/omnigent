@@ -12,6 +12,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import {
   fetchHarnessUsage,
+  type BotBudgetStatus,
   type HarnessId,
   type HarnessUsageEntry,
   type HarnessUsageResponse,
@@ -320,6 +321,213 @@ function HarnessCard({
   );
 }
 
+function BotBudgetCard({ budget }: { budget: BotBudgetStatus }) {
+  const costLimit = budget.effective_daily_cost_limit_usd;
+  const tokenLimit = budget.effective_daily_token_limit;
+  const costPct = Math.max(0, Math.min(100, budget.cost_utilization_pct ?? 0));
+  const tokenPct = Math.max(0, Math.min(100, budget.token_utilization_pct ?? 0));
+  const statusTone = budget.would_block
+    ? "border-destructive/30 bg-destructive/12 text-destructive dark:border-destructive/35 dark:bg-destructive/20 dark:text-red-300"
+    : "border-emerald-500/25 bg-emerald-500/12 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300";
+  const resetLabel = budget.resets_at ? new Date(budget.resets_at * 1000).toLocaleString() : "—";
+
+  return (
+    <article
+      data-testid={`bot-budget-card-${budget.bot_id}`}
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-xs shadow-xs"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="truncate text-sm font-semibold text-foreground">{budget.name}</h3>
+          <p className="truncate text-[11px] text-muted-foreground">
+            {budget.slug || budget.bot_id} · {budget.period_day} ({budget.reset_timezone})
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            {budget.effective_mode === "enforce" ? "Enforced" : "Report only"}
+          </span>
+          {budget.would_block && (
+            <span
+              className={cn("rounded-full border px-2 py-0.5 text-[11px] font-medium", statusTone)}
+            >
+              At limit
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">Daily spend</span>
+            <span className="tabular-nums text-muted-foreground">
+              {formatSessionCostUsd(budget.daily_cost_usd)}
+              {costLimit !== null ? ` / ${formatSessionCostUsd(costLimit)}` : " · no cap"}
+            </span>
+          </div>
+          {costLimit !== null && (
+            <div
+              role="progressbar"
+              aria-label={`${budget.name} daily spend`}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(costPct)}
+              className="h-2 w-full overflow-hidden rounded-full bg-muted"
+            >
+              <div
+                className={cn(
+                  "h-full rounded-full transition-[width] duration-300",
+                  budget.would_block ? "bg-destructive" : "bg-primary",
+                )}
+                style={{ width: `${costPct}%` }}
+              />
+            </div>
+          )}
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">Daily tokens</span>
+            <span className="tabular-nums text-muted-foreground">
+              {formatTokens(budget.daily_tokens)}
+              {tokenLimit !== null ? ` / ${formatTokens(tokenLimit)}` : " · no cap"}
+            </span>
+          </div>
+          {tokenLimit !== null && (
+            <div
+              role="progressbar"
+              aria-label={`${budget.name} daily tokens`}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(tokenPct)}
+              className="h-2 w-full overflow-hidden rounded-full bg-muted"
+            >
+              <div
+                className={cn(
+                  "h-full rounded-full transition-[width] duration-300",
+                  budget.would_block ? "bg-destructive" : "bg-primary",
+                )}
+                style={{ width: `${tokenPct}%` }}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+        <span className="inline-flex items-center gap-1">
+          <ClockIcon className="size-3" aria-hidden="true" />
+          Resets {resetLabel}
+        </span>
+        <span>
+          Billed {formatSessionCostUsd(budget.value_totals.billed_cost_usd)} · Estimated{" "}
+          {formatSessionCostUsd(budget.value_totals.estimated_cost_usd)}
+          {budget.value_totals.unknown_cost_count > 0 &&
+            ` · ${budget.value_totals.unknown_cost_count} unknown-priced`}
+        </span>
+        {(budget.reserved_cost_usd > 0 || budget.reserved_tokens > 0) && (
+          <span>
+            Reserved {formatSessionCostUsd(budget.reserved_cost_usd)} /{" "}
+            {formatTokens(budget.reserved_tokens)}
+          </span>
+        )}
+      </div>
+
+      {budget.task_breakdown.length > 0 && (
+        <div className="flex flex-col gap-1 rounded-lg border border-border/80 bg-muted/25 p-2.5">
+          <span className="font-medium text-foreground">Per-task breakdown</span>
+          {budget.task_breakdown.map((task) => (
+            <div
+              key={task.task_id ?? "manual"}
+              data-testid={`bot-budget-task-${budget.bot_id}-${task.task_id ?? "manual"}`}
+              className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground"
+            >
+              <span className="truncate font-mono">{task.task_id ?? "manual / unattributed"}</span>
+              <span className="shrink-0 tabular-nums text-foreground">
+                {formatSessionCostUsd(task.cost_usd)} · {formatTokens(task.tokens)} tokens
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {budget.warning_history.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="font-medium text-foreground">Warning history</span>
+          {budget.warning_history.map((warning) => (
+            <div
+              key={warning.id}
+              data-testid={`bot-budget-warning-${budget.bot_id}`}
+              className="flex items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-300"
+            >
+              <span>
+                {warning.metric === "cost"
+                  ? `Spend ${formatSessionCostUsd(warning.observed_value)} crossed ${formatSessionCostUsd(warning.threshold_value)}`
+                  : `Tokens ${formatTokens(warning.observed_value)} crossed ${formatTokens(warning.threshold_value)}`}
+              </span>
+              <span className="shrink-0 tabular-nums text-muted-foreground">
+                {new Date(warning.created_at * 1000).toLocaleTimeString()}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {budget.overrides.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="font-medium text-foreground">Overrides</span>
+          {budget.overrides.map((override) => {
+            const active = override.expires_at === null || override.expires_at * 1000 > Date.now();
+            return (
+              <div
+                key={override.id}
+                data-testid={`bot-budget-override-${budget.bot_id}`}
+                className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground"
+              >
+                <span>
+                  {override.task_id ? `Task ${override.task_id}` : "Bot-wide"}
+                  {override.daily_cost_limit_usd !== null &&
+                    ` · ${formatSessionCostUsd(override.daily_cost_limit_usd)}/day`}
+                  {override.daily_token_limit !== null &&
+                    ` · ${formatTokens(override.daily_token_limit)} tokens/day`}
+                  {override.reason && ` · ${override.reason}`}
+                </span>
+                <span className={active ? "text-emerald-700 dark:text-emerald-300" : ""}>
+                  {active
+                    ? override.expires_at
+                      ? `until ${new Date(override.expires_at * 1000).toLocaleString()}`
+                      : "active"
+                    : "expired"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </article>
+  );
+}
+
+function BotBudgetsPanel({ budgets }: { budgets: BotBudgetStatus[] }) {
+  if (budgets.length === 0) return null;
+  return (
+    <section data-testid="bot-budgets-panel" className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1">
+        <h2 className="text-sm font-semibold text-foreground">Bot budgets</h2>
+        <p className="text-xs text-muted-foreground">
+          Daily spend and token ceilings, per-task breakdown, reset time, warnings, and temporary
+          overrides. Limits default to report-only until enforced.
+        </p>
+      </div>
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {budgets.map((budget) => (
+          <BotBudgetCard key={budget.bot_id} budget={budget} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function LoadingSkeleton() {
   return (
     <div
@@ -574,6 +782,8 @@ export function HarnessUsageDashboard({ entry }: { entry?: SettingsEntry }) {
           </div>
         </>
       )}
+
+      {data && <BotBudgetsPanel budgets={data.bot_budgets ?? []} />}
     </div>
   );
 }
