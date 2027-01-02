@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation
+from omnigent.entities.bot_budget import BotBudgetStatus
 from omnigent.errors import restart_on_stale_cursor
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
@@ -284,6 +285,7 @@ class HarnessUsageResponse(BaseModel):
 
     generated_at: int
     harnesses: list[HarnessUsageEntry]
+    bot_budgets: list[BotBudgetStatus] = Field(default_factory=list)
 
 
 @dataclass
@@ -404,6 +406,9 @@ def _derive_rate_limit_status(
 def _build_harness_usage_report(
     conversation_store: ConversationStore,
     user_id: str | None,
+    *,
+    bot_store: Any | None = None,
+    include_bot_budgets: bool = False,
 ) -> HarnessUsageResponse:
     """Aggregate live session counts, rolling windows, and quota metadata per harness."""
     now = now_epoch()
@@ -538,13 +543,32 @@ def _build_harness_usage_report(
             )
         )
 
-    return HarnessUsageResponse(generated_at=now, harnesses=entries)
+    bot_budgets: list[BotBudgetStatus] = []
+    if include_bot_budgets and bot_store is not None:
+        try:
+            from omnigent.server.bot_budgets import (
+                BotBudgetService,
+                open_bot_budget_store,
+            )
+
+            budget_store = open_bot_budget_store(conversation_store)
+            if budget_store is not None:
+                bot_budgets = BotBudgetService(bot_store, budget_store).dashboard(user_id, now=now)
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Failed to build bot budget dashboard", exc_info=True
+            )
+
+    return HarnessUsageResponse(generated_at=now, harnesses=entries, bot_budgets=bot_budgets)
 
 
 def create_harness_usage_router(
     conversation_store: ConversationStore,
     *,
     auth_provider: AuthProvider | None = None,
+    bot_store: Any | None = None,
 ) -> APIRouter:
     """Create the router for ``GET /v1/harness-usage``."""
     router = APIRouter()
@@ -557,6 +581,8 @@ def create_harness_usage_router(
             _build_harness_usage_report,
             conversation_store,
             user_id,
+            bot_store=bot_store,
+            include_bot_budgets=bot_store is not None,
         )
 
     return router

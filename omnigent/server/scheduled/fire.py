@@ -3722,6 +3722,8 @@ def _is_unreachable_session(exc: Exception) -> bool:
 
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
+    if isinstance(exc, OmnigentError) and exc.code == ErrorCode.BUDGET_EXCEEDED:
+        return {"error": str(exc), "error_code": "budget_exceeded"}
     if isinstance(exc, _CannotLaunchScheduledFire):
         return {"error": str(exc), "error_code": exc.error_code}
     if isinstance(exc, RunnerConnectRateLimited):

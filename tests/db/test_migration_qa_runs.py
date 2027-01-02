@@ -11,7 +11,7 @@ from omnigent.db.db_models import SqlQaRun
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
 
 _REVISION = "42a1b2c3d4e5"
-_PREVIOUS = "m40a1b2c3d4e"
+_PREVIOUS = "bb43a1b2c3d4"
 _TABLE = "qa_runs"
 
 
