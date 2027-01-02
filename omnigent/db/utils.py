@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -319,7 +320,6 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
         # benefit — the per-session PRAGMA in
         # :func:`make_managed_session_maker` only fires for code
         # paths that go through that helper.
-        import sqlite3
 
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragma(dbapi_conn: sqlite3.Connection, _conn_record: object) -> None:
@@ -1375,6 +1375,15 @@ def _is_serialization_failure(exc: DBAPIError) -> bool:
     )
 
 
+def is_sqlite_writer_busy(exc: DBAPIError) -> bool:
+    """Only a failed initial lock acquisition is safe to retry before dispatch."""
+    return (
+        exc.statement == "BEGIN IMMEDIATE"
+        and isinstance(exc.orig, sqlite3.OperationalError)
+        and getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY
+    )
+
+
 def run_write_transaction(
     session_maker: NamedManagedSessionMaker,
     operation_name: str,
@@ -1384,7 +1393,7 @@ def run_write_transaction(
     sleep: Callable[[float], None] = time.sleep,
     random_value: Callable[[], float] = random.random,
 ) -> _T:
-    """Replay CRDB serialization failures and MySQL deadlock victims.
+    """Retry SQLite writer admission, CRDB serialization failures and MySQL deadlocks.
 
     The callback must contain database work only. Callers must perform cache
     invalidation and external side effects after this function returns. The
@@ -1397,13 +1406,20 @@ def run_write_transaction(
     qualified_name = f"{session_maker.query_name_prefix}.{operation_name}"
 
     for attempt in range(max_retries + 1):
+        entered = False
         try:
             with session_maker(operation_name) as session:
+                entered = True
                 return callback(session)
         except DBAPIError as exc:
             retryable = (is_cockroachdb(dialect) and _is_serialization_failure(exc)) or (
                 dialect == "mysql" and getattr(exc.orig, "args", ())[:1] == (1213,)
             )
+            # SQLite already waited for busy_timeout. Allow one fresh acquisition
+            # after releasing the connection. Never replay a callback or commit.
+            if dialect == "sqlite" and not entered and is_sqlite_writer_busy(exc):
+                retryable = True
+                max_retries = min(max_retries, 1)
             if not retryable:
                 raise
             if attempt == max_retries:

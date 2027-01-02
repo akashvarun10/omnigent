@@ -2757,3 +2757,37 @@ async def test_shutdown_during_spawn_leaves_no_live_process(
         await _cancel_pending(get_task, shutdown_task)
         # Idempotent if the test already shut down; still safe if it failed early.
         await manager.shutdown()
+
+
+@pytest.mark.parametrize("recover", [True, False])
+async def test_pi_retries_only_before_bind(
+    manager: HarnessProcessManager, monkeypatch: pytest.MonkeyPatch, recover: bool
+) -> None:
+    from omnigent.runtime.harnesses import process_manager as pm
+
+    monkeypatch.setitem(_HARNESS_MODULES, "pi-native", _HARNESS_MODULES[_TEST_HARNESS_NAME])
+    bind = pm._wait_for_bind
+    children = []
+
+    async def cold_start(process, endpoint, harness, conversation_id):
+        children.append(process)
+        if len(children) == 1 or not recover:
+            with monkeypatch.context() as patch:
+                patch.setattr(pm, "_SPAWN_READY_TIMEOUT_S", 0)
+                await bind(process, endpoint, harness, conversation_id)
+        else:
+            await bind(process, endpoint, harness, conversation_id)
+
+    monkeypatch.setattr(pm, "_wait_for_bind", cold_start)
+    await manager.start()
+    try:
+        if recover:
+            client = await manager.get_client("cold", "pi-native")
+            await _ping_health(client)
+        else:
+            with pytest.raises(pm._HarnessBindTimeout):
+                await manager.get_client("cold", "pi-native")
+        assert len(children) == 2
+        assert children[0].returncode is not None
+    finally:
+        await manager.shutdown()

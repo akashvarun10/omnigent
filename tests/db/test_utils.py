@@ -1594,3 +1594,39 @@ def test_run_migrations_with_retry_rejects_bad_max_attempts() -> None:
     """max_attempts < 1 is a programming error, not a runtime retry."""
     with pytest.raises(ValueError, match="max_attempts"):
         run_migrations_with_retry("postgresql://x", max_attempts=0)
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_sqlite_busy_admission_does_not_replay_dispatch(tmp_path: Path, release: bool) -> None:
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.db.utils import is_sqlite_writer_busy, make_named_managed_session_maker
+
+    path = tmp_path / "busy.db"
+    engine = create_engine(f"sqlite:///{path}")
+    maker = make_named_managed_session_maker(engine, query_name_prefix="test", immediate=True)
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def short_timeout(conn, cursor, statement, parameters, context, executemany):
+        if statement == "BEGIN IMMEDIATE":
+            cursor.execute("PRAGMA busy_timeout=1")
+
+    dispatch = MagicMock(return_value="accepted")
+    writer = sqlite3.connect(path)
+    writer.execute("BEGIN IMMEDIATE")
+    backoff = MagicMock(side_effect=lambda _: writer.rollback() if release else None)
+    try:
+        if release:
+            assert run_write_transaction(maker, "admit", dispatch, sleep=backoff) == "accepted"
+            dispatch.assert_called_once()
+        else:
+            with pytest.raises(OperationalError) as error:
+                run_write_transaction(maker, "admit", dispatch, sleep=backoff)
+            assert is_sqlite_writer_busy(error.value)
+            dispatch.assert_not_called()
+        backoff.assert_called_once()
+    finally:
+        writer.close()
+        engine.dispose()

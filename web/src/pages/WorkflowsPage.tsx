@@ -11,6 +11,7 @@ import { useDocumentTitle } from "@/lib/documentTitle";
 import { useMemo, useState } from "react";
 import { Loader2Icon, SearchIcon, TriangleAlertIcon, WorkflowIcon } from "lucide-react";
 
+import { SwarmRunPanel } from "@/components/swarms/SwarmRunPanel";
 import { PageScroll } from "@/components/PageScroll";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { Button } from "@/components/ui/button";
@@ -45,6 +46,7 @@ export function WorkflowsPage() {
   const info = useServerInfo();
   const automationsEnabled = useAutomationsEnabled();
   const [search, setSearch] = useState("");
+  const [showSwarm, setShowSwarm] = useState(false);
   const [creating, setCreating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SavedWorkflow | null>(null);
   // The request stays set while its session dialog closes.
@@ -74,22 +76,37 @@ export function WorkflowsPage() {
 
   return (
     <PageScroll className="[scrollbar-gutter:stable]" contentClassName="px-4 md:px-6">
-      <div className="mb-6 flex items-start justify-between gap-4">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div className="flex flex-col gap-1">
           <h1 className="text-2xl font-semibold">Workflows</h1>
           <p className="text-ui text-muted-foreground">
             Reusable step-by-step routines that agents can run for you.
           </p>
         </div>
-        <Button
-          data-testid="new-workflow-button"
-          className="shrink-0"
-          componentId="workflows.new"
-          onClick={() => setCreating(true)}
-        >
-          New workflow
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            componentId="workflows.swarm"
+            aria-expanded={showSwarm}
+            aria-controls="workflow-swarm"
+            onClick={() => setShowSwarm((visible) => !visible)}
+          >
+            Agent Swarm
+          </Button>
+          <Button
+            data-testid="new-workflow-button"
+            className="shrink-0"
+            componentId="workflows.new"
+            onClick={() => setCreating(true)}
+          >
+            New workflow
+          </Button>
+        </div>
       </div>
+
+      <section id="workflow-swarm" hidden={!showSwarm} className="mb-6 min-w-0">
+        {showSwarm && <SwarmRunPanel />}
+      </section>
 
       {hasAnyWorkflows && (
         <div className="relative mb-4">
