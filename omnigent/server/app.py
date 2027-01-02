@@ -207,6 +207,7 @@ from omnigent.server.routes.proactive_agent_settings import (
     create_proactive_agent_settings_router,
 )
 from omnigent.server.routes.projects import create_projects_router
+from omnigent.server.routes.qa import create_qa_router
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_sharing_supported
 from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
@@ -569,6 +570,8 @@ class ServerInfoResponse(BaseModel):
     # ``GET /v1/workflows/shared`` lists those shared with the caller: needs
     # ``workflows`` and a store that keeps workflow grants.
     workflow_sharing: bool = False
+    # /v1/qa runs isolated pull-request QA reports when engineering_qa is enabled.
+    engineering_qa: bool = False
     # /v1/spaces, with the ``spaces`` feature and a space store; absent on older
     # servers, which clients treat as unsupported.
     spaces: bool = False
@@ -5832,6 +5835,7 @@ def create_app(
                 "workflows": workflows_available,
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
+                "engineering_qa": app.state.feature_flags.enabled(Feature.ENGINEERING_QA),
                 "spaces": app.state.spaces_available(),
                 "space_sharing": app.state.space_sharing_available()
                 and stores_space_grants(permission_store),
@@ -6260,6 +6264,16 @@ def create_app(
         ),
         prefix="/v1",
         tags=["workflows"],
+    )
+    # Always mounted: each route checks the live engineering_qa flag before any I/O.
+    app.include_router(
+        create_qa_router(
+            conversation_store,
+            artifact_store,
+            auth_provider=auth_provider,
+        ),
+        prefix="/v1",
+        tags=["qa"],
     )
     if swarm_service is not None:
         app.include_router(
